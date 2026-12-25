@@ -24,7 +24,10 @@ jobs:
       matrix:
         include:
           - platform: Linux x86-64
-            os: ubuntu-latest
+            # Pinned: tests/native_mcl_numeric.rs compares exact bits captured
+            # with an older glibc. Ubuntu 26.04 (glibc 2.43) rounds atan2f and
+            # log1pf differently.
+            os: ubuntu-24.04
             host: x86_64-unknown-linux-gnu
           - platform: macOS ARM64
             os: macos-latest
