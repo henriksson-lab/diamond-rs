@@ -356,6 +356,33 @@ pub fn window_ungapped_best_into(
     }
 }
 
+/// The byte kernels (batches of 4 or more subjects) saturate at 255. Upstream
+/// keeps the saturated value, so once the stage-2 cutoff is 255 or more such
+/// a lane can never pass and whether a hit survives depends on how many
+/// subjects share the seed (and, upstream, on the host ISA). In that regime
+/// replace saturated scores with the exact scalar window score, which batches
+/// of fewer than 4 subjects already use. Cutoffs below 255 (all built-in
+/// matrices at default e-values) are untouched, keeping output identical.
+pub fn rescore_saturated(
+    query: &[Letter],
+    subjects: &[&[Letter]],
+    window: usize,
+    score_matrix: &ScoreMatrix,
+    cutoff: i32,
+    scores: &mut [i32],
+) {
+    if cutoff < SATURATED_SCORE || subjects.len() < 4 {
+        return;
+    }
+    for (score, subject) in scores.iter_mut().zip(subjects) {
+        if *score == SATURATED_SCORE {
+            *score = super::ungapped::ungapped_window(query, subject, window, score_matrix);
+        }
+    }
+}
+
+const SATURATED_SCORE: i32 = u8::MAX as i32;
+
 /// AVX2-specialized direct output form used after dispatch at a higher level.
 ///
 /// # Safety

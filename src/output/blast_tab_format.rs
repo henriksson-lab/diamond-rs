@@ -190,7 +190,9 @@ impl<N: AsRef<[u8]>> BlastTabFormat<N> {
             return super::format::write_tabular_context_row_json_bytes(
                 writer,
                 context,
-                context.hit_num != 0,
+                // Every record carries its separator; the ordered output
+                // writer drops the first one (format::JsonFirstRecord).
+                true,
                 &self.format.fields,
                 self.config.query_translated,
                 self.config.frame_shift != 0,
@@ -439,8 +441,15 @@ mod tests {
         })
         .unwrap();
         let mut output = formatter.header().unwrap().into_bytes();
+        // Records carry a leading comma; the ordered output writer drops the
+        // first one (OUT-3, valid JSON), so model that writer here.
+        let mut record = Vec::new();
         formatter
-            .write_match(&mut output, &context(), &[20], Some(&taxonomy()), "", None)
+            .write_match(&mut record, &context(), &[20], Some(&taxonomy()), "", None)
+            .unwrap();
+        assert_eq!(record.first(), Some(&b','));
+        crate::output::format::JsonFirstRecord::new(true)
+            .write(&mut output, &record)
             .unwrap();
         output.extend_from_slice(formatter.footer().as_bytes());
         assert_eq!(String::from_utf8(output).unwrap(), "[\n\t{\n\t\"qseqid\":\"query\",\n\t\"sallseqid\":[\"subject\",\"second\"],\n\t\"staxids\":[20],\n\t\"slineages\": [\n\t\t[\"Bacteria\", \"Proteobacteria\"]\n\t]\n\t}\n]");

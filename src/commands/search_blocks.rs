@@ -1431,7 +1431,9 @@ struct QueryView<'a> {
     frames: Vec<&'a [Letter]>,
     mate: Option<&'a [Letter]>,
     quality: &'a [u8],
-    self_aln_score: Option<f64>,
+    /// Per-context self scores (6 frames for blastx), see
+    /// search_output::context_self_aln_score.
+    self_aln_score: Option<&'a [f64]>,
 }
 impl QueryChunk {
     fn count(&self) -> usize {
@@ -1445,7 +1447,11 @@ impl QueryChunk {
                 oid: Some(block.block_id2oid(id as u32)),
                 title: block.ids().map_err(io::Error::other)?.get(id),
                 source: block.source_seqs().get(id),
-                self_aln_score: self.self_aln_scores.get(id).copied(),
+                self_aln_score: super::search_output::query_self_aln_scores(
+                    &self.self_aln_scores,
+                    id,
+                    6,
+                ),
                 quality: if block.qual().empty() {
                     b""
                 } else {
@@ -1467,7 +1473,11 @@ impl QueryChunk {
                 oid: self.protein_oids.get(id).copied(),
                 title: &query.id,
                 source: &query.sequence,
-                self_aln_score: self.self_aln_scores.get(id).copied(),
+                self_aln_score: super::search_output::query_self_aln_scores(
+                    &self.self_aln_scores,
+                    id,
+                    1,
+                ),
                 quality: query.quality.as_deref().unwrap_or(b""),
                 frames: vec![&query.sequence],
                 mate: None,

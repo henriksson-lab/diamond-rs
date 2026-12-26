@@ -113,16 +113,38 @@ unsafe fn trace_impl(
     let mut ce = vec![neg; band + 1];
     let mut trace: Vec<Vec<u8>> = targets
         .iter()
-        .map(|t| vec![0; (t.subject.len() + 1) * ((t.d_end - t.d_begin) as usize + 2)])
+        .map(|t| {
+            vec![0; (t.subject.len() + 1) * super::simd_trace_narrow_portable::trace_rows(t, query.len())]
+        })
         .collect();
     let mut best = [0i32; 8];
     let mut best_i = [0usize; 8];
     let mut best_j = [0usize; 8];
     for j0 in 0..max_len {
-        ch.fill(zero);
-        ce.fill(neg);
+        // Union over live lanes of the rows whose query position is inside
+        // the query; other rows are masked for every lane (FULL_MATRIX bands
+        // of qlen + tlen diagonals then cost O(qlen) per column).
+        let mut r_lo = band;
+        let mut r_hi = 0;
+        for t in targets {
+            if j0 >= t.subject.len() {
+                continue;
+            }
+            let width = (t.d_end - t.d_begin).max(0) as i64;
+            let base = i64::from(t.d_begin) + j0 as i64;
+            let lo = (-base).clamp(0, width);
+            let hi = (query.len() as i64 - base).clamp(lo, width);
+            if lo < hi {
+                r_lo = r_lo.min(lo as usize);
+                r_hi = r_hi.max(hi as usize);
+            }
+        }
+        if r_lo > r_hi {
+            r_lo = r_hi;
+        }
+        super::simd_trace_narrow_portable::clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, neg);
         let mut vertical = neg;
-        for r in 0..band {
+        for r in r_lo..r_hi {
             let mut mask = [0i32; 8];
             let mut subst = [0i32; 8];
             let mut go = [0i32; 8];
@@ -132,6 +154,7 @@ unsafe fn trace_impl(
             for lane in 0..targets.len() {
                 let t = targets[lane];
                 let width = (t.d_end - t.d_begin) as usize;
+                let rows = super::simd_trace_narrow_portable::trace_rows(&t, query.len());
                 let q = t.d_begin + j0 as i32 + r as i32;
                 if j0 >= t.subject.len() || r >= width || q < 0 || q >= query.len() as i32 {
                     continue;
@@ -140,7 +163,7 @@ unsafe fn trace_impl(
                 let q = q as usize;
                 qposes[lane] = q;
                 let lower = (t.d_begin + j0 as i32).max(0) as usize;
-                indices[lane] = (j0 + 1) * (width + 2) + q + 1 - (lower + 1);
+                indices[lane] = (j0 + 1) * rows + q + 1 - (lower + 1);
                 let ql = query[q];
                 let sl = t.subject[j0];
                 subst[lane] = if let Some(m) = t.matrix {
@@ -203,7 +226,7 @@ unsafe fn trace_impl(
             if best[lane] == 0 {
                 return SwResult::default();
             }
-            let rows = (t.d_end - t.d_begin) as usize + 2;
+            let rows = super::simd_trace_narrow_portable::trace_rows(t, query.len());
             let at = |i: usize, j: usize| {
                 if j == 0 || j > t.subject.len() || i == 0 {
                     return 0;

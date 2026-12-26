@@ -541,3 +541,51 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 - Affects: BLAST-database input (`-d` pointing to a BLAST db). Severity: wrong output / out-of-bounds read
 - Upstream location: `src/data/blastdb/psq.cpp:85`. `sequence_index[oid + 1] - sequence_index[oid] - 1` underflows when consecutive offsets are equal or decreasing. The `.pin` index is not validated when it is loaded. (Not tested: this build has no BLAST-db support.)
 - Suggested fix: validate that the header and sequence offsets in `.pin` are strictly increasing when loading it.
+
+## Additional upstream bugs found in audit round 2
+
+### `--target-indexed` with a missing or mismatched `.seed_idx` hangs
+- Affects: `blastp/blastx --target-indexed`. Severity: hang
+- Reproduction: `diamond makedb --in db.faa -d db; diamond blastp -q q.faa -d db --target-indexed -o out.tsv` (no `makeidx` run), or run `makeidx` with different `--shape-mask`/sensitivity than the search.
+- Observed (upstream 2.1.24): never finishes. Expected: an error that the seed index is missing or incompatible.
+
+### `join_path` uses a backslash on macOS (Apple clang does not define `__unix`)
+- Affects: `--multiprocessing --parallel-tmpdir` and other parallel work-queue files on macOS. Severity: hang / wrong files
+- Upstream location: `src/util/parallel/multiprocessing.cpp:75` `join_path` chooses the separator with `#ifdef __unix`; Apple clang defines `__unix__`/`__APPLE__` but not `__unix`.
+- Observed: files literally named `pt\align_todo_000000` are created in the current directory and the worker hangs.
+- Suggested fix: test `_WIN32` for the backslash case instead.
+
+### Duplicate edges in `greedy-vertex-cover` over-count neighbours
+- Upstream location: `neighbor_count` swaps two iterators rather than the elements they point to, so duplicate `(a,b)` pairs are counted wrongly and the cover can differ from the intended algorithm.
+- Reproduction: an edge file containing the same pair twice; compare with the deduplicated file — the result should be identical but is not.
+
+### Taxonomy: descending taxids in names.dmp/nodes.dmp shrink the lookup tables; taxids above 2^31 wrap
+- Upstream uses `resize(taxid + 1)` per row (shrinks on a smaller later taxid) and parses taxids as int64 then casts to int32 (4294967306 becomes 10). Both silently produce wrong names/lineages.
+
+### Recursive `.pal` alias overflows the stack
+- `pal.cpp` recurses into nested aliases without a depth or visited check; `DBLIST "self"` in self.pal crashes.
+
+### arm64 popcount reads an uninitialized value
+- On arm64 the bit-count helper double-counts/reads uninitialized data, giving wrong filtered-sequence counts and `blocked_processing` decisions (logged statistics unreliable).
+
+### `realign -M 1K` runs extremely long on small inputs
+- 182 sequences did not finish in 60 s upstream (the port finishes immediately).
+
+### JSON output (`-f 104`) is not valid JSON with more than one query
+- Upstream location: `src/output/blast_tab_format.cpp:704-707` writes the record separator only when `hit_num != 0`, so the first record of every query after the first has no comma; a ',' query separator is also written between some join tasks (16+ queries).
+- Observed: `[{...}{...},{...}]`; `json.load` fails. The port writes a comma before every record except the first of the output.
+
+### blastx `normalized_bitscore` reads another query's/frame's self score
+- Upstream location: `src/align/output.cpp:56` and `src/output/join_blocks.cpp:227` call `self_aln_score(query_block_id)` on a table computed per context (6 per query, `src/data/block/block.cpp:190`).
+- Observed: the same alignment gets a different value depending on the other queries in the file. The port uses the HSP's own context (`query*6 + frame`).
+
+### Blocked blastx decodes a garbage `qframe` when no coordinate field is requested
+- Upstream location: intermediate records store `query_begin` only when the format needs HSP values; the join derives the frame from `query_begin` (0 when absent), e.g. `-3` instead of `-1`.
+- Reproduction: `diamond blastx -q q.fna -d db -b 0.00002 -c 3 -f 6 qseqid sseqid qframe bitscore` vs the same with `qstart` added. The port matches upstream here, except that it stores the start when `normalized_bitscore` needs the frame.
+
+### Stage-2 ungapped filter: saturated byte scores can never pass a cutoff >= 255
+- Upstream location: `src/dp/ungapped_simd.cpp:68-85` (byte kernels saturate at 255; on arm64/SSE4.1 builds the SIMD result overwrites the scalar one for every batch). With `--ungapped-evalue` small or a custom matrix whose cutoff is >= 255, hits disappear depending on how many subjects share a seed (or always, on arm64).
+- The port rescores saturated lanes with the scalar window score when the cutoff is >= 255.
+
+### `--custom-matrix` leaves the frameshift penalty uninitialized
+- Upstream location: `src/stats/score_matrix.cpp:159-175` (custom constructor never sets `frame_shift_`), `src/basic/config.cpp:841`. `-F N --custom-matrix` runs with an indeterminate penalty. The port uses N.

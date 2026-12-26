@@ -309,8 +309,11 @@ unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
     let go = v8_load(go);
     let ge = v8_load(ge);
     for col in 0..cols {
-        ch.fill(zero);
-        ce.fill(zero);
+        // Only rows whose query position is inside the query are computed
+        // (at most qlen per column, even for FULL_MATRIX bands of
+        // qlen + tlen diagonals); see `live_rows`.
+        let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
+        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [false; LANES];
         let mut profile = [[0i8; LANES]; 32];
@@ -329,7 +332,7 @@ unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
                 };
             }
         }
-        for r in 0..band {
+        for r in r_lo..r_hi {
             let q = i0 + col as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
@@ -421,8 +424,11 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
     let go = v16_load(go);
     let ge = v16_load(ge);
     for col in 0..cols {
-        ch.fill(zero);
-        ce.fill(zero);
+        // Only rows whose query position is inside the query are computed
+        // (at most qlen per column, even for FULL_MATRIX bands of
+        // qlen + tlen diagonals); see `live_rows`.
+        let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
+        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [false; LANES];
         let mut profile = [[0i16; LANES]; 32];
@@ -441,7 +447,7 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
                 };
             }
         }
-        for r in 0..band {
+        for r in r_lo..r_hi {
             let q = i0 + col as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
@@ -526,14 +532,17 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
     let mut ch = vec![zero; band];
     let mut pe = vec![zero; band + 1];
     let mut ce = vec![zero; band + 1];
-    let mut trace = allocate_trace(targets);
+    let mut trace = allocate_trace(targets, query.len());
     let mut best = [delta; LANES];
     let mut best_i = [0; LANES];
     let mut best_j = [0; LANES];
 
     for column in 0..cols {
-        ch.fill(zero);
-        ce.fill(zero);
+        // Only rows whose query position is inside the query are computed
+        // (at most qlen per column, even for FULL_MATRIX bands of
+        // qlen + tlen diagonals); see `live_rows`.
+        let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
+        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [false; LANES];
         let mut subject_pos = [0; LANES];
@@ -544,7 +553,7 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
                 subject_pos[lane] = pos as usize;
             }
         }
-        for r in 0..band {
+        for r in r_lo..r_hi {
             let q = i0 + column as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
@@ -603,9 +612,9 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
                     overflow_mask |= 1 << lane;
                 }
                 let target = targets[lane];
-                let width = (target.d_end - target.d_begin) as usize;
+                let rows = trace_rows(&target, query.len());
                 let lower = (target.d_begin + subject_pos[lane] as i32).max(0) as usize;
-                let idx = (subject_pos[lane] + 1) * (width + 2) + qpos - lower;
+                let idx = (subject_pos[lane] + 1) * rows + qpos - lower;
                 trace[lane][idx] = u8::from(SEMI_GLOBAL || scores[lane] > delta) * ACTIVE
                     | u8::from(scores[lane] == verticals[lane]) * GAP_V
                     | u8::from(scores[lane] == horizontals[lane]) * GAP_H
@@ -678,14 +687,17 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
     let mut ch = vec![zero; band];
     let mut pe = vec![zero; band + 1];
     let mut ce = vec![zero; band + 1];
-    let mut trace = allocate_trace(targets);
+    let mut trace = allocate_trace(targets, query.len());
     let mut best = [delta; LANES];
     let mut best_i = [0; LANES];
     let mut best_j = [0; LANES];
 
     for column in 0..cols {
-        ch.fill(zero);
-        ce.fill(zero);
+        // Only rows whose query position is inside the query are computed
+        // (at most qlen per column, even for FULL_MATRIX bands of
+        // qlen + tlen diagonals); see `live_rows`.
+        let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
+        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [false; LANES];
         let mut subject_pos = [0; LANES];
@@ -696,7 +708,7 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
                 subject_pos[lane] = pos as usize;
             }
         }
-        for r in 0..band {
+        for r in r_lo..r_hi {
             let q = i0 + column as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
@@ -751,9 +763,9 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
                     overflow_mask |= 1 << lane;
                 }
                 let target = targets[lane];
-                let width = (target.d_end - target.d_begin) as usize;
+                let rows = trace_rows(&target, query.len());
                 let lower = (target.d_begin + subject_pos[lane] as i32).max(0) as usize;
-                let idx = (subject_pos[lane] + 1) * (width + 2) + qpos - lower;
+                let idx = (subject_pos[lane] + 1) * rows + qpos - lower;
                 trace[lane][idx] = u8::from(SEMI_GLOBAL || scores[lane] > delta) * ACTIVE
                     | u8::from(scores[lane] == verticals[lane]) * GAP_V
                     | u8::from(scores[lane] == horizontals[lane]) * GAP_H
@@ -792,14 +804,44 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-fn allocate_trace(targets: &[TraceTarget<'_>]) -> Vec<Vec<u8>> {
+fn allocate_trace(targets: &[TraceTarget<'_>], query_len: usize) -> Vec<Vec<u8>> {
     targets
         .iter()
-        .map(|t| {
-            let width = (t.d_end - t.d_begin) as usize;
-            vec![0; (t.subject.len() + 1) * (width + 2)]
-        })
+        .map(|t| vec![0; (t.subject.len() + 1) * trace_rows(t, query_len)])
         .collect()
+}
+
+/// Trace column stride. A column holds at most `min(band, qlen)` live cells
+/// (indexed from the column's first live query position), so FULL_MATRIX
+/// bands of qlen + tlen diagonals need only qlen rows per column, as upstream.
+pub(crate) fn trace_rows(t: &TraceTarget<'_>, query_len: usize) -> usize {
+    ((t.d_end - t.d_begin).max(0) as usize).min(query_len) + 2
+}
+
+/// Rows `r` of the common band whose query position `i0 + col + r` lies in
+/// `[0, query_len)`. Other rows are masked out and never written.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn live_rows(i0: i32, col: usize, query_len: usize, band: usize) -> (usize, usize) {
+    let base = i64::from(i0) + col as i64;
+    let lo = (-base).clamp(0, band as i64);
+    let hi = (query_len as i64 - base).clamp(lo, band as i64);
+    (lo as usize, hi as usize)
+}
+
+/// Equivalent of clearing the whole H/E columns before computing rows
+/// `[lo, hi)`: the next column only reads H rows `[lo - 1, hi)` and E rows
+/// `[lo, hi]`, so clearing the two boundary cells around the computed range is
+/// enough (older entries outside it are never read again).
+pub(crate) fn clear_rows<T: Copy>(h: &mut [T], e: &mut [T], lo: usize, hi: usize, hz: T, ez: T) {
+    let from = lo.saturating_sub(1);
+    let h_to = (hi + 1).min(h.len());
+    if from < h_to {
+        h[from..h_to].fill(hz);
+    }
+    let e_to = (hi + 1).min(e.len());
+    if from < e_to {
+        e[from..e_to].fill(ez);
+    }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
@@ -823,7 +865,7 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
             if scores[lane] == 0 || overflow_mask & (1 << lane) != 0 {
                 return SwResult::default();
             }
-            let rows = (target.d_end - target.d_begin) as usize + 2;
+            let rows = trace_rows(target, query.len());
             let at = |i: usize, j: usize| {
                 if i == 0 || j == 0 || j > target.subject.len() {
                     return 0;

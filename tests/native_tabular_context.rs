@@ -1,6 +1,8 @@
 //! Concrete tabular callbacks against the immutable source's output files.
 #[path = "support/source_startup.rs"]
 mod source_startup;
+#[path = "support/json_records.rs"]
+mod json_records;
 
 use std::path::Path;
 use std::process::Command;
@@ -86,12 +88,18 @@ fn tabular_fields_retain_real_context_across_native_block_merging() {
                 columns[0],
                 String::from_utf8_lossy(&result.stderr)
             );
-            assert_eq!(
-                std::fs::read(&output).unwrap(),
-                expected,
-                "{}/p{threads}",
-                columns[0]
-            );
+            let mut actual = std::fs::read(&output).unwrap();
+            let mut expected = expected.clone();
+            // blastx normalized_bitscore: upstream reads another frame's self
+            // score (OUT-4); compare every other column byte for byte.
+            if let (true, Some(column)) = (
+                columns[1] == "blastx",
+                columns[5].split(',').position(|f| f == "normalized_bitscore"),
+            ) {
+                actual = json_records::mask_tsv_column(&actual, column);
+                expected = json_records::mask_tsv_column(&expected, column);
+            }
+            assert_eq!(actual, expected, "{}/p{threads}", columns[0]);
             checked += 1;
         }
     }
@@ -351,7 +359,16 @@ fn flat_json_preserves_source_callbacks_and_separator_quirks() {
     for row in cases.lines() {
         let columns = row.split('\t').collect::<Vec<_>>();
         assert_eq!(columns.len(), 8);
-        let expected = std::fs::read(fixtures.join(format!("{}.out", columns[0]))).unwrap();
+        // Upstream JSON lacks commas at query boundaries (OUT-3).
+        let mut expected = json_records::upstream_json_to_port(
+            &std::fs::read(fixtures.join(format!("{}.out", columns[0]))).unwrap(),
+        );
+        // blastx normalized_bitscore: upstream reads another frame's self
+        // score (OUT-4).
+        let mask = columns[1] == "blastx";
+        if mask {
+            expected = json_records::mask_json_key(&expected, "normalized_bitscore");
+        }
         for (threads, memory) in [("1", "16G"), ("4", "0G")] {
             let output = temporary.join("output.json");
             let mut process = Command::new(binary);
@@ -389,11 +406,11 @@ fn flat_json_preserves_source_callbacks_and_separator_quirks() {
                 columns[0],
                 String::from_utf8_lossy(&result.stderr)
             );
-            assert_wire(
-                std::fs::read(output).unwrap(),
-                &expected,
-                &format!("{}/p{threads}", columns[0]),
-            );
+            let mut actual = std::fs::read(output).unwrap();
+            if mask {
+                actual = json_records::mask_json_key(&actual, "normalized_bitscore");
+            }
+            assert_wire(actual, &expected, &format!("{}/p{threads}", columns[0]));
             checked += 1;
         }
     }
@@ -429,8 +446,13 @@ fn masked_search_reports_original_subject_sequences() {
                 let label = format!("{command}.mask{mask}.b{block}");
                 for algorithm in ["0", "1"] {
                     let suffix = if algorithm == "1" { ".algo1" } else { "" };
-                    let expected =
+                    let mut expected =
                         std::fs::read(fixtures.join(format!("{label}{suffix}.tsv"))).unwrap();
+                    // Column 7 is normalized_bitscore; upstream blastx reads
+                    // another frame's self score (OUT-4).
+                    if command == "blastx" {
+                        expected = json_records::mask_tsv_column(&expected, 7);
+                    }
                     for (threads, memory) in [("1", "16G"), ("4", "0G")] {
                         let output = temporary.join("output.tsv");
                         let result = Command::new(binary)
@@ -473,11 +495,11 @@ fn masked_search_reports_original_subject_sequences() {
                             "{label}: {}",
                             String::from_utf8_lossy(&result.stderr)
                         );
-                        assert_wire(
-                            std::fs::read(output).unwrap(),
-                            &expected,
-                            &format!("{label}/a{algorithm}/p{threads}"),
-                        );
+                        let mut actual = std::fs::read(output).unwrap();
+                        if command == "blastx" {
+                            actual = json_records::mask_tsv_column(&actual, 7);
+                        }
+                        assert_wire(actual, &expected, &format!("{label}/a{algorithm}/p{threads}"));
                     }
                 }
             }

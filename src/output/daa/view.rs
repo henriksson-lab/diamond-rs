@@ -45,16 +45,26 @@ impl Default for DaaViewRuntimeConfig<'_> {
 /// Rust counterpart of C++ `ViewWriter`.
 pub struct ViewWriter<W> {
     writer: W,
+    json: crate::output::format::JsonFirstRecord,
 }
 
 impl<W: Write> ViewWriter<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            json: Default::default(),
+        }
+    }
+
+    /// Drops the first JSON record's leading comma (format::JsonFirstRecord).
+    pub fn with_json(mut self, is_json: bool) -> Self {
+        self.json = crate::output::format::JsonFirstRecord::new(is_json);
+        self
     }
 
     /// C++ `ViewWriter::operator()(TextBuffer&)`.
     pub fn consume(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
-        self.writer.write_all(buf)?;
+        self.json.write(&mut self.writer, buf)?;
         buf.clear();
         Ok(())
     }
@@ -218,7 +228,8 @@ pub fn view_daa<W: Write + Seek, N: DaaName>(
     }
     write_header(output, daa, format, runtime, first_record.as_ref())?;
 
-    let mut writer = ViewWriter::new(output);
+    let mut writer = ViewWriter::new(output)
+        .with_json(matches!(format, DaaViewFormat::Tabular(format) if format.is_json));
     if first_record.is_some() {
         writer.consume(&mut first_output)?;
     }

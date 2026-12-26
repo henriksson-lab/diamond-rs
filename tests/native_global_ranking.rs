@@ -1,6 +1,8 @@
 //! Source-frozen two-phase ranking, final full extension and ordered output.
 #[path = "support/source_startup.rs"]
 mod source_startup;
+#[path = "support/json_records.rs"]
+mod json_records;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +42,11 @@ fn database(directory: &Path) -> PathBuf {
 }
 
 fn expected(mut bytes: Vec<u8>, format: &str, invocation: &str, database: &str) -> Vec<u8> {
+    // Upstream JSON lacks commas at query boundaries; the port writes valid
+    // JSON (OUT-3).
+    if format == "104" {
+        bytes = json_records::upstream_json_to_port(&bytes);
+    }
     if ["edge", "null"].contains(&format) {
         return bytes;
     }

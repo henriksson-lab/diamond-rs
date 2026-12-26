@@ -154,6 +154,14 @@ where
                 cfg.score_matrix,
                 &mut scores[..n],
             );
+            simd_ungapped::rescore_saturated(
+                query_clipped,
+                &subjects[..n],
+                window_clipped,
+                cfg.score_matrix,
+                cfg.score_cutoff,
+                &mut scores[..n],
+            );
         }
 
         for j in 0..n {

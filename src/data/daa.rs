@@ -1148,7 +1148,6 @@ pub fn view_query_tabular_with_options<N: DaaName>(
     let mut matches = r.begin(file, score_matrix);
     let first = matches.next().transpose()?;
     let top_score = first.as_ref().map(|m| m.hsp.score).unwrap_or(0);
-    let mut json_records_written = 0usize;
     // C++ reuses one Match/HspContext while advancing the DAA iterator. Keep
     // the query frames and query title owned once per query record rather than
     // cloning them, the target title, and the packed transcript for every row.
@@ -1198,7 +1197,9 @@ pub fn view_query_tabular_with_options<N: DaaName>(
             write_tabular_context_row_json_bytes(
                 out,
                 &context,
-                json_records_written != 0,
+                // Every record carries its separator; the ordered view writer
+                // drops the first one of the output (format::JsonFirstRecord).
+                true,
                 &format.fields,
                 file.mode() == 3,
                 frame_shift,
@@ -1210,7 +1211,6 @@ pub fn view_query_tabular_with_options<N: DaaName>(
                 None,
             )
             .map_err(|e| e.to_string())?;
-            json_records_written += 1;
         } else if format
             .fields
             .contains(&crate::output::format::FieldId::FullQSeqMate)

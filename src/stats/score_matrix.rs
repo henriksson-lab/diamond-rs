@@ -1100,6 +1100,14 @@ impl ScoreMatrix {
         self.gap_extend
     }
 
+    /// Sets the frameshift penalty (-F). The custom-matrix constructors
+    /// leave it at 0; upstream's custom constructor never initializes it and
+    /// reads an indeterminate value (see UPSTREAM_BUGS.md).
+    pub fn with_frame_shift(mut self, frame_shift: i32) -> Self {
+        self.frame_shift = frame_shift;
+        self
+    }
+
     pub fn frame_shift(&self) -> i32 {
         self.frame_shift
     }

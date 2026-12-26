@@ -679,15 +679,16 @@ fn run_tabular_with_options(config: &ViewConfig, runtime: &RuntimeOptions) -> io
     )
     .map_err(io::Error::other)?;
     out.write_all(&header)?;
+    let mut json = crate::output::format::JsonFirstRecord::new(format.is_json);
     if let Some((_, query_out)) = first {
-        out.write_all(&query_out)?;
+        json.write(&mut out, &query_out)?;
         run_remaining_view_workers(
             &mut daa,
             &config.daa_file,
             config.threads,
             config.file_buffer_size,
             render,
-            |query_out| out.write_all(query_out),
+            |query_out| json.write(&mut out, query_out),
         )?;
     }
     out.write_all(print_tabular_footer(format.is_json).as_bytes())?;
@@ -1534,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_tabular_json_preserves_upstream_query_boundary_bytes() {
+    fn test_run_tabular_json_separates_records_across_query_boundary() {
         let id = VIEW_TEST_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let input = std::env::temp_dir().join(format!(
             "diamond_rs_view_multi_json_input_{}_{}.daa",
@@ -1603,14 +1604,16 @@ mod tests {
                 "\t\"qseqid\":\"query0\",\n",
                 "\t\"sseqid\":\"ref0\",\n",
                 "\t\"score\":30\n",
-                "\t}\n\t{\n",
+                // Upstream writes no comma at a query boundary (invalid
+                // JSON); the port separates every record (OUT-3).
+                "\t},\n\t{\n",
                 "\t\"qseqid\":\"query1\",\n",
                 "\t\"sseqid\":\"ref0\",\n",
                 "\t\"score\":29\n",
                 "\t}\n]"
             )
         );
-        assert!(actual.contains("\t}\n\t{\n"));
+        assert!(!actual.contains("\t}\n\t{\n"));
 
         let _ = std::fs::remove_file(input);
         let _ = std::fs::remove_file(output);

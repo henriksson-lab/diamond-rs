@@ -1242,6 +1242,14 @@ fn filter_query_candidates_impl<
                 score_matrix,
                 &mut scores[..chunk_len],
             );
+            crate::dp::simd_ungapped::rescore_saturated(
+                query_window,
+                &subject_windows[..chunk_len],
+                window_clipped,
+                score_matrix,
+                cutoff,
+                &mut scores[..chunk_len],
+            );
         }
         for (hit_index, &score) in scores[..chunk_len].iter().enumerate() {
             if score <= cutoff {
@@ -1860,12 +1868,45 @@ pub(crate) fn validate_added_self_targets(
 
 // The translated serializer abandons pending bytes on error and is finalized
 // explicitly on success, including the gzip trailer.
-enum NativeBlockOutput {
+enum NativeBlockSink {
     File(crate::util::io::OutputFile),
     Discard(io::Sink),
     Consumer(Box<dyn Write + Send>),
 }
+/// Ordered final output stream. `json` drops the leading comma of the first
+/// JSON record written after the '[' header (format::JsonFirstRecord).
+struct NativeBlockOutput {
+    sink: NativeBlockSink,
+    json: format::JsonFirstRecord,
+}
+impl From<NativeBlockSink> for NativeBlockOutput {
+    fn from(sink: NativeBlockSink) -> Self {
+        Self {
+            sink,
+            json: format::JsonFirstRecord::default(),
+        }
+    }
+}
 impl NativeBlockOutput {
+    /// Writes a tabular header; a JSON header arms first-record handling.
+    fn write_tabular_header(
+        &mut self,
+        format: &crate::output::blast_tab_format::ByteBlastTabFormat,
+    ) -> io::Result<()> {
+        self.write_all(&format.header_bytes().map_err(io::Error::other)?)?;
+        if format.config.json {
+            self.json.arm();
+        }
+        Ok(())
+    }
+    fn new(config: &BlastpConfig, daa: bool) -> io::Result<Self> {
+        NativeBlockSink::new(config, daa).map(Self::from)
+    }
+    fn close(&mut self) -> io::Result<()> {
+        self.sink.close()
+    }
+}
+impl NativeBlockSink {
     fn new(config: &BlastpConfig, daa: bool) -> io::Result<Self> {
         if daa && config.output.is_none() {
             return Err(io::Error::other("DAA output requires -a/--daa or -o/--out"));
@@ -1913,6 +1954,19 @@ impl NativeBlockOutput {
 }
 impl Write for NativeBlockOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let stripped = self.json.strip(bytes);
+        if stripped.len() != bytes.len() {
+            self.sink.write_all(stripped)?;
+            return Ok(bytes.len());
+        }
+        self.sink.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+impl Write for NativeBlockSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
             Self::File(file) => {
                 file.write_raw(bytes).map_err(io::Error::other)?;
@@ -1932,7 +1986,7 @@ impl Write for NativeBlockOutput {
 }
 impl std::io::Seek for NativeBlockOutput {
     fn seek(&mut self, position: std::io::SeekFrom) -> io::Result<u64> {
-        let Self::File(file) = self else {
+        let NativeBlockSink::File(file) = &mut self.sink else {
             return Err(io::Error::other("output is not seekable"));
         };
         let (offset, origin) = match position {
@@ -2052,7 +2106,7 @@ impl NativeQueryRenderer<'_> {
         frames: &[&[Letter]],
         mate: Option<&[Letter]>,
         quality: &[u8],
-        query_self_aln_score: Option<f64>,
+        query_self_aln_score: Option<&[f64]>,
         matches: Vec<Match>,
         subjects: &S,
         matrix: &ScoreMatrix,
@@ -2147,6 +2201,9 @@ impl NativeSearchWriter {
         let separator = self
             .tabular
             .as_ref()
+            // JSON records carry their own separator (format::JsonFirstRecord);
+            // upstream's extra ',' between join tasks is not written.
+            .filter(|format| !format.format.is_json)
             .map(|format| format.format.query_separator)
             .filter(|separator| *separator != '\0')
             .map(|separator| separator as u8);
@@ -2211,7 +2268,7 @@ impl NativeSearchWriter {
             config,
             sequence_count,
             2,
-            Some(NativeBlockOutput::Consumer(consumer)),
+            Some(NativeBlockSink::Consumer(consumer).into()),
         )
     }
 
@@ -2296,9 +2353,19 @@ impl NativeSearchWriter {
         } else if self.daa {
             HspValues::TRANSCRIPT
         } else {
-            self.fields
+            let values = self
+                .fields
                 .iter()
-                .fold(HspValues::NONE, |values, field| values | field.hsp_values())
+                .fold(HspValues::NONE, |values, field| values | field.hsp_values());
+            if self.query_mode == 3 && self.fields.contains(&FieldId::NormalizedBitscore) {
+                // normalized_bitscore needs the HSP's frame (per-frame query
+                // self score). Joined records derive it from query_begin,
+                // which is not stored when no coordinate is requested (upstream
+                // then decodes a garbage frame). Store the start.
+                values | HspValues::QUERY_START
+            } else {
+                values
+            }
         };
         let values = values
             | self
@@ -2351,8 +2418,7 @@ impl NativeSearchWriter {
                 self.query_mode,
             )?;
         } else if let Some(format) = &self.tabular {
-            self.output
-                .write_all(&format.header_bytes().map_err(io::Error::other)?)?;
+            self.output.write_tabular_header(format)?;
         }
         Ok(())
     }
@@ -2379,7 +2445,7 @@ impl NativeSearchWriter {
         frames: &[&[Letter]],
         mate: Option<&[Letter]>,
         quality: &[u8],
-        query_self_aln_score: Option<f64>,
+        query_self_aln_score: Option<&[f64]>,
         matches: Vec<Match>,
         subjects: &S,
         matrix: &ScoreMatrix,
@@ -2411,7 +2477,7 @@ impl NativeSearchWriter {
         frames: &[&[Letter]],
         mate: Option<&[Letter]>,
         quality: &[u8],
-        query_self_aln_score: Option<f64>,
+        query_self_aln_score: Option<&[f64]>,
         matches: Vec<Match>,
         subjects: &S,
         matrix: &ScoreMatrix,
@@ -3104,6 +3170,7 @@ pub(crate) fn native_score_matrix_with_tuning_bytes(
             tuning.stop_match_score,
             letters,
         )
+        .map(|matrix| matrix.with_frame_shift(frame_shift))
     }
 }
 
@@ -4957,8 +5024,13 @@ fn run_impl(
         // search modes; sensitivity itself is not a bypass. Keeping all hits for
         // very/ultra-sensitive searches inflated the spill file by two orders of
         // magnitude (and subsequently decoded those unnecessary hits into RAM).
-        let skip_left_most =
-            setup.minimizer_window > 0 || setup.sketch_size > 0 || linear_stage1_query;
+        // Upstream stage2.h: minimizer/sketch and every linearized stage-1
+        // mode (query, target incl. `_lin` iterate rounds, combo) skip it.
+        let skip_left_most = setup.minimizer_window > 0
+            || setup.sketch_size > 0
+            || linear_stage1_query
+            || linear_stage1_target
+            || linear_stage1_combo;
         // Select the stage-2 kernel once. A tiny const-generic trampoline keeps
         // CPU-feature branches out of the batch loop without cloning the much
         // larger partition worker for every ISA.
@@ -5772,7 +5844,7 @@ fn run_impl(
     };
 
     let mut text_writer = if capture.is_some() || edge_output.is_some() {
-        Some(NativeBlockOutput::Discard(io::sink()))
+        Some(NativeBlockOutput::from(NativeBlockSink::Discard(io::sink())))
     } else if daa_output {
         None
     } else {
@@ -5805,7 +5877,7 @@ fn run_impl(
     let gapped_filter_diag_score = setup.gapped_filter_diag_score;
 
     if let (Some(format), Some(writer)) = (tabular_format.as_ref(), text_writer.as_mut()) {
-        writer.write_all(&format.header_bytes().map_err(io::Error::other)?)?;
+        writer.write_tabular_header(format)?;
     }
     if let (Some(format), Some(writer)) = (context_format, text_writer.as_mut()) {
         let first = if let Some(groups) = translated_groups.as_ref() {
@@ -6124,7 +6196,7 @@ fn run_impl(
                 config.report_unaligned,
                 &config.sam,
                 &config.tuning.output,
-                query_self_aln_scores.get(query_idx).copied(),
+                super::search_output::query_self_aln_scores(&query_self_aln_scores, query_idx, 1),
             )?;
             crate::basic::statistics::merge_statistics(&output_statistics);
             return Ok(QueryOutput::Tabular { bytes, rows });
@@ -6142,7 +6214,7 @@ fn run_impl(
             &query_contexts,
             None,
             query_rec.quality.as_deref().unwrap_or(b""),
-            query_self_aln_scores.get(query_idx).copied(),
+            super::search_output::query_self_aln_scores(&query_self_aln_scores, query_idx, 1),
             matches,
             &native_subjects,
         )?;
@@ -6460,7 +6532,7 @@ fn run_impl(
                     config.report_unaligned,
                     &config.sam,
                     &config.tuning.output,
-                    query_self_aln_scores.get(query_idx).copied(),
+                    super::search_output::query_self_aln_scores(&query_self_aln_scores, query_idx, 6),
                 )?;
                 crate::basic::statistics::merge_statistics(&output_statistics);
                 return Ok(QueryOutput::Tabular { bytes, rows });
@@ -6478,7 +6550,7 @@ fn run_impl(
                 &group.frames,
                 group.mate_sequence,
                 group.quality,
-                query_self_aln_scores.get(query_idx).copied(),
+                super::search_output::query_self_aln_scores(&query_self_aln_scores, query_idx, 6),
                 matches,
                 &native_subjects,
             )?;

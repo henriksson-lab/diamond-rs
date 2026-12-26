@@ -203,7 +203,8 @@ impl Worker<'_> {
                 self.config.tuning.search_block.reference
             },
             clustering_filter: self.config.tuning.output.clustering_filter.clone(),
-            clustering_query_self_score: query.self_aln_score,
+            // First context, as in the non-blocked path (query_idx * 6 for blastx).
+            clustering_query_self_score: query.self_aln_score.and_then(|s| s.first().copied()),
             clustering_target_self_scores: self
                 .config
                 .tuning

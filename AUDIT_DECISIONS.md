@@ -154,11 +154,56 @@ accepts go behind the opt-in `validateinput` cargo feature.
   upstream SWIPE uses M[subject][query] but its ungapped stage M[query][subject]
   (self-inconsistent). Kept Rust's consistent orientation.
 
+### Round 2 deep fixes
+- **JSON (-f 104) is valid JSON.** Every record is written with a leading
+  comma and the single ordered writer after the `[` header drops the first
+  one (`format::JsonFirstRecord`; search/blocked join via `NativeBlockOutput`,
+  `view`). Upstream's extra ',' between join tasks is not written. Records
+  are otherwise byte-identical; header/footer unchanged (`--header` comment
+  lines still precede `[`, as upstream). Not covered: `--unal 1` (writes a
+  tabular line inside the JSON in both builds) and `--multiprocessing` chunk
+  files (each chunk starts with a comma; the chunks are not one document).
+- **blastx normalized_bitscore** uses the self score of the HSP's own frame
+  (`query*6 + frame`) in the normal, blocked-join, MPP and frameshift paths,
+  so the value no longer depends on the other queries. Blocked join derives
+  the frame from `query_begin`, which upstream does not store when no
+  coordinate field is requested (qframe then decodes as garbage, e.g. -3 for
+  -1, in both builds); with normalized_bitscore the intermediate records now
+  keep the query start, so `qframe` is also correct in that combination.
+  blastp is unchanged (byte-identical to upstream).
+- **realign row order** matches upstream. Cause: on hosts without the AVX2
+  endpoint kernel, the scalar fallback of the FULL_MATRIX COORDS pass never
+  promoted saturating 8-bit/16-bit lanes (it computed exact scores), so the
+  upstream overflow re-run order was lost. It now promotes `score >= 255/65535`
+  like the vector kernels (dp/swipe.rs). realign r5 and fams: identical;
+  big/big2: 0/1 differing rows (was 113/251; the 1 is the known FMA
+  approx_pident rounding).
+- **Stage-2 ungapped saturation:** when the cutoff is >= 255, lanes saturated
+  at 255 by the byte kernels are rescored with the exact scalar window score
+  (`rescore_saturated`), so hits no longer depend on how many subjects share
+  a seed. Cutoffs < 255 (all built-in matrices at default e-values) are
+  untouched; default runs byte-identical.
+- **`--custom-matrix` with `-F`** works: the frameshift penalty is passed into
+  the custom matrix (`ScoreMatrix::with_frame_shift`). Upstream reads an
+  uninitialized value. Same alignments/raw scores as built-in BLOSUM62 -F
+  (e-values differ by the ALP Lambda/K note above).
+- **Linearized stage 1 (`--linsearch`, `--lin-combo`, `_lin` iterate rounds)**
+  skips the left-most filter like upstream stage2.h (only the query-linear
+  mode did); lost hits (incl. identical self hits) are back, byte-identical to
+  upstream on scop.faa (blastp and blastx).
+- **Full-matrix band cost:** the NEON/SSE kernels (narrow i8/i16 and i32
+  trace/score) compute only the rows inside the query (<= qlen per column) and
+  store the trace with a stride of min(band, qlen)+2, so FULL_MATRIX (band
+  qlen+tlen) is O(qlen*tlen) in time and memory like upstream. 300 aa vs
+  80 kaa `--ext full`: 5.2 s/1.49 GB -> 0.21 s (RSS = the ~135 MB process
+  baseline). Byte-identical to upstream for --ext full, --swipe,
+  --global-ranking, --iterate, --linsearch (arm64 and x86_64-SSE via Rosetta).
+  *Open:* the x86 AVX2 trace kernels (`simd_trace_upstream.rs` trace_i8/i16,
+  `simd_trace.rs` i32) still loop over and store the whole band; not changed
+  because no AVX2 host was available to verify. `--swipe` on arm64 is still
+  ~10x upstream because its score-only FULL_MATRIX pass uses the scalar
+  `full_score_endpoint` (no NEON endpoint kernel); that is linear, not
+  quadratic.
+
 ### Open (queued for a dedicated fix pass)
-- JSON (-f 104) commas between queries (invalid JSON in both builds).
-- blastx normalized_bitscore looks up the self score by query index in a
-  per-frame table (wrong query/frame; upstream bug copied).
-- `realign` member row order vs upstream (8-bit overflow re-run order).
-- Stage-2 ungapped filter saturates at 255 for batches >= 4 subjects.
-- `--custom-matrix` with `-F` rejected (upstream runs with an uninitialized
-  frameshift penalty).
+- x86 AVX2 FULL_MATRIX trace kernels: band-wide loops/trace (see above).

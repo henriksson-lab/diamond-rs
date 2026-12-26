@@ -143,6 +143,25 @@ pub(crate) fn self_alignment_scores_with_window(
         .collect()
 }
 
+/// Query self-alignment score of the HSP's own context. `scores` holds one
+/// value per query context (1 for blastp, 6 frames for blastx), built like
+/// upstream `Block::compute_self_aln`. Upstream output reads the context table
+/// at the query's block id instead (see UPSTREAM_BUGS.md, normalized_bitscore);
+/// for blastp both are the same value.
+pub(crate) fn context_self_aln_score(scores: Option<&[f64]>, frame: i32) -> Option<f64> {
+    let scores = scores?;
+    if scores.len() == 1 {
+        scores.first().copied()
+    } else {
+        usize::try_from(frame).ok().and_then(|frame| scores.get(frame).copied())
+    }
+}
+
+/// Query self-alignment scores of query `query` in a per-context table.
+pub(crate) fn query_self_aln_scores(scores: &[f64], query: usize, contexts: usize) -> Option<&[f64]> {
+    scores.get(query * contexts..(query + 1) * contexts)
+}
+
 /// Concrete Output::Info/HspContext adapter for the complete tabular callbacks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_tabular_query<W: Write, S: SearchSubjects + ?Sized>(
@@ -155,7 +174,7 @@ pub(crate) fn write_tabular_query<W: Write, S: SearchSubjects + ?Sized>(
     frames: &[&[Letter]],
     mate: Option<&[Letter]>,
     quality: &[u8],
-    query_self_aln_score: Option<f64>,
+    query_self_aln_score: Option<&[f64]>,
     matches: Vec<Match>,
     database: &S,
 ) -> io::Result<u64> {
@@ -188,7 +207,7 @@ pub(crate) fn write_tabular_query_state<W: Write, S: SearchSubjects + ?Sized>(
     frames: &[&[Letter]],
     mate: Option<&[Letter]>,
     quality: &[u8],
-    query_self_aln_score: Option<f64>,
+    query_self_aln_score: Option<&[f64]>,
     matches: Vec<Match>,
     database: &S,
     aligned: bool,
@@ -223,7 +242,7 @@ pub(crate) fn write_tabular_query_state<W: Write, S: SearchSubjects + ?Sized>(
         query_oid,
         query_id,
         query_self_aln_score: if needs_self {
-            query_self_aln_score
+            context_self_aln_score(query_self_aln_score, 0)
                 .ok_or_else(|| io::Error::other("Missing query self-alignment score"))?
         } else {
             0.0
@@ -248,6 +267,11 @@ pub(crate) fn write_tabular_query_state<W: Write, S: SearchSubjects + ?Sized>(
         context.hit_num = hit_num as u32;
         for (hsp_num, hsp) in target.hsps.into_iter().enumerate() {
             context.hsp = hsp;
+            if needs_self {
+                context.query_self_aln_score =
+                    context_self_aln_score(query_self_aln_score, context.hsp.frame)
+                        .ok_or_else(|| io::Error::other("Missing query self-alignment score"))?;
+            }
             if format
                 .format
                 .fields
@@ -471,7 +495,7 @@ impl SearchFormat {
         report_unaligned: i32,
         sam: &SamOptions,
         controls: &super::blastp::SearchOutputOptions,
-        query_self_aln_score: Option<f64>,
+        query_self_aln_score: Option<&[f64]>,
     ) -> io::Result<(Vec<u8>, u64)> {
         self.query_with_query_mode(
             query_id,
@@ -507,7 +531,7 @@ impl SearchFormat {
         report_unaligned: i32,
         sam: &SamOptions,
         controls: &super::blastp::SearchOutputOptions,
-        query_self_aln_score: Option<f64>,
+        query_self_aln_score: Option<&[f64]>,
     ) -> io::Result<(Vec<u8>, u64)> {
         let aligned = matches.iter().any(|target| !target.hsps.is_empty());
         self.query_with_query_mode_state(
@@ -545,7 +569,7 @@ impl SearchFormat {
         report_unaligned: i32,
         sam: &SamOptions,
         controls: &super::blastp::SearchOutputOptions,
-        query_self_aln_score: Option<f64>,
+        query_self_aln_score: Option<&[f64]>,
         aligned: bool,
     ) -> io::Result<(Vec<u8>, u64)> {
         let translated = query_mode == 3;
@@ -584,7 +608,7 @@ impl SearchFormat {
             } else {
                 frames.iter().map(|frame| frame.to_vec()).collect()
             },
-            query_self_aln_score: query_self_aln_score.unwrap_or(0.0),
+            query_self_aln_score: context_self_aln_score(query_self_aln_score, 0).unwrap_or(0.0),
             query_source_len: source_len,
             query_len: source_len,
             query_title: crate::util::sequence::c_string_bytes(title).to_vec(),
@@ -611,6 +635,8 @@ impl SearchFormat {
             for (hsp_num, hsp) in target.hsps.into_iter().enumerate() {
                 context.hsp = hsp;
                 context.hsp_num = hsp_num as u32;
+                context.query_self_aln_score =
+                    context_self_aln_score(query_self_aln_score, context.hsp.frame).unwrap_or(0.0);
                 match self {
                     Self::Pairwise => PairwiseFormat
                         .print_match_bytes(&mut out, &context, matrix, translated, blastn)?,

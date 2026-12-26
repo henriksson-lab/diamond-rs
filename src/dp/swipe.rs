@@ -1899,8 +1899,11 @@ fn dispatch_swipe_with_scratch(
                         &mut scratch.score,
                     )
                 };
-                if full_dummy_rows
-                    && score_bin < 2
+                // A byte/word SIMD lane saturates at this score whether or not
+                // it carries dummy rows; the scalar fallback must promote the
+                // same targets (and in the same order) as the vector kernels
+                // and upstream, or FULL_MATRIX output order changes (C-2).
+                if score_bin < 2
                     && sw.score
                         >= if p.flags.any(Flags::SEMI_GLOBAL) {
                             [127, 32767][score_bin]

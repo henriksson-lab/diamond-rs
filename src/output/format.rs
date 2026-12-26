@@ -1844,6 +1844,43 @@ pub fn print_tabular_header_bytes(
     Ok(out)
 }
 
+/// Ordered JSON (-f 104) record stream state. Upstream writes the record
+/// separator only when `hit_num != 0` (plus a ',' between some join tasks),
+/// so its output is not valid JSON (see UPSTREAM_BUGS.md). Every JSON record
+/// is rendered with a leading ',' instead, and the single ordered writer that
+/// follows the '[' header drops the comma of the first record it emits.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsonFirstRecord {
+    pending: bool,
+}
+
+impl JsonFirstRecord {
+    pub fn new(is_json: bool) -> Self {
+        Self { pending: is_json }
+    }
+
+    pub fn arm(&mut self) {
+        self.pending = true;
+    }
+
+    /// Returns `bytes` with the first record's leading comma removed.
+    pub fn strip<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        if !self.pending || bytes.is_empty() {
+            return bytes;
+        }
+        self.pending = false;
+        match bytes.first() {
+            Some(b',') => &bytes[1..],
+            _ => bytes,
+        }
+    }
+
+    pub fn write<W: Write + ?Sized>(&mut self, out: &mut W, bytes: &[u8]) -> io::Result<()> {
+        let bytes = self.strip(bytes);
+        out.write_all(bytes)
+    }
+}
+
 /// Matches C++ `TabularFormat::print_footer()`.
 pub fn print_tabular_footer(is_json: bool) -> &'static str {
     if is_json {

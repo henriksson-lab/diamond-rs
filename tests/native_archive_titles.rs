@@ -1,6 +1,8 @@
 //! Archive title policies preserve the source dictionary and real separators.
 #[path = "support/source_startup.rs"]
 mod source_startup;
+#[path = "support/json_records.rs"]
+mod json_records;
 
 use diamond::commands::blastp::{self, ArchiveOptions, BlastpConfig, TranslatedQueryLayout};
 use diamond::data::{block::Block, daa::DaaFile, fasta};
@@ -58,6 +60,13 @@ fn compare(actual: &[u8], expected: &[u8], label: &str) {
     );
 }
 fn expected_metadata(bytes: Vec<u8>, format: &str, invocation: &str, database: &str) -> Vec<u8> {
+    // Upstream JSON lacks commas at query boundaries; the port writes valid
+    // JSON (OUT-3).
+    let bytes = if format == "104" {
+        json_records::upstream_json_to_port(&bytes)
+    } else {
+        bytes
+    };
     if format == "edge" || format == "100" {
         return bytes;
     }
