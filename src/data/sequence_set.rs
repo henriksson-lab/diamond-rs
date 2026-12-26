@@ -88,15 +88,19 @@ where
         if n == 0 {
             return;
         }
-        let offset = self.raw_len() - s.limits[0];
+        // Works whether or not either side already carries its trailing
+        // perimeter (decoded BLAST-db packages do not): copy the records
+        // with their per-record padding, then re-add the perimeter.
+        let raw_len = self.raw_len();
+        let offset = raw_len - s.limits[0];
         for i in 0..n {
             self.limits.push(s.limits[i + 1] + offset);
         }
         self.data
-            .truncate(self.data.len() - Self::PERIMETER_PADDING);
-        let begin = s.ptr(0);
-        let end = s.end(n - 1) + 1 + Self::PERIMETER_PADDING;
-        self.data.extend_from_slice(&s.data[begin..end]);
+            .resize(raw_len as usize, T::from_i64(PADDING_CHAR));
+        self.data
+            .extend_from_slice(&s.data[s.ptr(0)..s.limits[n] as usize]);
+        self.finish_reserve();
     }
 
     pub fn assign(&mut self, i: usize, s: &[T]) {

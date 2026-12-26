@@ -103,3 +103,62 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - Seed-array fill performs one bounds compare per emitted seed unconditionally
   (soundness of a safe API); not behind `validateinput`.
 - `-b 0` is accepted (as upstream).
+
+## Round 2 (2026-12-26)
+
+### Fixed
+- **BLAST-db search crashed** (`StringSetBase::append` assumed trailing padding
+  the decoded chunks lack). Now copies records and re-pads (upstream semantics).
+- **.pal aliases:** nesting depth limited to 32 (self-reference overflowed the
+  stack); an alias resolving to 0 sequences is an error instead of an assert;
+  empty volumes are skipped instead of ending the load (source stopped at the
+  first empty volume, silently giving 0 hits).
+- **Taxonomy files:** tables only grow (descending taxids shrank them); taxids
+  outside 32 bits are rejected (source wrapped 4294967306 to 10); lineage walks
+  stop at upstream's MAX_LINEAGE=256 with "Path in taxonomy too long" (a cycle
+  looped forever; the port had also used 64 in the LCA, which is now 256).
+  A mapped taxid absent from nodes.dmp is left out of the output tree instead
+  of failing `-f 102` (as upstream). *Kept:* `--taxonlist`/`--taxon-exclude`
+  still treat such a taxid as "not in list" where upstream errors.
+  *Deferred:* one huge taxid in nodes/names still allocates a table indexed by
+  taxid (up to ~2^31 entries). Revisit with a sparse map or a sanity bound.
+- **blastx -F:** min ORF length is 1 when frameshift is enabled and --min-orf
+  is unset (upstream `Config::min_orf_len`); the port used the 20/40 defaults,
+  truncating alignments at frameshifts.
+- **blastx --un/--al** keep the full query title.
+- **FileStack** window is max_line_length+1 (round-1 fix rejected a line that
+  exactly filled the window).
+- **--tile-size** is parsed as unsigned and 0 is rejected (source hung).
+- **Cascaded clustering `current_ref_block`** (uninitialized upstream) is now 1
+  in every round; this reproduces observed upstream output byte-for-byte for
+  cluster/deepclust/linclust at -p 1/2 on the audit inputs. The previous
+  `round == 1 => 0` diverged when a `_lin` step was round 2. *Revisit* if
+  upstream fixes the uninitialized field to a different value.
+- **NaN for --member-cover/--mutual-cover/--approx-id/--id/--query-cover/
+  --subject-cover** is rejected (source: float→int UB; port: silently 0).
+- `.dmnd` taxonomy name/node counts no longer reserve memory up front.
+
+### Decisions (kept Rust behavior, documented)
+- **greedy-vertex-cover with duplicate edges:** upstream's `neighbor_count`
+  swaps iterators instead of elements and over-counts; Rust does the intended
+  swap. Results differ only for edge lists with duplicate pairs.
+- **blastx -F normalized_bitscore/approx_pident:** upstream prints inf/0.0
+  in non-blocked frameshift mode (never computed); Rust prints real values
+  (upstream's blocked mode computes them too).
+- **comp-based-stats 5 with --ext full:** upstream errors "Traceback with
+  adjusted matrix not supported"; Rust produces the same output as banded.
+  *Revisit:* restore the error for strict parity?
+- **ALP Lambda/K for custom matrices** differ slightly from upstream (likely
+  FMA contraction in the upstream arm64 build); deterministic. Not changed.
+- **Asymmetric custom matrices:** Rust uses M[query][subject] everywhere;
+  upstream SWIPE uses M[subject][query] but its ungapped stage M[query][subject]
+  (self-inconsistent). Kept Rust's consistent orientation.
+
+### Open (queued for a dedicated fix pass)
+- JSON (-f 104) commas between queries (invalid JSON in both builds).
+- blastx normalized_bitscore looks up the self score by query index in a
+  per-frame table (wrong query/frame; upstream bug copied).
+- `realign` member row order vs upstream (8-bit overflow re-run order).
+- Stage-2 ungapped filter saturates at 255 for batches >= 4 subjects.
+- `--custom-matrix` with `-F` rejected (upstream runs with an uninitialized
+  frameshift penalty).

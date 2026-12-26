@@ -1626,7 +1626,10 @@ impl QueryInput<'_> {
                         .outfmt
                         .first()
                         .is_some_and(|name| matches!(name.as_slice(), b"0" | b"5" | b"xml"))
-                        || config.outfmt.iter().any(|field| field == b"qtitle");
+                        || config.outfmt.iter().any(|field| field == b"qtitle")
+                        // --un/--al write the full query title (as upstream).
+                        || !config.auxiliary_output.unaligned.as_os_str().is_empty()
+                        || !config.auxiliary_output.aligned.as_os_str().is_empty();
                     let short_title;
                     let title = if full_title {
                         record.id.as_slice()
@@ -1640,7 +1643,7 @@ impl QueryInput<'_> {
                             Some(title),
                             *next_oid,
                             *frame_mask,
-                            config.min_orf.unwrap_or(0) as i32,
+                            crate::commands::blastx::effective_min_orf(config.min_orf, config.frame_shift),
                             translator,
                         )
                     } else {
@@ -1649,7 +1652,7 @@ impl QueryInput<'_> {
                             Some(title),
                             *next_oid,
                             *frame_mask,
-                            config.min_orf.unwrap_or(0) as i32,
+                            crate::commands::blastx::effective_min_orf(config.min_orf, config.frame_shift),
                             config.query_gencode,
                         )
                     }

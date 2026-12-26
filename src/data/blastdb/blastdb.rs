@@ -517,6 +517,12 @@ impl BlastDB {
         flags: SequenceFileFlags,
     ) -> Result<RawChunk, String> {
         let mut c = self.volume.raw_chunk(letters, flags)?;
+        // Skip empty volumes: an empty chunk means end of database to the
+        // loader, so the source stopped at the first empty volume.
+        while c.empty() && c.end < self.pal.sequence_count {
+            self.open_volume(c.end)?;
+            c = self.volume.raw_chunk(letters, flags)?;
+        }
         c.no = self.raw_chunk_no;
         self.raw_chunk_no += 1;
         let oid = c.end;

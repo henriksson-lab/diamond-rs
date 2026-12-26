@@ -2779,7 +2779,13 @@ pub(crate) fn extend_dmnd_taxonomy(
         let mut taxid = assigned_taxid;
         while taxid > 0 && seen.insert(taxid) {
             let parent = if needs_nodes {
-                database.get_parent(taxid).map_err(io::Error::other)?
+                // A mapped taxid absent from nodes.dmp (e.g. a newer
+                // accession2taxid) is left out of the tree; the LCA reports it
+                // only if it really has to walk from it, as in the source.
+                match database.get_parent(taxid) {
+                    Ok(parent) => parent,
+                    Err(_) => break,
+                }
             } else {
                 0
             };

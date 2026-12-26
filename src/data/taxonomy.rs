@@ -1,6 +1,10 @@
 use crate::basic::value::TaxId;
 use crate::data::blastdb::taxdmp::read_names_dmp_path;
 
+/// Upstream `MAX_LINEAGE`: longest walk to the root before a nodes.dmp
+/// cycle is assumed.
+const LINEAGE_STEP_LIMIT: usize = 256;
+
 // Preserve the established `data::taxonomy::{Rank, TaxonomyNodes}` API while
 // mirroring the upstream `data/taxonomy_nodes.{h,cpp}` source boundary.
 pub use crate::data::taxonomy_nodes::{Rank, TaxonomyNodes};
@@ -60,7 +64,9 @@ impl Taxonomy {
             |id, name| {
                 if id >= 0 {
                     let index = id as usize;
+                    if index >= self.name.len() {
                     self.name.resize(index + 1, String::new());
+                }
                     self.name[index] = name.to_owned();
                     count += 1;
                 }
@@ -74,7 +80,9 @@ impl Taxonomy {
         read_names_dmp_path(file_name, |id, name| {
             if id >= 0 {
                 let i = id as usize;
-                self.name.resize(i + 1, String::new());
+                if i >= self.name.len() {
+                    self.name.resize(i + 1, String::new());
+                }
                 self.name[i] = name.to_string();
                 n += 1;
             }
@@ -109,7 +117,9 @@ impl ByteTaxonomy {
             |id, name| {
                 if id >= 0 {
                     let index = id as usize;
+                    if index >= self.name.len() {
                     self.name.resize(index + 1, Vec::new());
+                }
                     self.name[index] = name.to_vec();
                     count += 1;
                 }
@@ -173,6 +183,10 @@ impl TaxonomyTree {
         let mut path = Vec::new();
         let mut current = taxid;
         while current > 1 {
+            // A cycle in nodes.dmp looped forever, growing without bound.
+            if path.len() >= LINEAGE_STEP_LIMIT {
+                panic!("Path in taxonomy too long (lineage).");
+            }
             path.push(current);
             let parent = self.parent(current);
             if parent == current {
@@ -208,6 +222,10 @@ impl TaxonomyTree {
         let mut out = Vec::new();
         let mut current = taxid;
         while current > 1 {
+            // A cycle in nodes.dmp looped forever, growing without bound.
+            if out.len() >= LINEAGE_STEP_LIMIT {
+                panic!("Path in taxonomy too long (TaxonomyNodes::lineage).");
+            }
             out.push(current);
             let parent = self.parent(current);
             if parent == current || parent <= 0 {

@@ -273,9 +273,15 @@ impl TaxonomyNodes {
             }
             let rank = Rank::parse_bytes(rank_name)?;
             let index = taxid as usize;
-            nodes.parent.resize(index + 1, 0);
+            // Grow only: the source's resize(taxid + 1) shrank the tables
+            // when a later row had a smaller taxid.
+            if index >= nodes.parent.len() {
+                nodes.parent.resize(index + 1, 0);
+            }
             nodes.parent[index] = parent;
-            nodes.rank.resize(index + 1, Rank::None);
+            if index >= nodes.rank.len() {
+                nodes.rank.resize(index + 1, Rank::None);
+            }
             nodes.rank[index] = rank;
             Ok(())
         };
@@ -296,7 +302,8 @@ impl TaxonomyNodes {
         db_build: u32,
     ) -> IoResult<Self> {
         let count = input.read_value::<u32>()? as usize;
-        let mut parent = Vec::with_capacity(count);
+        // File-provided count: cap the reservation (reads fail on truncation).
+        let mut parent = Vec::with_capacity(count.min(1 << 20));
         for _ in 0..count {
             parent.push(input.read_i32()?);
         }

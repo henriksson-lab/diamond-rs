@@ -1490,7 +1490,9 @@ fn read_string_vector<R: Read>(reader: &mut R) -> Result<Vec<Vec<u8>>, String> {
     let mut count = [0; 4];
     reader.read_exact(&mut count).map_err(|e| e.to_string())?;
     let count = u32::from_le_bytes(count) as usize;
-    let mut strings = Vec::with_capacity(count);
+    // The count comes from the file: cap the up-front reservation and let
+    // the reads fail on a truncated file instead of reserving ~100 GB.
+    let mut strings = Vec::with_capacity(count.min(1 << 20));
     for _ in 0..count {
         let mut bytes = Vec::new();
         loop {

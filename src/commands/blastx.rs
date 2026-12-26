@@ -99,6 +99,17 @@ pub struct BlastxConfig {
 ///
 /// Translates each DNA query into six protein contexts, uses the native seed
 /// search, then ranks and extends all contexts as one source query.
+/// Run length passed to the translated-query loader. Upstream
+/// `Config::min_orf_len` uses 1 whenever frameshift alignment is enabled and
+/// no explicit --min-orf is given.
+pub(crate) fn effective_min_orf(min_orf: Option<u32>, frame_shift: i32) -> i32 {
+    match min_orf {
+        Some(run_len) if run_len != 0 => run_len as i32,
+        _ if frame_shift != 0 => 1,
+        _ => 0,
+    }
+}
+
 pub fn run(config: &BlastxConfig) -> io::Result<()> {
     CbsMode::from_search_code(
         config.comp_based_stats as u32,
@@ -143,7 +154,10 @@ pub fn run(config: &BlastxConfig) -> io::Result<()> {
         let full_query_title = config
             .outfmt
             .first()
-            .is_some_and(|name| matches!(name.as_slice(), b"0" | b"5" | b"xml"));
+            .is_some_and(|name| matches!(name.as_slice(), b"0" | b"5" | b"xml"))
+            // --un/--al write the full query title (as upstream).
+            || !config.auxiliary_output.unaligned.as_os_str().is_empty()
+            || !config.auxiliary_output.aligned.as_os_str().is_empty();
         let dna_title = if full_query_title {
             dna_rec.id.clone()
         } else {
@@ -155,7 +169,7 @@ pub fn run(config: &BlastxConfig) -> io::Result<()> {
                 Some(dna_title.as_slice()),
                 dna_index as u64,
                 frame_mask,
-                config.min_orf.unwrap_or(0) as i32,
+                crate::commands::blastx::effective_min_orf(config.min_orf, config.frame_shift),
                 translator,
             )
         } else {
@@ -164,7 +178,7 @@ pub fn run(config: &BlastxConfig) -> io::Result<()> {
                 Some(dna_title.as_slice()),
                 dna_index as u64,
                 frame_mask,
-                config.min_orf.unwrap_or(0) as i32,
+                crate::commands::blastx::effective_min_orf(config.min_orf, config.frame_shift),
                 config.query_gencode,
             )
         }

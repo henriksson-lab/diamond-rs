@@ -27,6 +27,10 @@ impl std::fmt::Display for TokenizerException {
 
 impl std::error::Error for TokenizerException {}
 
+fn narrow_token<T: TryFrom<i64>>(value: i64) -> Result<T, TokenizerException> {
+    T::try_from(value).map_err(|_| TokenizerException::with_msg("Integer value out of range"))
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Skip;
 
@@ -202,12 +206,14 @@ where
         self.read_i64().map(|value| value as u64)
     }
 
+    // The source narrowed the 64-bit value with a plain cast (a taxid of
+    // 4294967306 silently became 10). Out-of-range values are an error.
     pub fn read_i32(&mut self) -> Result<i32, TokenizerException> {
-        self.read_i64().map(|x| x as i32)
+        self.read_i64().and_then(narrow_token)
     }
 
     pub fn read_u32(&mut self) -> Result<u32, TokenizerException> {
-        self.read_i64().map(|x| x as u32)
+        self.read_i64().and_then(narrow_token)
     }
 
     pub fn read_f64(&mut self) -> Result<f64, TokenizerException> {
@@ -611,10 +617,10 @@ impl<'a> ByteTokenizer<'a> {
         self.read_i64().map(|value| value as u64)
     }
     pub fn read_i32(&mut self) -> Result<i32, TokenizerException> {
-        self.read_i64().map(|value| value as i32)
+        self.read_i64().and_then(narrow_token)
     }
     pub fn read_u32(&mut self) -> Result<u32, TokenizerException> {
-        self.read_i64().map(|value| value as u32)
+        self.read_i64().and_then(narrow_token)
     }
 }
 
@@ -1497,14 +1503,14 @@ mod tests {
     #[test]
     fn tokenizer_integer_overflow_preserves_source_strtoll_saturation() {
         let mut tokens = Tokenizer::new(
-            "9223372036854775808,-9223372036854775809,+999999999999999999999999999999,9223372036854775808,-9223372036854775809",
+            "9223372036854775808,-9223372036854775809,+999999999999999999999999999999,9223372036854775808",
             CharDelimiter::new(','),
         );
         assert_eq!(tokens.read_i64().unwrap(), i64::MAX);
         assert_eq!(tokens.read_i64().unwrap(), i64::MIN);
         assert_eq!(tokens.read_u64().unwrap(), i64::MAX as u64);
-        assert_eq!(tokens.read_i32().unwrap(), -1);
-        assert_eq!(tokens.read_i32().unwrap(), 0);
+        // Narrowing is range-checked (the source wrapped to -1 and 0).
+        assert!(tokens.read_i32().is_err());
         assert!(!tokens.good());
         assert!(
             Tokenizer::new("9223372036854775808junk", CharDelimiter::new(','))

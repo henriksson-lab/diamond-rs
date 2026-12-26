@@ -262,7 +262,12 @@ fn parse_tuning(
     tuning.setup.lin_stage1_query = options.has("lin-stage1");
     tuning.setup.lin_stage1_combo = options.has("lin-combo");
     tuning.setup.linclust_banded_ext = options.has("linclust-banded-ext");
-    tuning.tile_size = options.number("tile-size", 1024)? as usize;
+    // Unsigned as in the source; 0 made the source loop forever.
+    let tile_size = options.number("tile-size", 1024u32)?;
+    if tile_size == 0 {
+        return Err(io::Error::other("--tile-size must be a positive integer."));
+    }
+    tuning.tile_size = tile_size as usize;
     tuning.swipe_task_size = options.number::<i64>("swipe-task-size", 100_000_000)?;
     tuning.setup.anchored_swipe = options.has("anchored-swipe");
     // A band wider than any sequence is equivalent to an unbounded one; clamp
@@ -781,6 +786,13 @@ fn validate_option_ranges(options: &Options) -> io::Result<()> {
     }
     if options.has("threads") && options.number("threads", 0i64)? < 0 {
         return Err(io::Error::other("--threads must not be negative."));
+    }
+    // NaN coverage/identity thresholds reach a float-to-int conversion in the
+    // source (UB) and silently become 0 here.
+    for id in ["member-cover", "mutual-cover", "approx-id", "id", "query-cover", "subject-cover"] {
+        if options.has(id) && options.number(id, 0f64)?.is_nan() {
+            return Err(io::Error::other(format!("Invalid argument for option --{id}: NaN")));
+        }
     }
     Ok(())
 }

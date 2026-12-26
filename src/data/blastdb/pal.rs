@@ -133,6 +133,17 @@ impl Pal {
         Self::new_path(Path::new(path)).map_err(|e| e.to_string())
     }
     pub fn new_path(path: &Path) -> io::Result<Self> {
+        Self::new_path_nested(path, 0)
+    }
+    fn new_path_nested(path: &Path, depth: usize) -> io::Result<Self> {
+        // The source recursed without limit (stack overflow on a
+        // self-referencing alias).
+        const MAX_PAL_DEPTH: usize = 32;
+        if depth > MAX_PAL_DEPTH {
+            let mut v = b"Recursive or too deeply nested PAL file: ".to_vec();
+            v.extend_from_slice(&path_bytes(path)?);
+            return Err(raw_error(v));
+        }
         let supported: BTreeSet<&[u8]> = [
             b"TITLE".as_slice(),
             b"MEMB_BIT",
@@ -241,7 +252,7 @@ impl Pal {
             if raw.len() >= 2 && raw.starts_with(b"\"") && raw.ends_with(b"\"") {
                 let nested = relative_to(&db_dir, &raw[1..raw.len() - 1])?;
                 pal.volumes.remove(it);
-                it += pal.recurse(&nested, it)?;
+                it += pal.recurse(&nested, it, depth + 1)?;
             } else {
                 let volume = BlastVolume::new_path(&volume, 0, 0, 0, false)?;
                 pal.sequence_count += u64::from(volume.index().num_oids);
@@ -269,11 +280,15 @@ impl Pal {
                 *value = path_bytes(&relative_to(&db_dir, value)?)?;
             }
         }
-        assert!(pal.sequence_count > 0);
+        if pal.sequence_count == 0 {
+            let mut v = b"BLAST database contains no sequences: ".to_vec();
+            v.extend_from_slice(&path_bytes(path)?);
+            return Err(raw_error(v));
+        }
         Ok(pal)
     }
-    fn recurse(&mut self, path: &Path, volume_it: usize) -> io::Result<usize> {
-        let pal = Self::new_path(path)?;
+    fn recurse(&mut self, path: &Path, volume_it: usize, depth: usize) -> io::Result<usize> {
+        let pal = Self::new_path_nested(path, depth)?;
         let inserted = pal.volumes.len();
         self.volumes.splice(volume_it..volume_it, pal.volumes);
         for (key, value) in pal.metadata {

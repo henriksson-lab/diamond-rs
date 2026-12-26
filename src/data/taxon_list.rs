@@ -671,13 +671,12 @@ mod tests {
     }
 
     #[test]
-    fn mapping_taxids_use_source_int64_then_int32_cast() {
-        let (rows, _) = load_mapping_file(
-            b"accession.version\ttaxid\nA\t2147483648\nB\t-2147483649\n".as_slice(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(rows, vec![("A".into(), i32::MIN), ("B".into(), i32::MAX)]);
+    fn mapping_taxids_outside_int32_are_rejected() {
+        // The source wrapped these through an int64 -> int32 cast.
+        for row in ["A\t2147483648\n", "B\t-2147483649\n"] {
+            let data = format!("accession.version\ttaxid\n{row}");
+            assert!(load_mapping_file(data.as_bytes(), true).is_err(), "{row}");
+        }
         assert!(
             load_mapping_file(b"accession.version\ttaxid\nA\t12junk\n".as_slice(), true).is_err()
         );

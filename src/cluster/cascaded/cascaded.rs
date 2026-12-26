@@ -417,12 +417,11 @@ pub fn cluster<B: CascadedBackend>(
         sensitivity: config.sensitivity,
         lin_stage1_query: config.lin_stage1_query,
         // `Search::keep_target_id` observes this value before the reference
-        // loop. Upstream leaves the constructor field uninitialized, so its
-        // first-round behavior can vary with process layout. Keep the defined
-        // round state that matches the ordinary validated workflow rather
-        // than reproduce that UB; the forced-split compatibility boundary is
-        // documented in GAPS.md.
-        current_ref_block: if round == 1 { 0 } else { 1 },
+        // loop assigns it; upstream never initializes it. Value 1 reproduces
+        // the observed upstream output for every cascaded/linclust/deepclust
+        // round (the previous `round == 1 => 0` choice diverged whenever a
+        // `_lin` step was the second round). See AUDIT_DECISIONS.md.
+        current_ref_block: 1,
         kmer_ranking: config.kmer_ranking,
         min_length_ratio: derived_min_length_ratio(
             config.query_cover,

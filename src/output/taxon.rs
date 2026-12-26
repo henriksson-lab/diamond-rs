@@ -93,7 +93,7 @@ impl TaxonFormat {
 /// if the second taxon's parent chain is unavailable, DIAMOND retains the
 /// first taxon instead of returning the root.
 fn sequence_file_lca(tree: &TaxonomyTree, t1: TaxId, t2: TaxId) -> TaxId {
-    const MAX_LINEAGE: usize = 64;
+    const MAX_LINEAGE: usize = 256; // upstream sequence_file.h
     if t1 == t2 || t2 <= 0 {
         return t1;
     }

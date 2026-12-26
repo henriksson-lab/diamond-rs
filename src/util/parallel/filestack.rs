@@ -433,7 +433,9 @@ impl FileStack {
             return Ok(None);
         }
 
-        let jump = size.saturating_sub(self.max_line_length);
+        // One byte more than the longest line, so the LF terminating the
+        // previous line is seen even when the last line fills the window.
+        let jump = size.saturating_sub(self.max_line_length + 1);
         file.seek(SeekFrom::Start(jump as u64))
             .map_err(|e| e.to_string())?;
         let mut chunk = Vec::with_capacity(size - jump);
@@ -671,6 +673,10 @@ mod tests {
         assert_eq!(stack.pop_string().unwrap().as_deref(), Some("cd"));
         assert_eq!(stack.pop_string().unwrap().as_deref(), Some("ab"));
         assert_eq!(stack.pop_string().unwrap(), None);
+        // A line that exactly fills the window (plus its LF) is still valid.
+        std::fs::write(&path, b"first\n1234567\n").unwrap();
+        assert_eq!(stack.pop_string().unwrap().as_deref(), Some("1234567"));
+        assert_eq!(stack.pop_string().unwrap().as_deref(), Some("first"));
         drop(stack);
         std::fs::remove_file(path).unwrap();
     }
