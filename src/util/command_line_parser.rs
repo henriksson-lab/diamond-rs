@@ -96,12 +96,65 @@ fn c_input(value: &[u8]) -> Vec<u8> {
     value.push(0);
     value
 }
-fn c_atoll_bytes(value: &[u8]) -> i64 {
-    unsafe { libc::atoll(c_input(value).as_ptr().cast()) as i64 }
+fn invalid_numeric(value: &[u8]) -> std::io::Error {
+    let mut message = b"Invalid numeric argument: '".to_vec();
+    message.extend_from_slice(value);
+    message.push(b'\'');
+    raw_error(message)
 }
-fn c_atof_bytes(value: &[u8]) -> f64 {
-    unsafe { libc::atof(c_input(value).as_ptr().cast()) }
+
+fn trim_c_space(value: &[u8]) -> &[u8] {
+    let is_space = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+    let start = value.iter().position(|b| !is_space(b)).unwrap_or(value.len());
+    let end = value.iter().rposition(|b| !is_space(b)).map_or(start, |e| e + 1);
+    &value[start..end]
 }
+
+/// Strict replacement for the source's `atoi`/`atoll` option parsing, which
+/// silently turned garbage into 0 and wrapped out-of-range values (e.g.
+/// `-p 99999999999` became 1215752191 threads, `-p -1` became UINT_MAX).
+/// Accepts optional surrounding whitespace, an optional sign and decimal
+/// digits; the value must fit the destination type.
+pub fn parse_strict_integer<T: TryFrom<i128>>(value: &[u8]) -> std::io::Result<T> {
+    let text = trim_c_space(value);
+    let (negative, digits) = match text.first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(invalid_numeric(value));
+    }
+    let mut magnitude: i128 = 0;
+    for &digit in digits {
+        magnitude = magnitude
+            .checked_mul(10)
+            .and_then(|m| m.checked_add(i128::from(digit - b'0')))
+            .ok_or_else(|| invalid_numeric(value))?;
+    }
+    let signed = if negative { -magnitude } else { magnitude };
+    T::try_from(signed).map_err(|_| invalid_numeric(value))
+}
+
+/// Strict replacement for `atof`: the whole (trimmed) argument must be a
+/// number as accepted by `strtod`.
+pub fn parse_strict_float(value: &[u8]) -> std::io::Result<f64> {
+    let text = trim_c_space(value);
+    if text.is_empty() || text.contains(&0) {
+        return Err(invalid_numeric(value));
+    }
+    let input = c_input(text);
+    let mut end: *mut libc::c_char = std::ptr::null_mut();
+    // SAFETY: `input` is NUL-terminated and outlives the call; `end` points
+    // into it on return.
+    let parsed = unsafe { libc::strtod(input.as_ptr().cast(), &mut end) };
+    let consumed = end as usize - input.as_ptr() as usize;
+    if consumed != text.len() {
+        return Err(invalid_numeric(value));
+    }
+    Ok(parsed)
+}
+
 macro_rules! impl_numeric {
     ($t:ty,$parse:expr) => {
         impl ReadOption for $t {
@@ -113,23 +166,19 @@ macro_rules! impl_numeric {
                 .map_err(|e| e.to_string())
             }
             fn read_option_bytes(dst: &mut Self, v: &[Vec<u8>]) -> std::io::Result<()> {
-                *dst = ($parse)(&v[0]) as $t;
+                *dst = ($parse)(&v[0])?;
                 Ok(())
             }
         }
     };
 }
-impl_numeric!(i32, |v: &[u8]| unsafe {
-    libc::atoi(c_input(v).as_ptr().cast())
-});
-impl_numeric!(u32, |v: &[u8]| unsafe {
-    libc::atoi(c_input(v).as_ptr().cast())
-});
-impl_numeric!(i64, c_atoll_bytes);
-impl_numeric!(u64, c_atoll_bytes);
-impl_numeric!(usize, c_atoll_bytes);
-impl_numeric!(isize, c_atoll_bytes);
-impl_numeric!(f64, c_atof_bytes);
+impl_numeric!(i32, parse_strict_integer::<i32>);
+impl_numeric!(u32, parse_strict_integer::<u32>);
+impl_numeric!(i64, parse_strict_integer::<i64>);
+impl_numeric!(u64, parse_strict_integer::<u64>);
+impl_numeric!(usize, parse_strict_integer::<usize>);
+impl_numeric!(isize, parse_strict_integer::<isize>);
+impl_numeric!(f64, parse_strict_float);
 
 impl ReadOption for bool {
     fn read_option(dst: &mut Self, _: &[String]) -> Result<(), String> {
@@ -752,7 +801,7 @@ mod tests {
                     b"--values",
                     b"\xfd",
                     b"--float",
-                    b"0x1.8p+2tail",
+                    b"0x1.8p+2",
                 ],
                 &mut command,
             )
@@ -764,8 +813,8 @@ mod tests {
         );
         assert_eq!(*floating.borrow(), 6.0);
         let mut integer = 99i64;
-        ReadOption::read_option_bytes(&mut integer, &[b"\xc2\xa012".to_vec()]).unwrap();
-        assert_eq!(integer, 0); // Unicode NBSP is not a C-locale space.
+        // Unicode NBSP is not a C-locale space, so this is not a number.
+        assert!(ReadOption::read_option_bytes(&mut integer, &[b"\xc2\xa012".to_vec()]).is_err());
         let error = parser
             .store_bytes(&[b"diamond", b"run", b"--\xff"], &mut command)
             .unwrap_err();
@@ -880,18 +929,23 @@ mod tests {
             2
         ));
 
+        // Numeric options are parsed strictly (the source's atoi/atof
+        // silently accepted garbage and wrapped out-of-range values).
         let mut signed = 0i32;
-        read_option(&mut signed, &["  -12trailing".to_string()]).unwrap();
+        read_option(&mut signed, &["  -12 ".to_string()]).unwrap();
         assert_eq!(signed, -12);
+        assert!(read_option(&mut signed, &["  -12trailing".to_string()]).is_err());
+        assert!(read_option(&mut signed, &["99999999999".to_string()]).is_err());
         let mut unsigned = 0u32;
-        read_option(&mut unsigned, &["-1".to_string()]).unwrap();
-        assert_eq!(unsigned, u32::MAX);
+        assert!(read_option(&mut unsigned, &["-1".to_string()]).is_err());
+        read_option(&mut unsigned, &["+7".to_string()]).unwrap();
+        assert_eq!(unsigned, 7);
         let mut floating = 0.0f64;
-        read_option(&mut floating, &["2.5e1suffix".to_string()]).unwrap();
+        read_option(&mut floating, &["2.5e1".to_string()]).unwrap();
         assert_eq!(floating, 25.0);
+        assert!(read_option(&mut floating, &["2.5e1suffix".to_string()]).is_err());
         let mut optional = OptionValue::<i64>::new();
-        read_option(&mut optional, &["not-a-number".to_string()]).unwrap();
-        assert_eq!(optional.get_present(), Ok(0));
+        assert!(read_option(&mut optional, &["not-a-number".to_string()]).is_err());
     }
 
     #[test]

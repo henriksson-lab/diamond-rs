@@ -67,6 +67,10 @@ mcl = ["extra"]
 # Diagnostic A/B switch for measuring the glibc-specific RSS trim calls.
 # Production builds keep trimming enabled.
 disable-malloc-trim = []
+# Extra validation that costs time on hot paths or rejects malformed input the
+# source accepted (e.g. FASTQ quality length, residue codes in databases).
+# Off by default so default builds keep source performance and behavior.
+validateinput = []
 
 [build-dependencies]
 cmake = { version = "0.1", optional = true }

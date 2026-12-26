@@ -534,8 +534,20 @@ fn run_selected_path(
         seq_numbers.is_empty() && titles.is_empty() && runtime.oid_list.as_os_str().is_empty();
     let mut requested = seq_numbers
         .iter()
-        .map(|number| c_atoi(number).wrapping_sub(1) as usize)
-        .collect::<BTreeSet<_>>();
+        .map(|number| {
+            // The source used atoi, mapping garbage to 0 (and thus to no
+            // sequence at all) without notice.
+            crate::util::command_line_parser::parse_strict_integer::<u64>(number.as_ref())
+                .ok()
+                .filter(|&n| n > 0)
+                .map(|n| (n - 1) as usize)
+                .ok_or_else(|| {
+                    let mut message = b"Invalid sequence number: ".to_vec();
+                    message.extend_from_slice(number.as_ref());
+                    crate::util::io::RawDiagnosticError(message).into_io()
+                })
+        })
+        .collect::<io::Result<BTreeSet<_>>>()?;
     if !runtime.oid_list.as_os_str().is_empty() {
         let mut input = crate::util::io::text_input_file::ByteTextInputFile::from_source_path_bytes_with_buffer_size(
             &runtime.oid_list,
@@ -630,12 +642,6 @@ fn run_selected_path(
     writer.close().map_err(io::Error::other)
 }
 
-// Actual selected CRT atoi semantics, including C-locale whitespace/prefixes.
-fn c_atoi(value: impl AsRef<[u8]>) -> i32 {
-    let mut value = value.as_ref().to_vec();
-    value.push(0);
-    unsafe { libc::atoi(value.as_ptr().cast()) }
-}
 
 #[cfg(test)]
 fn format_fasta_record(record: &mut Vec<u8>, id: &str, sequence: &[Letter]) {
@@ -658,17 +664,7 @@ fn format_fasta_record(record: &mut Vec<u8>, id: &str, sequence: &[Letter]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{c_atoi, format_fasta_record};
-
-    #[test]
-    fn atoi_matches_upstream_sequence_number_inputs() {
-        assert_eq!(c_atoi("1"), 1);
-        assert_eq!(c_atoi("  +3tail"), 3);
-        assert_eq!(c_atoi("-2"), -2);
-        assert_eq!(c_atoi("not-a-number"), 0);
-        assert_eq!(c_atoi(b" +3\xff"), 3);
-        assert_eq!(c_atoi(b"\xc2\xa03"), 0);
-    }
+    use super::format_fasta_record;
 
     #[test]
     fn reusable_record_buffer_formats_wrapping_mask_bits_and_unknown_letters() {

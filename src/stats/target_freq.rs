@@ -166,9 +166,15 @@ pub fn dual_residuals(
     if constrain_rel_entropy {
         let eta = z[2 * alphsize - 1];
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if alphsize == super::target_freq_simd::ALPHABET && super::target_freq_simd::available() {
-            // SAFETY: fixed-size buffers are guaranteed by the optimizer and
-            // runtime feature detection is complete.
+        if alphsize == super::target_freq_simd::ALPHABET
+            && super::target_freq_simd::available()
+            && resids_x.len() >= n
+            && grads.len() >= 2
+            && grads[0].len() >= n
+            && grads[1].len() >= n
+        {
+            // SAFETY: buffer lengths were checked above and runtime feature
+            // detection is complete.
             unsafe { super::target_freq_simd::dual_residuals(resids_x, &grads[0], &grads[1], eta) };
         } else {
             for i in 0..n {
@@ -306,9 +312,18 @@ pub fn evaluate_re_functions(
     constrain_rel_entropy: bool,
 ) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let cells = alphsize * alphsize;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if constrain_rel_entropy
         && alphsize == super::target_freq_simd::ALPHABET
         && super::target_freq_simd::available()
+        && values.len() >= 2
+        && grads.len() >= 2
+        && grads[0].len() >= cells
+        && grads[1].len() >= cells
+        && x.len() >= cells
+        && q.len() >= cells
+        && scores.len() >= cells
     {
         let (first, rest) = grads.split_at_mut(1);
         // SAFETY: fixed-size optimizer buffers and x86 feature support were

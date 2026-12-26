@@ -30,6 +30,18 @@
 //! assert!(result.score > 0);
 //! ```
 
+
+/// Assertion that is checked in debug builds and, with the `validateinput`
+/// feature, in release builds too. Used for preconditions on hot paths that
+/// guard unchecked indexing.
+macro_rules! validate_assert {
+    ($($arg:tt)*) => {
+        if cfg!(any(debug_assertions, feature = "validateinput")) {
+            assert!($($arg)*);
+        }
+    };
+}
+
 pub mod align;
 #[path = "lib/alp/mod.rs"]
 pub mod alp;

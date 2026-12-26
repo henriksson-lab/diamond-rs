@@ -29,7 +29,14 @@ impl Options {
     }
     pub(super) fn number<T: ReadOption>(&self, id: &str, mut default: T) -> io::Result<T> {
         if let Some(values) = self.values.get(id) {
-            T::read_option_os(&mut default, values)?;
+            T::read_option_os(&mut default, values).map_err(|error| {
+                let mut message = format!("Invalid argument for option --{id}: ").into_bytes();
+                let detail = crate::util::io::RawDiagnosticError::find(&error)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_else(|| error.to_string().into_bytes());
+                message.extend_from_slice(&detail);
+                crate::util::io::RawDiagnosticError(message).into_io()
+            })?;
         }
         Ok(default)
     }
@@ -167,11 +174,6 @@ pub(crate) fn parse_source_config_tuning_os(
     parse_tuning(&Options::new(args)?, false)
 }
 
-fn cpp_atoll(value: &[u8]) -> i64 {
-    let mut v = value.to_vec();
-    v.push(0);
-    unsafe { libc::atoll(v.as_ptr().cast()) as i64 }
-}
 
 fn parse_tuning(
     options: &Options,
@@ -185,36 +187,26 @@ fn parse_tuning(
         Some("ctg") => crate::run::config::Algo::CtgSeed,
         _ => crate::run::config::Algo::Auto,
     };
-    tuning.output.qnum_offset = options
-        .raw("qnum-offset")?
-        .map_or(0, |value| cpp_atoll(&value));
-    tuning.output.snum_offset = options
-        .raw("snum-offset")?
-        .map_or(0, |value| cpp_atoll(&value));
+    tuning.output.qnum_offset = options.number::<i64>("qnum-offset", 0)?;
+    tuning.output.snum_offset = options.number::<i64>("snum-offset", 0)?;
     tuning.output.xml_blord_format = options.has("xml-blord-format");
     tuning.output.no_parse_seqids = options.has("no-parse-seqids");
     tuning.matrix_file = options.path("custom-matrix").unwrap_or_default();
     tuning.stop_match_score = options.number("stop-match-score", 1)?;
     tuning.matrix_scale = options.number("cbs-matrix-scale", 1)?;
     tuning.cutoff_score_8bit = options.number("cutoff-score-8bit", 240)?;
-    tuning.max_swipe_dp = options
-        .raw("max-swipe-dp")?
-        .map_or(1_000_000, |value| cpp_atoll(&value));
+    tuning.max_swipe_dp = options.number::<i64>("max-swipe-dp", 1_000_000)?;
     tuning.approx_backtrace = options.has("approx-backtrace");
     tuning.cbs_window = options.number("cbs-window", 40)?;
     tuning.max_motif_len = options.number("max-motif-len", 30)?;
     tuning.tantan_min_mask_prob = options.number("tantan-minMaskProb", 0.9)?;
-    tuning.db_size = options
-        .raw("dbsize")?
-        .map_or(0, |value| cpp_atoll(&value) as u64);
+    tuning.db_size = options.number::<u64>("dbsize", 0)?;
     tuning.no_ranking = options.has("no-ranking");
     tuning.no_reextend = options.has("no-reextend");
     tuning.mapany = options.has("mapany");
     tuning.self_search = options.has("self");
     tuning.add_self_aln = options.has("add-self-aln");
-    tuning.target_hard_cap = options
-        .raw("target_hard_cap")?
-        .map_or(0, |value| cpp_atoll(&value));
+    tuning.target_hard_cap = options.number::<i64>("target_hard_cap", 0)?;
     tuning.ranking_score_drop_factor = options.number("score-drop-factor", 0.95)?;
     tuning.ranking_cutoff_bitscore = options.number("ranking-cutoff-bitscore", 25.0)?;
     tuning.load_balancing = options.number("load-balancing", 0)?;
@@ -224,12 +216,8 @@ fn parse_tuning(
     tuning.threads_align = options.number("palign", 0)?;
     tuning.band_bin = options.number("band-bin", 24)?;
     tuning.col_bin = options.number("col-bin", 400)?;
-    tuning.min_task_trace_pts = options
-        .raw("min_task_trace_pts")?
-        .map_or(1024, |value| cpp_atoll(&value));
-    tuning.trace_pt_fetch_size = options
-        .raw("trace-pt-fetch-size")?
-        .map_or(10_000_000_000, |value| cpp_atoll(&value) as u64);
+    tuning.min_task_trace_pts = options.number::<i64>("min_task_trace_pts", 1024)?;
+    tuning.trace_pt_fetch_size = options.number::<u64>("trace-pt-fetch-size", 10_000_000_000)?;
     tuning.hamming_ext = options.has("hamming-ext");
     tuning.diag_filter_id = if options.has("diag-filter-id") {
         Some(options.number("diag-filter-id", 0.0)?)
@@ -247,16 +235,10 @@ fn parse_tuning(
         None
     };
     tuning.chaining.max_gap = options.number("chaining-maxgap", 2000)?;
-    tuning.chaining.range_cover = options
-        .raw("chaining-range-cover")?
-        .map_or(8, |value| cpp_atoll(&value) as usize);
-    tuning.chaining.max_nodes = options
-        .raw("chaining-maxnodes")?
-        .map_or(0, |value| cpp_atoll(&value) as usize);
+    tuning.chaining.range_cover = options.number::<usize>("chaining-range-cover", 8)?;
+    tuning.chaining.max_nodes = options.number::<usize>("chaining-maxnodes", 0)?;
     tuning.chaining.length_cap = options.number("chaining-len-cap", 2.0)?;
-    tuning.chaining.min_nodes = options
-        .raw("chaining-min-nodes")?
-        .map_or(200, |value| cpp_atoll(&value) as usize);
+    tuning.chaining.min_nodes = options.number::<usize>("chaining-min-nodes", 200)?;
     tuning.chaining.no_merge_hsps = options.has("no_chaining_merge_hsps");
     tuning.chaining.stacked_hsp_ratio = options.number("chaining-stacked-hsp-ratio", 0.5)?;
 
@@ -274,20 +256,23 @@ fn parse_tuning(
     tuning.rank_factor = options.number("rank-factor", -1.0)?;
     tuning.heartbeat = options.has("heartbeat");
     tuning.load_threads = options.number("load-threads", 16)?;
-    tuning.minichunk = options
-        .raw("minichunk")?
-        .map_or(262_144, |value| cpp_atoll(&value) as usize);
+    tuning.minichunk = options.number::<usize>("minichunk", 262_144)?;
     tuning.unaligned_targets = options.path("unaligned-targets").unwrap_or_default();
     tuning.setup.lin_stage1_target = options.has("linsearch");
     tuning.setup.lin_stage1_query = options.has("lin-stage1");
     tuning.setup.lin_stage1_combo = options.has("lin-combo");
     tuning.setup.linclust_banded_ext = options.has("linclust-banded-ext");
     tuning.tile_size = options.number("tile-size", 1024)? as usize;
-    tuning.swipe_task_size = options
-        .raw("swipe-task-size")?
-        .map_or(100_000_000, |value| cpp_atoll(&value));
+    tuning.swipe_task_size = options.number::<i64>("swipe-task-size", 100_000_000)?;
     tuning.setup.anchored_swipe = options.has("anchored-swipe");
-    tuning.padding = options.raw("band")?.map(|value| cpp_atoll(&value) as i32);
+    // A band wider than any sequence is equivalent to an unbounded one; clamp
+    // so the band arithmetic (d_min - band, d_max + 1 + band) cannot overflow
+    // (the source crashed with SIGBUS for --band near INT_MAX).
+    tuning.padding = if options.has("band") {
+        Some(options.number::<i64>("band", 0)?.clamp(-(1 << 28), 1 << 28) as i32)
+    } else {
+        None
+    };
     tuning.ignore_warnings = options.has("ignore-warnings");
     tuning.no_unlink = options.has("no-unlink");
     tuning.no_block_size_limit = options.has("no-block-size-limit");
@@ -311,7 +296,16 @@ fn parse_tuning(
     tuning.setup.freq_masking = options.has("freq-masking");
     tuning.setup.freq_sd = Some(options.number("freq-sd", 0.0)?);
     tuning.setup.min_identities = Some(options.number("id2", 0)?);
-    tuning.setup.query_bins = options.raw("bin")?.map(|value| cpp_atoll(&value) as u32);
+    tuning.setup.query_bins = if options.has("bin") {
+        let bins = options.number::<u32>("bin", 0)?;
+        if bins == 0 {
+            // The source divides by zero here.
+            return Err(io::Error::other("--bin must be a positive integer."));
+        }
+        Some(bins)
+    } else {
+        None
+    };
     tuning.setup.minimizer_window = Some(options.number("minimizer-window", 0)?);
     tuning.setup.sketch_size = Some(options.number("sketch-size", 0)?);
     tuning.setup.ungapped_evalue = Some(options.number("ungapped-evalue", -1.0)?);
@@ -710,8 +704,10 @@ pub(super) fn view_cli(options: &Options, argc: usize) -> io::Result<NativeViewC
     }
     parsed.forward_only = options.has("forwardonly");
     parsed.threads = options.number("threads", 0i32)?.max(0) as usize;
-    parsed.qnum_offset = options.number("qnum-offset", 0u64)?;
-    parsed.snum_offset = options.number("snum-offset", 0u64)?;
+    // Offsets are added with wrapping arithmetic, so a negative offset
+    // shifts numbering down (as in the source's unsigned conversion).
+    parsed.qnum_offset = options.number::<i64>("qnum-offset", 0)? as u64;
+    parsed.snum_offset = options.number::<i64>("snum-offset", 0)? as u64;
     parsed.file_buffer_size =
         preflight_file_buffer_size(options.number("file-buffer-size", 67_108_864i64)?)
             .ok_or_else(|| crate::util::io::BadAllocError::default().into_io())?;
@@ -764,6 +760,31 @@ pub(super) fn view_cli(options: &Options, argc: usize) -> io::Result<NativeViewC
     Ok(parsed)
 }
 
+/// Range checks for options whose out-of-range values the source accepted and
+/// then crashed on or silently mangled (see UPSTREAM_BUGS.md).
+fn validate_option_ranges(options: &Options) -> io::Result<()> {
+    if options.has("anchored-swipe") && !crate::masking::tantan_simd::has_avx2() {
+        // Source builds without AVX2 throw this when the anchored extension
+        // runs; the non-AVX2 fallback here silently returned no hits.
+        return Err(io::Error::other("Anchored SWIPE requires at least AVX2 support"));
+    }
+    if options.has("frameshift") {
+        let frame_shift = options.number("frameshift", 0i64)?;
+        if !(0..=1_000_000).contains(&frame_shift) {
+            return Err(io::Error::other(
+                "Frameshift penalty must be in the range 0..1000000.",
+            ));
+        }
+    }
+    if options.has("max-target-seqs") && options.number("max-target-seqs", 0i64)? < 0 {
+        return Err(io::Error::other("--max-target-seqs must not be negative."));
+    }
+    if options.has("threads") && options.number("threads", 0i64)? < 0 {
+        return Err(io::Error::other("--threads must not be negative."));
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(
     original_args: &[OsString],
     session: &mut super::super::source_config::Session,
@@ -808,6 +829,8 @@ pub(super) fn prepare(
         )
         .into());
     }
+
+    validate_option_ranges(&options)?;
 
     #[cfg(feature = "extra")]
     if let Some(extra) = super::super::extra::prepare_os(args, original_args, startup.clone())? {
@@ -1207,7 +1230,7 @@ mod raw_tests {
             OsString::from("--outfmt"),
             OsString::from_vec(b"format\xfb".to_vec()),
             OsString::from("--threads"),
-            OsString::from_vec(b"3\xfa".to_vec()),
+            OsString::from("3"),
         ];
         // This factory owns parsed configuration. Source constructors and
         // runtime owners validate matrix/format controls at their own phase.

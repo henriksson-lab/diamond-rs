@@ -22,6 +22,7 @@ pub mod misc;
 pub mod multiprocessing;
 pub mod optional;
 pub mod options;
+pub mod panic_guard;
 pub mod parallel;
 pub mod profiler;
 pub mod range;

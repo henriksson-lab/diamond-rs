@@ -3341,7 +3341,7 @@ fn normalize_output_config_impl(
     {
         top = Some(10.0);
     }
-    if top.is_some_and(|value| value < 0.0 || value > 100.0) {
+    if top.is_some_and(|value| !(0.0..=100.0).contains(&value)) {
         return Err(io::Error::other(
             "Allowed value range for --top is between 0.0 and 100.0",
         ));

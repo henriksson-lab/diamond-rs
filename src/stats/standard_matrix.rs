@@ -43,7 +43,9 @@ impl StandardMatrix {
     /// Get the statistical parameters for the given gap penalties.
     pub fn constants(&self, gap_exist: i32, gap_extend: i32) -> Result<&Parameters, String> {
         for p in self.parameters {
-            if p.gap_exist as i32 == gap_exist && p.gap_extend as i32 == gap_extend {
+            // Compare in f64 like the source: the ungapped sentinel row stores
+            // DBL_MAX, which a saturating `as i32` would equate to i32::MAX.
+            if p.gap_exist == f64::from(gap_exist) && p.gap_extend == f64::from(gap_extend) {
                 return Ok(p);
             }
         }

@@ -45,7 +45,16 @@ impl<T: AsRef<[u8]>> GreedyVertexCoverConfig<T> {
     fn connected_component_depth(&self) -> u64 {
         self.connected_component_depth
             .first()
-            .map_or(0, |value| c_atoi(value.as_ref()) as u64)
+            // Strict parse: the source's atoi mapped garbage to 0 silently.
+            .map_or(0, |value| {
+                crate::util::command_line_parser::parse_strict_integer::<u64>(value.as_ref())
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "Invalid argument for option --connected-component-depth: {}",
+                            String::from_utf8_lossy(value.as_ref())
+                        )
+                    })
+            })
     }
 }
 
@@ -83,16 +92,6 @@ impl GreedyVertexCoverOutput {
     }
 }
 
-/// Translate C `atoi`'s command-line behavior.
-fn c_atoi(value: &[u8]) -> i32 {
-    let mut value = value[..value
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or(value.len())]
-        .to_vec();
-    value.push(0);
-    unsafe { libc::atoi(value.as_ptr().cast()) }
-}
 
 /// Source LineIterator yields interior empty rows and excludes the final
 /// zero-length field after a trailing LF. Only mapping getline trims CR.

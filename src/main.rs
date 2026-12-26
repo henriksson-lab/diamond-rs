@@ -8,6 +8,9 @@ fn main() {
     // before main, so the executable captures and restores the original value.
     #[cfg(unix)]
     source_signals::restore();
+    // A panic on any thread is a bug; report it like other fatal errors and
+    // exit instead of leaving sibling threads waiting on a lost result.
+    diamond::util::panic_guard::install_process_hook();
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // SAFETY: this executable owns the process standard descriptors. Library
     // run APIs never enable this policy and preserve their host's descriptors.

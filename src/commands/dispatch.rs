@@ -642,15 +642,15 @@ impl Default for NativeViewCli {
 
 /// Match upstream's actual C-runtime `atoll` call. Out-of-range input follows
 /// that runtime's behavior, which differs between supported Source profiles.
-fn parse_cpp_atoll(value: &str) -> i64 {
-    let mut value = value.as_bytes().to_vec();
-    value.push(0);
-    unsafe { libc::atoll(value.as_ptr().cast()) as i64 }
+/// Strict numeric option parsing (the source used `atoll`/`atof`, which
+/// silently accepted garbage and wrapped out-of-range values).
+fn parse_cpp_int<T: TryFrom<i128>>(value: &str) -> Result<T, String> {
+    crate::util::command_line_parser::parse_strict_integer(value.as_bytes())
+        .map_err(|error| error.to_string())
 }
-fn parse_cpp_atof(value: &str) -> f64 {
-    let mut value = value.as_bytes().to_vec();
-    value.push(0);
-    unsafe { libc::atof(value.as_ptr().cast()) }
+fn parse_cpp_atof(value: &str) -> Result<f64, String> {
+    crate::util::command_line_parser::parse_strict_float(value.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 fn is_cpp_option_start(value: &str) -> bool {
@@ -1101,7 +1101,7 @@ fn parse_block_size(args: &[String]) -> Result<Option<f64>, String> {
         if values.len() != 1 {
             return Err("Invalid parameter count for option '-b/--block-size'".into());
         }
-        size = Some(parse_cpp_atof(values[0]));
+        size = Some(parse_cpp_atof(values[0])?);
     }
     Ok(size)
 }
@@ -1156,7 +1156,7 @@ fn parse_index_chunks(args: &[String]) -> Result<u32, String> {
         if values.len() != 1 {
             return Err("Invalid parameter count for option '-c/--index-chunks'".into());
         }
-        chunks = parse_cpp_atoll(values[0]) as u32;
+        chunks = parse_cpp_int::<u32>(values[0])?;
     }
     Ok(chunks)
 }
@@ -1183,7 +1183,7 @@ fn parse_global_ranking(args: &[String]) -> Result<i64, String> {
         if values.len() != 1 {
             return Err("Invalid parameter count for option '-g/--global-ranking'".into());
         }
-        count = parse_cpp_atoll(values[0]);
+        count = parse_cpp_int::<i64>(values[0])?;
     }
     Ok(count)
 }
@@ -1210,7 +1210,7 @@ fn parse_frame_shift(args: &[String]) -> Result<i32, String> {
         if values.len() != 1 {
             return Err("Invalid parameter count for option '-F/--frameshift'".into());
         }
-        count = parse_cpp_atoll(values[0]) as i32;
+        count = parse_cpp_int::<i32>(values[0])?;
     }
     Ok(if count == 0 && has_flag(args, "--long-reads") {
         15
@@ -1225,7 +1225,7 @@ pub(crate) fn parse_signed_search_option(
     default: i32,
 ) -> Result<i32, String> {
     Ok(parse_search_string_option(args, name)?
-        .map_or(default, |value| parse_cpp_atoll(&value) as i32))
+        .map_or(Ok(default), |value| parse_cpp_int::<i32>(&value))?)
 }
 
 pub(crate) fn parse_native_search_tuning(
@@ -1293,7 +1293,7 @@ fn parse_search_shapes(args: &[String]) -> Result<u32, String> {
         if values.len() != 1 {
             return Err("Invalid parameter count for option '-s/--shapes'".into());
         }
-        count = parse_cpp_atoll(values[0]) as u32;
+        count = parse_cpp_int::<u32>(values[0])?;
     }
     Ok(count)
 }
@@ -1318,7 +1318,7 @@ fn parse_unsigned_search_option(args: &[String], name: &str, default: u32) -> Re
         }
         // Upstream reads unsigned options via atoll followed by a cast and
         // replaces repeated scalar occurrences.
-        maximum = parse_cpp_atoll(values[0]) as u32;
+        maximum = parse_cpp_int::<u32>(values[0])?;
     }
     Ok(maximum)
 }
@@ -1345,7 +1345,7 @@ pub(crate) fn parse_float_search_option(
         if values.len() != 1 {
             return Err(format!("Invalid parameter count for option '{flag}'"));
         }
-        value = parse_cpp_atof(values[0]);
+        value = parse_cpp_atof(values[0])?;
     }
     Ok(value)
 }
@@ -1772,11 +1772,10 @@ mod tests {
             parse_native_cluster_config(&args(&["diamond", "cluster", "--matrix"])).unwrap_err(),
             "Invalid parameter count for option '--matrix'"
         );
-        assert_eq!(
+        // Strict numeric parsing: garbage is an error, not 0.
+        assert!(
             parse_native_cluster_config(&args(&["diamond", "cluster", "--gapopen", "bad"]))
-                .unwrap()
-                .gap_open,
-            0
+                .is_err()
         );
         assert_eq!(
             parse_native_cluster_config(&args(&["diamond", "cluster", "--gapextend"])).unwrap_err(),
@@ -1903,22 +1902,18 @@ mod tests {
 
     #[test]
     fn native_view_offsets_match_upstream_atoll_and_unsigned_conversion() {
-        assert_eq!(parse_cpp_atoll("nope"), 0);
-        assert_eq!(parse_cpp_atoll("  +12tail"), 12);
-        assert_eq!(parse_cpp_atoll("9223372036854775807"), i64::MAX);
-        assert_eq!(parse_cpp_atoll("-9223372036854775808"), i64::MIN);
-        // Source uses atoll, not strtoll or a saturating Rust conversion.
-        // Keep the active CRT profile exact, including musl's overflow result,
-        // and verify the real option reader's signed-to-unsigned conversion.
+        // Numeric options are parsed strictly: garbage, trailing junk and
+        // out-of-range values are errors instead of atoll's silent results.
+        assert!(parse_cpp_int::<i64>("nope").is_err());
+        assert!(parse_cpp_int::<i64>("  +12tail").is_err());
+        assert_eq!(parse_cpp_int::<i64>(" +12 "), Ok(12));
+        assert_eq!(parse_cpp_int::<i64>("9223372036854775807"), Ok(i64::MAX));
+        assert_eq!(parse_cpp_int::<i64>("-9223372036854775808"), Ok(i64::MIN));
         for value in ["9223372036854775808", "-9223372036854775809"] {
-            let input = std::ffi::CString::new(value).unwrap();
-            let expected = unsafe { libc::atoll(input.as_ptr()) as i64 };
-            assert_eq!(parse_cpp_atoll(value), expected);
-            assert_eq!(
+            assert!(parse_cpp_int::<i64>(value).is_err());
+            assert!(
                 parse_native_view_cli(&args(&["diamond", "view", "--qnum-offset", value]))
-                    .unwrap()
-                    .qnum_offset,
-                expected as u64
+                    .is_err()
             );
         }
         assert_eq!(
@@ -1958,9 +1953,7 @@ mod tests {
 
     #[test]
     fn native_view_top_and_vector_options_follow_cpp_rules() {
-        let top_zero =
-            parse_native_view_cli(&args(&["diamond", "view", "--top", "nonsense"])).unwrap();
-        assert_eq!(top_zero.toppercent, Some(0.0));
+        assert!(parse_native_view_cli(&args(&["diamond", "view", "--top", "nonsense"])).is_err());
 
         let unlimited = parse_native_view_cli(&args(&["diamond", "view", "--top", "100"])).unwrap();
         assert_eq!(unlimited.toppercent, None);
@@ -2084,8 +2077,6 @@ mod tests {
             (vec!["--index-chunks", "3"], 3),
             (vec!["-c1", "--index-chunks", "4"], 4),
             (vec!["-c0"], 0),
-            (vec!["-cno-number"], 0),
-            (vec!["-c-1"], u32::MAX),
         ] {
             for mode in ["blastp", "blastx"] {
                 let mut command = args(&["diamond", mode]);
@@ -2093,6 +2084,9 @@ mod tests {
                 assert_eq!(parse_index_chunks(&command), Ok(expected));
                 assert!(!route_common_search_to_legacy(&command, mode == "blastx"));
             }
+        }
+        for bad in ["-cno-number", "-c-1"] {
+            assert!(parse_index_chunks(&args(&["diamond", "blastp", bad])).is_err());
         }
         for options in [
             vec!["-c"],
@@ -2118,7 +2112,7 @@ mod tests {
             for (options, expected) in [
                 (vec!["-b0.0000001"], Some(0.0000001)),
                 (vec!["--block-size", "0"], Some(0.0)),
-                (vec!["-b1", "-b", "2tail"], Some(2.0)),
+                (vec!["-b1", "-b", "2"], Some(2.0)),
                 (vec![], None),
             ] {
                 let mut command = args(&["diamond", mode]);

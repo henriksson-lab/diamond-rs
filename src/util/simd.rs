@@ -128,6 +128,8 @@ pub fn transpose(data: &[&[i8]], n: usize, out: &mut [i8], width: usize) {
     assert!(n <= width);
     assert!(data.len() >= n);
     assert!(out.len() >= width * width);
+    // The SIMD kernels load `width` bytes from every row unconditionally.
+    assert!(data[..n].iter().all(|row| row.len() >= width));
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
         if width == 32 && std::arch::is_x86_feature_detected!("avx2") {

@@ -1580,3 +1580,27 @@ mod tests {
         );
     }
 }
+
+
+/// Pure-Rust equivalent of glibc/macOS `atoll` for internally generated text
+/// fields: skips C-locale whitespace, takes an optional sign and the leading
+/// decimal digits, ignores the rest and saturates on overflow (ISO C leaves
+/// `atoll` overflow undefined; the supported C libraries saturate).
+pub fn c_atoll_saturating(value: &[u8]) -> i64 {
+    let value = value.split(|&b| b == 0).next().unwrap_or_default();
+    let mut i = 0;
+    while i < value.len() && matches!(value[i], b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
+        i += 1;
+    }
+    let negative = value.get(i) == Some(&b'-');
+    if matches!(value.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut magnitude: i128 = 0;
+    while let Some(digit) = value.get(i).filter(|b| b.is_ascii_digit()) {
+        magnitude = (magnitude * 10 + i128::from(digit - b'0')).min(i128::from(i64::MAX) + 1);
+        i += 1;
+    }
+    let signed = if negative { -magnitude } else { magnitude };
+    signed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}

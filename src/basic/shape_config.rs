@@ -44,7 +44,15 @@ impl ShapeConfig {
             (count as usize).min(codes.len())
         };
 
+        if max_shapes > cfg.shapes.len() {
+            // The source writes past its fixed shape array (SIGABRT).
+            return Err(format!(
+                "Too many seed shapes (the maximum is {}).",
+                cfg.shapes.len()
+            ));
+        }
         for (i, code) in codes.iter().take(max_shapes).enumerate() {
+            validate_shape_code(code.as_ref())?;
             cfg.shapes[cfg.n] = Shape::from_code_bytes(code.as_ref(), reduction);
             if cfg.shapes[cfg.n].weight != cfg.shapes[0].weight {
                 return Err("Seed shape weight has to be uniform.".to_string());
@@ -122,4 +130,26 @@ mod tests {
         let err = ShapeConfig::from_codes(&codes, 0, &reduction).unwrap_err();
         assert_eq!(err, "Seed shape weight has to be uniform.");
     }
+}
+
+/// Reject shape masks the source accepted and then crashed on: masks longer
+/// than the pattern-matcher table (out-of-bounds write), masks without any
+/// '1' (clz(0) and positions_[-1]), and characters other than '0'/'1'
+/// (e.g. a comma-joined list read as one huge shape).
+fn validate_shape_code(code: &[u8]) -> Result<(), String> {
+    let code = crate::util::sequence::c_string_bytes(code);
+    let shown = String::from_utf8_lossy(code);
+    if code.iter().any(|&c| c != b'0' && c != b'1') {
+        return Err(format!("Invalid shape mask '{shown}': only the characters 0 and 1 are allowed."));
+    }
+    if code.len() > crate::util::algo::MAX_SHAPE_LEN {
+        return Err(format!(
+            "Invalid shape mask '{shown}': the maximum length is {}.",
+            crate::util::algo::MAX_SHAPE_LEN
+        ));
+    }
+    if !code.contains(&b'1') {
+        return Err(format!("Invalid shape mask '{shown}': at least one position must be 1."));
+    }
+    Ok(())
 }

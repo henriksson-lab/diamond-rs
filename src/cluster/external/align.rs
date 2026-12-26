@@ -318,9 +318,7 @@ fn load_chunk_volume(
 fn parse_oid(id: &[u8]) -> u64 {
     // ChunkSeqs stores std::atoll(ids[j]); it accepts signs, numeric prefixes,
     // empty/nonnumeric strings and arbitrary bytes after the numeric prefix.
-    let mut terminated = crate::util::sequence::c_string_bytes(id).to_vec();
-    terminated.push(0);
-    unsafe { libc::atoll(terminated.as_ptr().cast()) as u64 }
+    crate::util::string::c_atoll_saturating(crate::util::sequence::c_string_bytes(id)) as u64
 }
 
 fn encode_edge(edge: Edge) -> [u8; 24] {

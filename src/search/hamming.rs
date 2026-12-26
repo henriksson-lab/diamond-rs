@@ -63,7 +63,10 @@ impl HitField {
     }
 
     pub fn init(&mut self, query_count: usize, max_target: usize) {
-        self.shift = bit_length(max_target as u64).max(8) as usize;
+        // max(1): an empty target tile (e.g. --mutual-cover > 100 filters
+        // every target) would hit bit_length(0), which the source computed
+        // via clz(0) (undefined).
+        self.shift = bit_length(max_target.max(1) as u64).max(8) as usize;
         self.word_shift = self.shift - 6;
         self.words_per_query = 1usize << self.word_shift;
         self.data.clear();

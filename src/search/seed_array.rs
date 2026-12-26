@@ -1098,6 +1098,12 @@ impl SeedArray {
                     let key = seed::seed_partition_offset(seed, seedp_bits as u64) as u32;
                     let index = cursors[partition];
                     cursors[partition] += 1;
+                    // Counts come from the caller; never write past this
+                    // partition's slots even if they were computed with
+                    // different parameters (one predictable compare per seed).
+                    if index >= offsets[partition + 1] {
+                        seed_count_mismatch();
+                    }
                     unsafe {
                         std::ptr::write(
                             data_ptr.add(index),
@@ -1220,6 +1226,15 @@ impl SeedArray {
                 next[partition] += counts[partition];
             }
         }
+        // Exclusive end of every worker's range, so a worker can never write
+        // into a neighbour's slots (a data race) or past the allocation.
+        let mut worker_ends: Vec<Vec<usize>> = worker_cursors.iter().skip(1).cloned().collect();
+        worker_ends.push(offsets[1..].to_vec());
+        for (begin, end) in worker_cursors.iter().zip(&worker_ends) {
+            for partition in partition_begin..partition_end {
+                assert!(begin[partition] <= end[partition] && end[partition] <= total);
+            }
+        }
         data.clear();
         if data.capacity() < total {
             data.reserve_exact(total);
@@ -1227,8 +1242,9 @@ impl SeedArray {
         let data_ptr = data.as_mut_ptr() as usize;
         let final_cursors: Vec<Vec<usize>> = worker_cursors
             .into_par_iter()
+            .zip(worker_ends.par_iter())
             .enumerate()
-            .map(|(worker, mut cursors)| {
+            .map(|(worker, (mut cursors, ends))| {
                 let mut reduced = Vec::new();
                 for seq_id in worker_range(worker) {
                     if query_is_skipped(query_skip, query_contexts, seq_id) {
@@ -1258,8 +1274,11 @@ impl SeedArray {
                             }
                             let index = cursors[partition];
                             cursors[partition] += 1;
-                            // SAFETY: histogram prefixes assign every worker a
-                            // disjoint exact range inside the initialized chunk.
+                            if index >= ends[partition] {
+                                seed_count_mismatch();
+                            }
+                            // SAFETY: the check above keeps every worker
+                            // inside its disjoint range within the allocation.
                             unsafe {
                                 std::ptr::write(
                                     (data_ptr as *mut SeedEntry).add(index),
@@ -1276,15 +1295,13 @@ impl SeedArray {
                 cursors
             })
             .collect();
-        for partition in partition_begin..partition_end {
-            assert_eq!(
-                final_cursors
-                    .last()
-                    .map_or(offsets[partition], |cursors| { cursors[partition] }),
-                offsets[partition + 1]
-            );
+        // Every worker must have filled its whole range before set_len.
+        for (cursors, ends) in final_cursors.iter().zip(&worker_ends) {
+            for partition in partition_begin..partition_end {
+                assert_eq!(cursors[partition], ends[partition]);
+            }
         }
-        // SAFETY: exact histogram cursor checks above prove every slot written.
+        // SAFETY: exact per-worker cursor checks above prove every slot written.
         unsafe { data.set_len(total) };
         Self {
             data,
@@ -2021,4 +2038,10 @@ mod tests {
             }
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn seed_count_mismatch() -> ! {
+    panic!("seed array fill does not match its partition counts");
 }

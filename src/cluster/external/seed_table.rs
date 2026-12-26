@@ -723,9 +723,7 @@ fn run_seed_worker(
 }
 
 fn c_atoll(value: impl AsRef<[u8]>) -> i64 {
-    let mut terminated = value.as_ref().to_vec();
-    terminated.push(0);
-    unsafe { libc::atoll(terminated.as_ptr().cast()) as i64 }
+    crate::util::string::c_atoll_saturating(value.as_ref())
 }
 
 #[cfg(test)]

@@ -590,9 +590,8 @@ pub fn init_output_bytes(cfg: &OutputInitConfigBytes<'_>) -> std::io::Result<Out
     let max_target_seqs;
     let message;
     if let Some(top) = toppercent {
-        // Preserve C++ comparison semantics: NaN is neither below zero nor
-        // above 100 and therefore is not rejected by this validation.
-        if top < 0.0 || top > 100.0 {
+        // The source's comparisons let NaN through; reject it as well.
+        if !(0.0..=100.0).contains(&top) {
             return Err(std::io::Error::other(
                 "Allowed value range for --top is between 0.0 and 100.0",
             ));
@@ -3601,11 +3600,9 @@ mod tests {
             "Allowed value range for --top is between 0.0 and 100.0"
         );
 
-        // C++ checks `top < 0 || top > 100`; both comparisons are false for
-        // NaN, so preserve its acceptance even though it is unusual CLI input.
+        // The source's comparisons accepted NaN; it is rejected here.
         cfg.toppercent = Some(f64::NAN);
-        let init = init_output(&cfg).unwrap();
-        assert!(init.toppercent.unwrap().is_nan());
+        assert!(init_output(&cfg).is_err());
     }
 
     #[test]

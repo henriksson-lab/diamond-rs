@@ -366,7 +366,15 @@ impl HashedSeedSet {
         let mut data = Vec::with_capacity(shape_count_usize);
         let mut data_ptr = sizes_end;
         for size in sizes {
-            let end = data_ptr + size + Table::PADDING;
+            // Tables are power-of-two sized (probing masks with size - 1);
+            // the source used these sizes unchecked and crashed.
+            if size == 0 || !size.is_power_of_two() {
+                return Err("Invalid seed index file.".to_string());
+            }
+            let end = data_ptr
+                .checked_add(size)
+                .and_then(|end| end.checked_add(Table::PADDING))
+                .ok_or_else(|| "Invalid seed index file.".to_string())?;
             if buf.len() < end {
                 return Err("Invalid seed index file.".to_string());
             }

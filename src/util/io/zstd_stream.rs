@@ -175,6 +175,8 @@ pub struct ZstdSource<S: StreamEntity> {
     compressed_chunk: Vec<u8>,
     pending_begin: usize,
     pending_end: usize,
+    /// A frame has been started but not completed.
+    in_frame: bool,
 }
 
 impl<S: StreamEntity> std::fmt::Debug for ZstdSource<S> {
@@ -197,6 +199,7 @@ impl<S: StreamEntity> ZstdSource<S> {
             compressed_chunk: Vec::new(),
             pending_begin: 0,
             pending_end: 0,
+            in_frame: false,
         })
     }
 
@@ -236,6 +239,7 @@ impl<S: StreamEntity> StreamEntity for ZstdSource<S> {
 
             let expected = ZSTD_nextSrcSizeToDecompress(stream);
             if expected == 0 {
+                self.in_frame = false;
                 if self.prev.begin == self.prev.end && !self.prev.fetch()? {
                     self.eos = true;
                     break;
@@ -258,6 +262,14 @@ impl<S: StreamEntity> StreamEntity for ZstdSource<S> {
             self.compressed_chunk.clear();
             while self.compressed_chunk.len() < expected {
                 if self.prev.begin == self.prev.end && !self.prev.fetch()? {
+                    if self.in_frame || !self.compressed_chunk.is_empty() {
+                        // The source accepted a truncated stream silently
+                        // (its check is commented out).
+                        return Err(IoError::Other(
+                            "ZSTD_decompressStream: truncated zstd stream (need more input)"
+                                .to_string(),
+                        ));
+                    }
                     self.eos = true;
                     return Ok(output_position);
                 }
@@ -268,6 +280,7 @@ impl<S: StreamEntity> StreamEntity for ZstdSource<S> {
                 self.prev.begin += count;
             }
 
+            self.in_frame = true;
             let produced_len = ZSTD_decompressContinue_into_history(stream, &self.compressed_chunk)
                 .map_err(|error| {
                     IoError::Other(format!(
@@ -296,6 +309,7 @@ impl<S: StreamEntity> StreamEntity for ZstdSource<S> {
         self.compressed_chunk.clear();
         self.pending_begin = 0;
         self.pending_end = 0;
+        self.in_frame = false;
         Ok(())
     }
 
@@ -544,15 +558,14 @@ mod tests {
     }
 
     #[test]
-    fn source_matches_cpp_truncated_input_behavior() {
+    fn source_rejects_truncated_input() {
+        // The source's truncation check is commented out; it is an error here.
         let mut encoded = compressed(b"truncated-payload");
         encoded.truncate(encoded.len() - 3);
         let input = InputStreamBuffer::new(VecStream::from_vec(encoded), 0);
         let mut source = ZstdSource::new(input).unwrap();
         let mut decoded = [0; 64];
-        let count = source.read(&mut decoded).unwrap();
-        assert!(count <= b"truncated-payload".len());
-        assert!(source.eof().unwrap());
+        assert!(source.read(&mut decoded).is_err());
     }
 
     #[test]

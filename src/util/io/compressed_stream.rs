@@ -72,6 +72,15 @@ impl<S: StreamEntity> StreamEntity for ZlibSource<S> {
         let mut output_position = 0;
         while output_position < ptr.len() && !self.eos {
             if self.prev.begin == self.prev.end && !self.prev.fetch()? {
+                if self.stream.is_some() {
+                    // A gzip member was started but never reached its end
+                    // (truncated file). The source silently accepted the
+                    // partial last record.
+                    return Err(IoError::path_message(
+                        b"Error reading gzip-compressed input file. The file may be corrupted: ",
+                        self.prev.file_path(),
+                    ));
+                }
                 self.eos = true;
                 break;
             }
@@ -379,14 +388,14 @@ mod tests {
     }
 
     #[test]
-    fn streaming_source_allows_truncated_input_but_whole_file_rejects_it() {
+    fn streaming_source_and_whole_file_reject_truncated_input() {
+        // The source accepted a truncated member silently; it is an error here.
         let mut encoded = gzip(b"truncated-data");
         encoded.truncate(encoded.len() - 4);
         let input = InputStreamBuffer::new(VecStream::from_vec(encoded.clone()), 0);
         let mut source = ZlibSource::new(input).unwrap();
         let mut decoded = [0; 64];
-        assert!(source.read(&mut decoded).is_ok());
-        assert!(source.eof().unwrap());
+        assert!(source.read(&mut decoded).is_err());
         assert!(zlib_decompress(&encoded, &mut decoded).is_err());
     }
 

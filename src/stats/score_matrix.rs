@@ -69,6 +69,29 @@ fn build_i16_scores(
     data
 }
 
+/// `--stop-match-score` is stored in the 8-bit score tables; the source
+/// silently truncated out-of-range values so the 8/16/32-bit kernels
+/// disagreed. Reject them instead.
+fn validate_stop_match_score(stop_match_score: i32) -> Result<(), String> {
+    if (i32::from(i8::MIN)..=i32::from(i8::MAX)).contains(&stop_match_score) {
+        Ok(())
+    } else {
+        Err("Stop match score must be in the range -128..127.".to_string())
+    }
+}
+
+/// Lowest score over the full residue block, used for the biased unsigned
+/// tables of custom matrices (which need not be symmetric).
+fn matrix_low_score_full(matrix: &[i32; 32 * 32]) -> i32 {
+    let mut low = i32::MAX;
+    for i in 0..AMINO_ACID_COUNT {
+        for j in 0..AMINO_ACID_COUNT {
+            low = low.min(matrix[i * 32 + j]);
+        }
+    }
+    low
+}
+
 fn matrix_low_score(matrix: &[i32; 32 * 32]) -> i8 {
     let mut low = i8::MAX;
     for i in 0..AMINO_ACID_COUNT {
@@ -170,6 +193,12 @@ pub fn custom_scores_from_bytes(
                 } else {
                     magnitude.min(limit) as i32
                 };
+                if !failed && !(-127..=127).contains(&score) {
+                    // The source truncated scores to int8 without notice.
+                    return Err(std::io::Error::other(
+                        "Custom scoring matrix scores must be in the range -127..127.",
+                    ));
+                }
                 scores[positions[row] * AMINO_ACID_COUNT + column] = score as i8;
                 min_score = min_score.min(score);
             }
@@ -431,12 +460,15 @@ impl ScoreMatrix {
         let standard_matrix = matrices::get_matrix(matrix_name)
             .ok_or_else(|| format!("Unknown scoring matrix: {}", matrix_name))?;
 
-        let go = if gap_open < 0 {
+        validate_stop_match_score(stop_match_score)?;
+        // Only -1 selects the matrix default (as in the source); other
+        // negative penalties fall through to the parameter lookup and fail.
+        let go = if gap_open == -1 {
             standard_matrix.default_gap_open
         } else {
             gap_open
         };
-        let ge = if gap_extend < 0 {
+        let ge = if gap_extend == -1 {
             standard_matrix.default_gap_extend
         } else {
             gap_extend
@@ -710,11 +742,18 @@ impl ScoreMatrix {
                 matrix32[i * 32 + j] = score as i32;
             }
         }
+        validate_stop_match_score(stop_match_score)?;
         if stop_match_score != 1 {
             matrix8[24 * 32 + 24] = stop_match_score as i8;
             matrix32[24 * 32 + 24] = stop_match_score;
         }
-        let bias = -matrix_low_score(&matrix32);
+        // Scores are within -128..127 here; take the bias over the full block
+        // so asymmetric matrices cannot wrap in the biased unsigned tables.
+        let low = matrix_low_score_full(&matrix32);
+        if low < -127 {
+            return Err("Custom scoring matrix score range does not fit the 8-bit score tables.".to_string());
+        }
+        let bias = (-low).max(0) as i8;
         let mut matrix8u = [128u8; 32 * 32];
         for i in 0..AMINO_ACID_COUNT {
             for j in 0..AMINO_ACID_COUNT {
@@ -736,7 +775,9 @@ impl ScoreMatrix {
             })
             .collect::<Vec<_>>();
         let mut evaluer = super::sls_alignment_evaluer::AlignmentEvaluer::new();
-        evaluer
+        // The ALP port panics where the C++ library throws; the source catches
+        // every exception here, so contain panics as the same error.
+        crate::util::panic_guard::catch_silent(|| evaluer
             .initGapped(
                 TRUE_AA as i64,
                 &substitution_scores,
@@ -753,8 +794,10 @@ impl ScoreMatrix {
                 1024.0,
                 1,
                 1.07,
-            )
-            .map_err(|_| {
+            ))
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| {
                 "The ALP library failed to compute the statistical parameters for this matrix. It may help to adjust the gap penalty settings."
                     .to_string()
             })?;
@@ -852,6 +895,11 @@ impl ScoreMatrix {
             subject_len as f64,
             query_len as f64,
         );
+        if !log_area.is_finite() {
+            // sls_pvalues.cpp:699-700 throws here; the fatal-error path
+            // reports it exactly like the source instead of printing 0.0.
+            panic!("Numerical error in area computation.");
+        }
         // AlignmentEvaluer::log_area passes subject/query lengths in that order.
         // The pinned -march=native oracle contracts lambda*score-ln(K) into
         // one FMA. Make its rounding explicit for binary edge records.

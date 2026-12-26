@@ -142,11 +142,10 @@ where
             let mut score = scores[letter_mask(subject) as usize];
             if let Some(cbs) = cbs {
                 if !avx2_specialization || letter < TRUE_AA as usize {
-                    score = if avx2_specialization {
-                        score.saturating_add(cbs[i])
-                    } else {
-                        score.wrapping_add(cbs[i])
-                    };
+                    // Saturate on every path: the source's scalar/SSE int8
+                    // addition wrapped (+120 + 10 -> -126), so results
+                    // depended on the host ISA.
+                    score = score.saturating_add(cbs[i]);
                 }
             }
             profile.data[letter][i + profile.padding] = Score::from(score);
@@ -332,7 +331,7 @@ mod x86_profile {
             while i + 16 <= seq.len() {
                 let mut scores = lookup_ssse3(_mm_loadu_si128(seq.as_ptr().add(i).cast()), row);
                 if let Some(cbs) = cbs {
-                    scores = _mm_add_epi8(scores, _mm_loadu_si128(cbs.as_ptr().add(i).cast()));
+                    scores = _mm_adds_epi8(scores, _mm_loadu_si128(cbs.as_ptr().add(i).cast()));
                 }
                 _mm_storeu_si128(dst.add(i).cast(), scores);
                 i += 16;
@@ -340,7 +339,7 @@ mod x86_profile {
             for j in i..seq.len() {
                 let mut score = *row.add(letter_mask(seq[j]) as usize);
                 if let Some(cbs) = cbs {
-                    score = score.wrapping_add(cbs[j]);
+                    score = score.saturating_add(cbs[j]);
                 }
                 *dst.add(j) = score;
             }
@@ -467,10 +466,8 @@ mod tests {
                 let base = sm.matrix8()[letter << 5];
                 let expected = if avx2 && letter >= TRUE_AA as usize {
                     base
-                } else if avx2 {
-                    base.saturating_add(cbs[0])
                 } else {
-                    base.wrapping_add(cbs[0])
+                    base.saturating_add(cbs[0])
                 };
                 assert_eq!(p8.get(letter as Letter, 0)[0], expected, "row {letter}");
                 // C++ performs byte arithmetic before `store_expanded` converts

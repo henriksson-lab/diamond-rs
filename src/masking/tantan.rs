@@ -118,7 +118,15 @@ impl TantanMasker {
                 scores[i * aa_count + j] = score_matrix.score(i as Letter, j as Letter) as i8;
             }
         }
-        let lambda = compute_lambda_flat(&scores, aa_count, n);
+        let mut lambda = compute_lambda_flat(&scores, aa_count, n);
+        if !(lambda > 0.0) {
+            // The source LambdaCalculator reports failure as lambda = -1 (e.g.
+            // for PAM250) and tantan then masks nearly every residue, so no
+            // hits are found. Use the matrix's Karlin lambda instead.
+            lambda = score_matrix
+                .ungapped_lambda()
+                .unwrap_or_else(|| score_matrix.lambda());
+        }
         let mut lr_matrix = vec![vec![0.0f32; aa_count]; aa_count];
         for i in 0..aa_count {
             for j in 0..aa_count {
@@ -979,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lambda_pam250_matches_upstream_bad_state() {
+    fn test_lambda_pam250_calculator_failure_is_reported() {
         let sm = &crate::stats::matrices::PAM250;
         let lambda = compute_lambda_flat(&sm.scores, crate::basic::value::AMINO_ACID_COUNT, 20);
         assert_eq!(

@@ -161,9 +161,8 @@ fn first_seq_no(config: &ToolsConfig) -> Result<usize, String> {
         .seq_no
         .first()
         .ok_or_else(|| "Missing required parameter: seq-no".to_owned())?;
-    let mut value = value.clone();
-    value.push(0);
-    Ok(unsafe { libc::atoi(value.as_ptr().cast()) } as usize)
+    crate::util::command_line_parser::parse_strict_integer::<usize>(value)
+        .map_err(|_| format!("Invalid argument for option --seq-no: {}", String::from_utf8_lossy(value)))
 }
 
 fn sequence_text(sequence: &[Letter], alphabet: &[u8]) -> String {
@@ -585,7 +584,7 @@ mod tests {
         };
         let mut config = ToolsConfig {
             database: Some("db.dmnd".into()),
-            seq_no: vec!["2junk".into()],
+            seq_no: vec!["2".into()],
             ..Default::default()
         };
         get_seq(&mut backend, &config).unwrap();

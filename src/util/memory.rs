@@ -88,8 +88,10 @@ impl<T, const N: usize> AlignmentAllocator<T, N> {
     }
 
     pub fn allocate(&self, n: usize) -> *mut T {
-        let layout = Layout::from_size_align((n * mem::size_of::<T>()).max(1), N)
-            .expect("invalid alignment");
+        let bytes = n
+            .checked_mul(mem::size_of::<T>())
+            .expect("allocation size overflow");
+        let layout = Layout::from_size_align(bytes.max(1), N).expect("invalid alignment");
         let ptr = unsafe { alloc(layout) };
         NonNull::new(ptr)
             .unwrap_or_else(|| handle_alloc_error(layout))
@@ -97,8 +99,10 @@ impl<T, const N: usize> AlignmentAllocator<T, N> {
     }
 
     pub unsafe fn deallocate(&self, p: *mut T, n: usize) {
-        let layout = Layout::from_size_align((n * mem::size_of::<T>()).max(1), N)
-            .expect("invalid alignment");
+        let bytes = n
+            .checked_mul(mem::size_of::<T>())
+            .expect("allocation size overflow");
+        let layout = Layout::from_size_align(bytes.max(1), N).expect("invalid alignment");
         unsafe {
             dealloc(p as *mut u8, layout);
         }

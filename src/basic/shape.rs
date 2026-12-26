@@ -111,7 +111,7 @@ impl Shape {
         // combines two reduction lookups in one small L1-resident table.
         // Keep the generic path for custom reductions and test shapes.
         if self.weight == 10 && reduction.size() == 10 {
-            debug_assert!(seq.len() >= self.length as usize);
+            validate_assert!(seq.len() >= self.length as usize);
             macro_rules! letter {
                 ($index:expr) => {{
                     // SAFETY: Shape::from_code records selected positions
@@ -167,7 +167,7 @@ impl Shape {
         seq: &[Letter],
         reduction: &Reduction,
     ) -> Option<PackedSeed> {
-        debug_assert!(seq.len() >= self.length as usize);
+        validate_assert!(seq.len() >= self.length as usize);
         debug_assert!((self.weight as usize) <= MAX_SEED_WEIGHT);
         let mut seed: PackedSeed = 0;
         let size = reduction.size() as u64;
@@ -211,7 +211,7 @@ impl Shape {
                 .set_seed_unchecked(seq, reduction)
                 .map(|seed| (seed & partition_mask) as SeedPartition);
         }
-        debug_assert!(seq.len() >= self.length as usize);
+        validate_assert!(seq.len() >= self.length as usize);
         macro_rules! letter {
             ($index:expr) => {{
                 let position = *self.positions.get_unchecked($index) as usize;
@@ -316,7 +316,7 @@ impl Shape {
     #[inline(always)]
     pub fn set_seed_reduced(&self, seq: &[Letter], reduction: &Reduction) -> Option<PackedSeed> {
         if reduction.size() == 10 && matches!(self.weight, 7 | 8 | 10) {
-            debug_assert!(seq.len() >= self.length as usize);
+            validate_assert!(seq.len() >= self.length as usize);
             macro_rules! digit {
                 ($index:expr) => {{
                     // SAFETY: selected positions are bounded by Shape::length.
