@@ -240,10 +240,7 @@ impl Drop for WorkerLifetime<'_> {
 fn source_worker_failure(error: &std::io::Error) -> ! {
     // Source fread/read_to emits perror at the failed physical operation,
     // then an exception escaping std::thread reaches main's abort handler.
-    if let Err(error) = crate::util::io::emit_source_perror(error) {
-        crate::util::io::abort_source_diagnostic_error(&error);
-    }
-    crate::util::io::abort_source_process()
+    crate::util::io::fatal_source_error(error)
 }
 fn input_chunks(
     input: &mut InputFile,

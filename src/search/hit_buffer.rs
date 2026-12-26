@@ -131,12 +131,32 @@ impl HitBuffer {
             // means cwd; it does not consult TMPDIR or create a missing path.
             let dir = tmpdir.as_ref().to_path_buf();
             let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            // A per-run nonce keeps names unique even if a stale file from an
+            // earlier process with the same PID is still present.
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
             for bin in 0..n {
                 let path = dir.join(format!(
-                    "diamond-rs-hit-buffer-{}-{id}-{bin}.tmp",
+                    "diamond-rs-hit-buffer-{}-{nonce:08x}-{id}-{bin}.tmp",
                     std::process::id()
                 ));
-                let file = File::create(&path).map_err(|e| e.to_string())?;
+                // create_new: never follow a planted symlink or clobber an
+                // existing file; remove already-created bins on failure.
+                let file = match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(file) => file,
+                    Err(error) => {
+                        for created in &temp_files {
+                            let _ = std::fs::remove_file(created);
+                        }
+                        return Err(error.to_string());
+                    }
+                };
                 temp_files.push(path);
                 temp_writers[bin] = Some(BufWriter::with_capacity(DISK_BUFFER_SIZE, file));
             }
@@ -713,6 +733,7 @@ impl HitBuffer {
             return Ok(disk_size);
         }
         let mut file = File::open(path).map_err(|error| error.to_string())?;
+        let file_len = file.metadata().map_err(|error| error.to_string())?.len();
         crate::util::parallel::ordered_pipeline::run(
             workers,
             || {
@@ -725,7 +746,13 @@ impl HitBuffer {
                     return Err("HitBuffer::load_bin(): truncated packet size".into());
                 }
                 let count = read_u32_from(&mut file)? as usize;
-                let mut payload = vec![0; usize::from_ne_bytes(size)];
+                let size = usize::from_ne_bytes(size);
+                // Bound header-provided sizes before allocating so a corrupt
+                // spill file is reported instead of aborting on allocation.
+                if size as u64 > file_len || count > size {
+                    return Err("HitBuffer::load_bin(): truncated packet / possibly corrupted temporary file".into());
+                }
+                let mut payload = vec![0; size];
                 file.read_exact(&mut payload).map_err(|_| "HitBuffer::load_bin(): truncated packet / possibly corrupted temporary file".to_string())?;
                 Ok(Some((payload, count)))
             },

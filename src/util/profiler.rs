@@ -69,7 +69,8 @@ mod tests {
         let mut profiler = Profiler::new("x");
         profiler.finish();
         profiler.finish();
-        assert!(TIMES.lock().unwrap().get("x").copied().unwrap() > 0);
+        // Recorded once (the duration itself may be 0 ns in release builds).
+        assert!(TIMES.lock().unwrap().get("x").is_some());
     }
 
     #[test]

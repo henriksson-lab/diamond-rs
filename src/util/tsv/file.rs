@@ -448,7 +448,6 @@ impl File {
     {
         let schema = self.schema.clone();
         let line_delimiter = self.config.line_delimiter;
-        let source_profile = self.source.is_some();
         let mut error = None;
         self.read_raw_chunks_io(i64::MAX, threads, |chunk, begin| {
             if error.is_some() {
@@ -457,9 +456,7 @@ impl File {
             let mut table = Table::new(schema.clone());
             for line in raw_lines(begin, line_delimiter) {
                 if let Err(e) = table.push_back_raw_line_io(line, None) {
-                    if source_profile {
-                        crate::util::io::abort_source_process();
-                    }
+                    // Propagate (the source aborted silently from its worker).
                     error = Some(e);
                     return;
                 }
@@ -1093,10 +1090,7 @@ impl Drop for SourceOwner {
             if let Err(error) = self.errors.emit_pending_perror() {
                 crate::util::io::abort_source_diagnostic_error(&error);
             }
-            if let Err(error) = crate::util::io::emit_source_perror(&error) {
-                crate::util::io::abort_source_diagnostic_error(&error);
-            }
-            crate::util::io::abort_source_process();
+            crate::util::io::fatal_source_error(&error);
         }
     }
 }

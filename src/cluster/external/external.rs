@@ -493,10 +493,7 @@ impl Drop for ClusterChunk {
         self.io_errors = self.io_errors.cleanup_owner();
         if let Err(message) = self.close() {
             let error = self.io_errors.finish::<()>(Err(message)).unwrap_err();
-            if let Err(error) = crate::util::io::emit_source_perror(&error) {
-                crate::util::io::abort_source_diagnostic_error(&error);
-            }
-            crate::util::io::abort_source_process();
+            crate::util::io::fatal_source_error(&error);
         }
     }
 }
@@ -1171,17 +1168,15 @@ where
                         let mut bytes = vec![0u8; record_size];
                         for entry in destination {
                             let read = job.io(input.read_raw(&mut bytes))?;
-                            if read == 0 {
-                                break;
+                            // Source kept zero-initialized entries for a
+                            // truncated volume; report it instead.
+                            if read != record_size {
+                                return Err(format!(
+                                    "Unexpected end of file in temporary volume {}",
+                                    path.display()
+                                ));
                             }
-                            // Earlier reads reused the scratch record. Bytes
-                            // not overwritten now belong to the destination's
-                            // initial zero value, not the previous record.
-                            bytes[read..].fill(0);
                             *entry = decode(job, &bytes)?;
-                            if read < record_size {
-                                break;
-                            }
                         }
                         job.io(input.close())?;
                         Ok::<_, String>(())
@@ -1545,6 +1540,7 @@ pub fn external<B: ExternalPipeline>(
     if config.threads == 0 {
         return Err("Thread count must be positive.".to_owned());
     }
+    validate_input_volumes(database)?;
     config.file_buffer_size = 64 * 1024;
     let mut job = Job::new_shared_owned(
         volumes_max_oid(database),
@@ -1626,6 +1622,26 @@ pub fn external<B: ExternalPipeline>(
     } else {
         Ok(None)
     }
+}
+
+/// The input volume list must partition the OID space [0, total): each
+/// volume's range matches its record count and ranges are contiguous. The
+/// source accepted inconsistent lists and then hung, allocated by an
+/// arbitrary max OID, or silently produced no output.
+fn validate_input_volumes(volumes: &VolumedFile) -> Result<(), String> {
+    let mut expected_begin = 0u64;
+    for volume in &volumes.0 {
+        if volume.oid_begin != expected_begin
+            || volume.oid_end.checked_sub(volume.oid_begin) != Some(volume.record_count)
+        {
+            return Err(
+                "Invalid volume list: OID ranges must match the record counts and be contiguous from 0."
+                    .to_owned(),
+            );
+        }
+        expected_begin = volume.oid_end;
+    }
+    Ok(())
 }
 
 fn volumes_max_oid(volumes: &VolumedFile) -> OId {
@@ -1758,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn pod_edge_input_preserves_source_partial_bytes_and_zero_record_tail() {
+    fn pod_edge_input_rejects_truncated_volumes() {
         let dir = temp_dir("short-pod-input");
         let job = Job::new(3, 1, 1024, &dir, 0).unwrap();
         let path = dir.join("volume");
@@ -1768,7 +1784,13 @@ mod tests {
             super::super::storage::manifest_line(&path, &[3]).unwrap(),
         )
         .unwrap();
-        for length in [0, 1, 24, 33, 72] {
+        for length in [0, 1, 24, 33] {
+            let payload = (0..length).map(|i| (i + 1) as u8).collect::<Vec<_>>();
+            fs::write(&path, &payload).unwrap();
+            let error = read_edge_bucket(&job, &Bucket::new(&manifest, None), 2).unwrap_err();
+            assert!(error.contains("Unexpected end of file"), "{error}");
+        }
+        for length in [72] {
             let payload = (0..length).map(|i| (i + 1) as u8).collect::<Vec<_>>();
             fs::write(&path, &payload).unwrap();
             let (entries, _) = read_edge_bucket(&job, &Bucket::new(&manifest, None), 2).unwrap();

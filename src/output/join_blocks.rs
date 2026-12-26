@@ -238,8 +238,17 @@ impl<R: Read> StreamJoinFetcher<R> {
     pub fn fetch(&mut self, b: usize) -> io::Result<()> {
         let size = read_u32(&mut self.files[b])? as usize;
         self.buf[b].clear();
-        self.buf[b].resize(size, 0);
-        self.files[b].read_exact(&mut self.buf[b])?;
+        // Read through `take` so a corrupt size cannot force a 4 GiB
+        // allocation before the short read is noticed.
+        let read = (&mut self.files[b])
+            .take(size as u64)
+            .read_to_end(&mut self.buf[b])?;
+        if read != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
         self.query_ids[b] = read_u32(&mut self.files[b])?;
         Ok(())
     }

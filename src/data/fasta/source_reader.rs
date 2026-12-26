@@ -153,11 +153,12 @@ impl RecordReader {
                 if id.last() == Some(&b'\r') {
                     id.pop();
                 }
-                let sequence = raw[separator + 1..]
+                let sequence: Vec<u8> = raw[separator + 1..]
                     .iter()
                     .copied()
                     .filter(|byte| !matches!(byte, b'\n' | b'\r'))
                     .collect();
+                check_sequence_length(sequence.len())?;
                 Ok(Some(RawRecord {
                     id,
                     sequence,
@@ -205,15 +206,20 @@ impl RecordReader {
                     }
                 }
                 let (id, sequence, quality) = source_fastq_fields(&raw)?;
+                check_sequence_length(sequence.len())?;
+                let quality: Vec<u8> = quality
+                    .into_iter()
+                    .filter(|byte| !matches!(byte, b'\n' | b'\r'))
+                    .collect();
+                // The source never checks the quality string length (quality
+                // is not used for alignment), so only reject it on request.
+                if cfg!(feature = "validateinput") && quality.len() != sequence.len() {
+                    return Err(malformed());
+                }
                 Ok(Some(RawRecord {
                     id,
                     sequence,
-                    quality: Some(
-                        quality
-                            .into_iter()
-                            .filter(|byte| !matches!(byte, b'\n' | b'\r'))
-                            .collect(),
-                    ),
+                    quality: Some(quality),
                     offset,
                 }))
             }
@@ -273,4 +279,16 @@ pub(crate) fn source_fastq_fields(raw: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>, V
     let sequence = fields.pop().unwrap();
     let id = fields.pop().unwrap();
     Ok((id, sequence, quality))
+}
+
+/// Sequence lengths are 32-bit signed (`Loc`) throughout; the source
+/// truncated longer sequences silently (negative lengths, corrupt .dmnd).
+pub(crate) fn check_sequence_length(len: usize) -> io::Result<()> {
+    if len > i32::MAX as usize {
+        return Err(io::Error::other(format!(
+            "Sequence length exceeds the supported maximum ({}).",
+            i32::MAX
+        )));
+    }
+    Ok(())
 }

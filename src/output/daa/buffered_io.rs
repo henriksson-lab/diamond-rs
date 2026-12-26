@@ -99,10 +99,7 @@ impl DaaOutput {
             Self::Source(output) => output.close().map_err(io::Error::other),
             Self::SourceView(output) => {
                 if let Err(error) = output.close() {
-                    if let Err(error) = crate::util::io::emit_source_perror(&error) {
-                        crate::util::io::abort_source_diagnostic_error(&error);
-                    }
-                    crate::util::io::abort_source_process();
+                    crate::util::io::fatal_source_error(&error);
                 }
                 Ok(())
             }

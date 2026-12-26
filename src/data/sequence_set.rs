@@ -525,7 +525,9 @@ impl SequenceSet {
     ) -> Vec<u32> {
         assert!(n_part > 0);
         assert!(query_contexts > 0);
-        let target_letters = (self.letters() + n_part as u64 - 1) / n_part as u64;
+        // max(1): a block with zero letters (e.g. blastx reads shorter than
+        // a codon) gave target 0, and the source's loop never advanced.
+        let target_letters = self.letters().div_ceil(u64::from(n_part)).max(1);
         let contexts = if context_reduced { query_contexts } else { 1 };
         if context_reduced {
             assert_eq!(
@@ -534,7 +536,7 @@ impl SequenceSet {
                 "translated sequence count must be a multiple of query contexts"
             );
         }
-        let mut partitions = Vec::with_capacity(n_part as usize + 1);
+        let mut partitions = Vec::with_capacity((n_part as usize).min(self.len()) + 1);
         if !shortened {
             partitions.push(0);
         }

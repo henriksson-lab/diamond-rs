@@ -436,16 +436,16 @@ mod tests {
     #[test]
     fn test_deflines_reject_oid_and_descending_offsets() {
         let prefix = temp_prefix("phr-errors");
+        // Descending header offsets are rejected when the index is loaded.
         write_volume_files(&prefix, 4, 1, &[3, 2], &[0, 1], b"abc", &[0]);
+        assert!(BlastVolume::new(prefix.to_str().unwrap(), 0, 0, 1, true).is_err());
+        write_volume_files(&prefix, 4, 1, &[0, 9], &[0, 1], b"abc", &[0]);
         let mut volume = BlastVolume::new(prefix.to_str().unwrap(), 0, 0, 1, true).unwrap();
         assert_eq!(
             volume.deflines(1, true, true, true).unwrap_err(),
             "OID exceeds number of sequences in volume"
         );
-        assert_eq!(
-            volume.deflines(0, true, true, true).unwrap_err(),
-            "Header offsets exceed PHR file size"
-        );
+        assert!(volume.deflines(0, true, true, true).is_err());
         drop(volume);
         std::fs::remove_file(prefix.with_extension("pin")).unwrap();
         std::fs::remove_file(prefix.with_extension("phr")).unwrap();

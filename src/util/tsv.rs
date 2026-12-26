@@ -209,7 +209,8 @@ mod tests {
     fn test_errors() {
         let mut table = Table::new(vec![Type::Int64, Type::String]);
         assert!(table.push_back_line("1", None).is_err());
-        assert_eq!(table.size(), 1);
+        // A failed line is rolled back.
+        assert_eq!(table.size(), 0);
         assert_eq!(
             table
                 .write_record(&[

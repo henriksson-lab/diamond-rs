@@ -503,16 +503,29 @@ impl SourceDatabaseFile {
         ))
     }
     pub(crate) fn read_seq_bytes(&mut self) -> io::Result<(Vec<Letter>, Vec<u8>)> {
+        // The source ignored short reads here, so a truncated file (or an
+        // inflated sequence count) produced empty records without end.
+        let unexpected_eof = || io::Error::other("Unexpected end of file.");
         let mut marker = [0];
-        let _ = self.input.read(&mut marker)?;
+        if self.input.read(&mut marker)? == 0 {
+            return Err(unexpected_eof());
+        }
         let mut sequence = Vec::new();
-        self.input
+        if !self
+            .input
             .read_to(&mut sequence, 0xff)
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?
+        {
+            return Err(unexpected_eof());
+        }
         let mut title = Vec::new();
-        self.input
+        if !self
+            .input
             .read_to(&mut title, 0)
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)?
+        {
+            return Err(unexpected_eof());
+        }
         Ok((
             sequence
                 .into_iter()
@@ -787,7 +800,18 @@ impl DatabaseFile {
             self.file
                 .seek(SeekFrom::Start(self.header2.taxon_array_offset))
                 .map_err(|e| e.to_string())?;
-            let mut data = vec![0; self.header2.taxon_array_size as usize];
+            // Bound the header-provided size by the file before allocating.
+            let file_len = self.file.get_mut().file_len().map_err(|e| e.to_string())?;
+            let size = self.header2.taxon_array_size;
+            if self
+                .header2
+                .taxon_array_offset
+                .checked_add(size)
+                .is_none_or(|end| end > file_len)
+            {
+                return Err("Unexpected end of input.".to_string());
+            }
+            let mut data = vec![0; size as usize];
             self.file.read_exact(&mut data).map_err(|e| e.to_string())?;
             self.taxon_list = Some(TaxonList::new(
                 data,
@@ -807,7 +831,11 @@ impl DatabaseFile {
                 .map_err(|e| e.to_string())?;
             let file_len = self.file.get_mut().file_len().map_err(|e| e.to_string())?;
             let end = metadata_end(self.header2.taxon_nodes_offset, &self.header2, file_len);
-            let mut data = vec![0; (end - self.header2.taxon_nodes_offset) as usize];
+            let size = end
+                .checked_sub(self.header2.taxon_nodes_offset)
+                .filter(|_| self.header2.taxon_nodes_offset < file_len)
+                .ok_or_else(|| "Unexpected end of input.".to_string())?;
+            let mut data = vec![0; size as usize];
             self.file.read_exact(&mut data).map_err(|e| e.to_string())?;
             let mut input = Deserializer::new(VecStream::from_vec(data));
             self.taxon_nodes = Some(
@@ -872,7 +900,10 @@ impl DatabaseFile {
         self.seq_info_at_io(oid).map_err(|error| error.to_string())
     }
     fn seq_info_at_io(&mut self, oid: OId) -> io::Result<SeqInfo> {
-        let position = self.ref_header.pos_array_offset + SeqInfo::SIZE as u64 * oid;
+        let position = (SeqInfo::SIZE as u64)
+            .checked_mul(oid)
+            .and_then(|offset| offset.checked_add(self.ref_header.pos_array_offset))
+            .ok_or_else(|| io::Error::other("Unexpected end of input."))?;
         if let Some(index_file) = &mut self.index_file {
             seek_buffered(index_file, position)?;
             SeqInfo::read_from(index_file).map_err(source_stream_read_error)
@@ -939,17 +970,21 @@ impl DatabaseFile {
     pub(crate) fn read_source_sequential_bytes(&mut self) -> io::Result<(Vec<Letter>, Vec<u8>)> {
         use std::io::BufRead;
         let mut marker = [0u8; 1];
-        // Source ignores both the leading byte value and its short-read count.
-        let _ = self.file.read(&mut marker)?;
+        // The source ignored the short-read count; treat EOF as an error
+        // instead of yielding empty records.
+        let unexpected_eof = || io::Error::other("Unexpected end of file.");
+        if self.file.read(&mut marker)? == 0 {
+            return Err(unexpected_eof());
+        }
         let mut sequence = Vec::new();
         self.file.read_until(0xff, &mut sequence)?;
-        if sequence.last() == Some(&0xff) {
-            sequence.pop();
+        if sequence.pop() != Some(0xff) {
+            return Err(unexpected_eof());
         }
         let mut title = Vec::new();
         self.file.read_until(0, &mut title)?;
-        if title.last() == Some(&0) {
-            title.pop();
+        if title.pop() != Some(0) {
+            return Err(unexpected_eof());
         }
         Ok((
             sequence.into_iter().map(|byte| byte as Letter).collect(),
@@ -1502,7 +1537,10 @@ impl SeqLengthIterator {
     fn load_current(&mut self) -> Result<(), String> {
         self.file
             .seek(SeekFrom::Start(
-                self.pos_array_offset + self.oid * SeqInfo::SIZE as u64,
+                (SeqInfo::SIZE as u64)
+                    .checked_mul(self.oid)
+                    .and_then(|offset| offset.checked_add(self.pos_array_offset))
+                    .ok_or_else(|| "Unexpected end of input.".to_string())?,
             ))
             .map_err(|e| e.to_string())?;
         self.current_len = SeqInfo::read_from(&mut self.file)

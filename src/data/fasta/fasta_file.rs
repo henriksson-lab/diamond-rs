@@ -13,6 +13,7 @@ use crate::data::sequence_file::{Chunk, SequenceFileFlags};
 use crate::util::io::{Compressor, InputFile, IoErrorOwner, OutputFile, TempFile};
 pub(crate) use source_reader::source_fastq_fields;
 use source_reader::RecordReader;
+pub(crate) use source_reader::check_sequence_length;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -604,10 +605,7 @@ impl Drop for FastaFile {
         }
         if let Err(error) = self.close_io() {
             if self.errors.source_destructors() {
-                if let Err(conversion) = crate::util::io::emit_source_perror(&error) {
-                    crate::util::io::abort_source_diagnostic_error(&conversion);
-                }
-                crate::util::io::abort_source_process();
+                crate::util::io::fatal_source_error(&error);
             }
             let _ = self.errors.capture::<()>(Err(error));
         }

@@ -78,7 +78,13 @@ pub fn format_bytes_with_format(
         while i < seq.len() {
             let end = (i + wrap).min(seq.len());
             for &letter in &seq[i..end] {
-                out.push_back(value_traits.alphabet[letter_mask(letter) as usize]);
+                // Corrupt databases can hold codes outside the alphabet; the
+                // source read past its alphabet string here.
+                let char = *value_traits
+                    .alphabet
+                    .get(letter_mask(letter) as usize)
+                    .ok_or_else(|| "Invalid sequence letter in database file.".to_string())?;
+                out.push_back(char);
             }
             out.append_char('\n');
             i += wrap;
@@ -88,11 +94,15 @@ pub fn format_bytes_with_format(
         out.write_raw(id);
         out.append_char('\n');
         for &letter in seq {
-            let l = letter as i32;
+            let l = letter as u8;
+            let char = *value_traits
+                .alphabet
+                .get((l & 127) as usize)
+                .ok_or_else(|| "Invalid sequence letter in database file.".to_string())?;
             if (l & 128) == 0 {
-                out.push_back(value_traits.alphabet[l as usize]);
+                out.push_back(char);
             } else {
-                out.push_back(value_traits.alphabet[(l & 127) as usize].to_ascii_lowercase());
+                out.push_back(char.to_ascii_lowercase());
             }
         }
         out.append_str("\n+\n");

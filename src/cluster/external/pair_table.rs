@@ -443,22 +443,31 @@ pub fn build_pair_table(
     output_files: &mut PairFileArray,
     config: PairTableConfig,
 ) -> Result<RadixedTable, String> {
-    if config.threads == 0 || seed_table.is_empty() {
-        return Err(
-            "Source pair-table worker allocation requires nonzero threads and buckets.".into(),
-        );
+    if config.threads == 0 {
+        return Err("Source pair-table worker allocation requires nonzero threads.".into());
     }
-    let max_concurrent =
-        seed_table.max_buckets_owned(job.mem_limit, SeedEntry::ENCODED_SIZE, &job.io_errors())?;
-    let concurrent_buckets = usize::try_from(max_concurrent)
-        .unwrap_or(usize::MAX)
-        .min(config.threads);
-    if concurrent_buckets == 0 {
-        return Err(
-            "Source pair-table worker allocation requires a nonempty bucket budget.".into(),
-        );
-    }
-    let bucket_workers = config.threads.div_ceil(concurrent_buckets);
+    // No seeds (e.g. every sequence is shorter than the shape): there are no
+    // pairs, so every sequence stays its own representative. The source
+    // divided by zero here (div_up(threads, 0)).
+    let concurrent_buckets = if seed_table.is_empty() {
+        0
+    } else {
+        let max_concurrent = seed_table.max_buckets_owned(
+            job.mem_limit,
+            SeedEntry::ENCODED_SIZE,
+            &job.io_errors(),
+        )?;
+        let concurrent_buckets = usize::try_from(max_concurrent)
+            .unwrap_or(usize::MAX)
+            .min(config.threads);
+        if concurrent_buckets == 0 {
+            return Err(
+                "Source pair-table worker allocation requires a nonempty bucket budget.".into(),
+            );
+        }
+        concurrent_buckets
+    };
+    let bucket_workers = config.threads.div_ceil(concurrent_buckets.max(1));
     job.log(&format!("Building pair table. Concurrent buckets={concurrent_buckets} Workers per bucket={bucket_workers}"))?;
     let _shift = bit_length(max_oid as u64).saturating_sub(RADIX_BITS);
     let queue = Arc::new(Atomic::new(
@@ -658,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_input_preserves_source_partial_pod_and_zero_tail() {
+    fn seed_input_rejects_truncated_volume() {
         let root = temp_dir("short_seed_input");
         let job = Job::new(2, 1, 1024, root.join("job"), 0).unwrap();
         let path = root.join("volume");
@@ -670,16 +679,8 @@ mod tests {
         .unwrap();
         let payload = (1..=29).collect::<Vec<u8>>();
         fs::write(&path, &payload).unwrap();
-        let (entries, _) = read_seed_bucket(&job, &Bucket::new(&manifest, None), 2).unwrap();
-        let mut actual = Vec::new();
-        for entry in entries {
-            actual.extend_from_slice(&entry.seed.to_ne_bytes());
-            actual.extend_from_slice(&entry.oid.to_ne_bytes());
-            actual.extend_from_slice(&entry.len.to_ne_bytes());
-        }
-        let mut expected = vec![0; 60];
-        expected[..payload.len()].copy_from_slice(&payload);
-        assert_eq!(actual, expected);
+        let error = read_seed_bucket(&job, &Bucket::new(&manifest, None), 2).unwrap_err();
+        assert!(error.contains("Unexpected end of file"), "{error}");
         drop(job);
         fs::remove_dir_all(root).unwrap();
     }

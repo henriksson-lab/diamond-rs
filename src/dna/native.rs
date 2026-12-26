@@ -315,9 +315,10 @@ impl NativeDnaBlock {
             if sequence.len() > i32::MAX as usize {
                 return Err("Nucleotide reference exceeds Loc coordinate range".into());
             }
-            if sequence.len() < shape.length as usize
-                || (sequence.len() as i64) < i64::from(min_query_len)
-            {
+            // --min-query-len is query-only; upstream applied it here, to
+            // the reference index, and never to DNA queries.
+            let _ = min_query_len;
+            if sequence.len() < shape.length as usize {
                 continue;
             }
             // Reference enumeration reduces first; DNA query lookup keeps raw

@@ -335,15 +335,15 @@ pub fn prepare_seed_join_partitioned_min_query_len_with_skip(
         query_skip,
         query_contexts,
     );
-    // Upstream's ostensibly query-specific option is read from global config
-    // by every seed enumeration, including reference enumeration. Preserve
-    // that observable behavior for exact parity.
+    // Upstream also applies --min-query-len to reference enumeration (and for
+    // blastx groups reference proteins as if they were frames). That is an
+    // upstream bug: the option is query-only, so references are unfiltered.
     let reference = build_search_seed_array_with_skip(
         ref_seqs,
         shape,
         reduction,
         seedp_bits,
-        min_query_len,
+        0, // --min-query-len is query-only
         sketch_size,
         None,
         query_contexts,
@@ -439,7 +439,7 @@ pub fn prepare_seed_join_partition_range_min_query_len_with_skip(
             reduction,
             seedp_bits,
             sketch_size,
-            min_query_len,
+            0, // --min-query-len is query-only
             partition_begin,
             partition_end,
             None,
@@ -452,7 +452,7 @@ pub fn prepare_seed_join_partition_range_min_query_len_with_skip(
             reduction,
             seedp_bits,
             0.0,
-            min_query_len,
+            0, // --min-query-len is query-only
             partition_begin,
             partition_end,
             None,
@@ -543,7 +543,7 @@ pub fn prepare_seed_join_partition_range_from_counts_min_query_len_with_skip(
         shape,
         reduction,
         seedp_bits,
-        min_query_len,
+        0, // --min-query-len is query-only
         partition_begin,
         partition_end,
         reference_counts,
@@ -628,7 +628,7 @@ pub fn prepare_seed_join_partition_range_from_worker_counts_min_query_len_with_s
         shape,
         reduction,
         seedp_bits,
-        min_query_len,
+        0, // --min-query-len is query-only
         partition_begin,
         partition_end,
         reference_counts,
@@ -808,7 +808,7 @@ pub fn collect_low_complexity_positions_partitioned_min_query_len(
         shape,
         reduction,
         seedp_bits,
-        min_query_len,
+        0, // --min-query-len is query-only
         sketch_size,
     );
     let num_partitions = query_sa.num_partitions();
@@ -1804,7 +1804,7 @@ where
             min_query_len,
         );
         let ref_counts =
-            SeedArray::count_partitions(ref_seqs, shape, reduction, seedp_bits, 0.0, min_query_len);
+            SeedArray::count_partitions(ref_seqs, shape, reduction, seedp_bits, 0.0, 0);
         let mut query_data = Vec::new();
         let mut ref_data = Vec::new();
         for chunk in 0..INDEX_CHUNKS {
@@ -1829,7 +1829,7 @@ where
                 shape,
                 reduction,
                 seedp_bits,
-                min_query_len,
+                0, // --min-query-len is query-only
                 partition_begin,
                 partition_end,
                 &ref_counts,
@@ -1902,7 +1902,7 @@ where
         reduction,
         seedp_bits,
         0.0,
-        min_query_len,
+        0, // --min-query-len is query-only
     );
 
     let num_partitions = query_sa.num_partitions();
@@ -2286,10 +2286,14 @@ mod tests {
             0.0,
             10,
         );
+        // --min-query-len filters queries only; short references still match.
         assert!(!filtered.iter().any(|m| m.query_id == 0));
-        assert!(!filtered.iter().any(|m| m.ref_id == 0));
         assert!(filtered.iter().any(|m| m.query_id == 1));
         assert!(filtered.iter().any(|m| m.ref_id == 1));
+        assert_eq!(
+            filtered.len(),
+            all.iter().filter(|m| m.query_id != 0).count()
+        );
     }
 
     #[test]

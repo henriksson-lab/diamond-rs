@@ -94,7 +94,9 @@ fn unsupported_composition_modes_fail_before_input_io() {
     let invalid = "Invalid value for --comp-based-stats. Permitted values: 0, 1, 2, 3, 4, 5.";
     for (command, mode, extra, message) in [
         ("blastp", "6", None, invalid),
-        ("blastp", "-1", None, invalid),
+        // Negative values are rejected by the numeric parser (the source
+        // wrapped them through atoi to a huge unsigned mode).
+        ("blastp", "-1", None, "Invalid numeric argument: '-1'"),
         (
             "blastx",
             "2",

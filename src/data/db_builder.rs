@@ -526,6 +526,7 @@ impl DmndBuildWriter {
                     "File format error: sequence of length 0",
                 ));
             }
+            crate::data::fasta::fasta_file::check_sequence_length(seq_bytes.len())?;
             self.pos_array
                 .push((self.current_pos, seq_bytes.len() as u32));
 

@@ -165,7 +165,11 @@ fn native_search_output_options_match_source_bytes_and_metadata() {
                 command.args(["--compress", c[6]]);
             }
             if c[7] != "default" {
-                command.args(["--file-buffer-size", c[7]]);
+                // The fixtures were recorded with atoll-style values such as
+                // "7tail"; strict parsing now rejects the junk, so pass the
+                // numeric prefix the source used.
+                let size = c[7].trim_end_matches(|ch: char| !ch.is_ascii_digit());
+                command.args(["--file-buffer-size", size]);
             }
             if ["gzip_no_append", "daa_no_append"].contains(&c[9]) {
                 command.arg("--no-auto-append");
@@ -487,7 +491,9 @@ fn output_option_protocol_and_file_creation_match_source() {
     // The source catches bad_alloc for impossible positive capacities as well
     // as negative ones. The third case checks the signed parser's saturation.
     // On 32-bit targets also reject a positive value that would wrap to zero.
-    for value in ["-1", "9223372036854775807", "9223372036854775808"]
+    // (9223372036854775808 no longer saturates: it is rejected by the strict
+    // numeric parser instead.)
+    for value in ["-1", "9223372036854775807"]
         .into_iter()
         .chain((usize::BITS == 32).then_some("4294967296"))
     {

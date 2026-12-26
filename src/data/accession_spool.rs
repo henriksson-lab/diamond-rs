@@ -112,12 +112,7 @@ impl Drop for AccessionSpool {
                 if let Err(error) = self.errors.emit_pending_perror() {
                     crate::util::io::abort_source_diagnostic_error(&error);
                 }
-                if let Err(conversion) =
-                    crate::util::io::emit_source_perror(&io::Error::other(error))
-                {
-                    crate::util::io::abort_source_diagnostic_error(&conversion);
-                }
-                crate::util::io::abort_source_process();
+                crate::util::io::fatal_source_error(&io::Error::other(error));
             }
             // The reusable Rust extension remains nonfatal; Source's close
             // failed before its explicit remove, so do not delete this file.

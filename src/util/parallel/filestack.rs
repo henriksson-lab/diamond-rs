@@ -438,22 +438,22 @@ impl FileStack {
             .map_err(|e| e.to_string())?;
         let mut chunk = Vec::with_capacity(size - jump);
         file.read_to_end(&mut chunk).map_err(|e| e.to_string())?;
-        let mut begin = 0;
-        let mut end = chunk.iter().rposition(|&byte| byte == b'\n').unwrap_or(0);
-        if end > 0 {
-            if let Some(found) = chunk[..end].iter().rposition(|&byte| byte == b'\n') {
-                begin = found + 1;
+        // The last line is everything after the previous LF (a missing final
+        // LF, e.g. from an interrupted writer, still yields the whole line).
+        // The source popped a one-byte fragment for an unterminated line and
+        // the tail of an over-long line.
+        let content = chunk.strip_suffix(b"\n").unwrap_or(&chunk);
+        let begin = match content.iter().rposition(|&byte| byte == b'\n') {
+            Some(found) => found + 1,
+            None if jump > 0 => {
+                return Err("FileStack: line exceeds the maximum line length".to_string());
             }
-        }
-        let line_size = end - begin + 1;
-        let value_end = if chunk[begin + line_size - 1] == b'\n' {
-            begin + line_size - 1
-        } else {
-            begin + line_size
+            None => 0,
         };
-        let value = chunk[begin..value_end].to_vec();
+        let value = content[begin..].to_vec();
+        let line_size = chunk.len() - begin;
         if !keep {
-            end = size - line_size;
+            let end = size - line_size;
             file.set_len(end as u64).map_err(|e| e.to_string())?;
             file.seek(SeekFrom::Start(end as u64))
                 .map_err(|e| e.to_string())?;
@@ -659,13 +659,18 @@ mod tests {
     }
 
     #[test]
-    fn maximum_line_length_controls_cpp_tail_window() {
+    fn over_long_and_unterminated_lines() {
         let path = path("tail-window");
         let _ = std::fs::remove_file(&path);
         let stack = FileStack::with_max_line_length(&path, 8);
         stack.push_string("123456789").unwrap();
-        assert_eq!(stack.pop_string().unwrap().as_deref(), Some("3456789"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"12");
+        // The source popped a tail fragment ("3456789") and left "12".
+        assert!(stack.pop_string().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"123456789\n");
+        std::fs::write(&path, b"ab\ncd").unwrap();
+        assert_eq!(stack.pop_string().unwrap().as_deref(), Some("cd"));
+        assert_eq!(stack.pop_string().unwrap().as_deref(), Some("ab"));
+        assert_eq!(stack.pop_string().unwrap(), None);
         drop(stack);
         std::fs::remove_file(path).unwrap();
     }

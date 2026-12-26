@@ -566,10 +566,7 @@ fn abort_source_worker(error: &std::io::Error) -> ! {
     // Actual Source low-level I/O has already called perror before throwing.
     // Tokenizer/out_of_range exceptions produce no text: main's installed
     // terminate handler is just std::abort(), not the library's default one.
-    if let Err(codec) = crate::util::io::emit_source_perror(error) {
-        crate::util::io::abort_source_diagnostic_error(&codec);
-    }
-    crate::util::io::abort_source_process()
+    crate::util::io::fatal_source_error(error)
 }
 
 fn read_edge_pass<F>(

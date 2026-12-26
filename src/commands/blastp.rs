@@ -4715,7 +4715,7 @@ fn run_impl(
                     rayon::current_num_threads().max(1) as u32,
                     &shape_config,
                     &reduction,
-                    config.min_query_len,
+                    0, // --min-query-len is query-only
                     contexts,
                 )
                 .map_err(io::Error::other)?;
@@ -4768,7 +4768,7 @@ fn run_impl(
                     rayon::current_num_threads().max(1) as u32,
                     &shape_config,
                     &reduction,
-                    config.min_query_len,
+                    0, // --min-query-len is query-only
                     contexts,
                 )
                 .map_err(io::Error::other)?;
@@ -4784,7 +4784,7 @@ fn run_impl(
                     rayon::current_num_threads().max(1) as u32,
                     &shape_config,
                     &reduction,
-                    config.min_query_len,
+                    0, // --min-query-len is query-only
                     contexts,
                 )
                 .map_err(io::Error::other)?;
@@ -5078,7 +5078,7 @@ fn run_impl(
                     &shapes,
                     &reduction,
                     10,
-                    config.min_query_len,
+                    0, // --min-query-len is query-only
                     None,
                     query_contexts,
                 ),
@@ -5296,7 +5296,7 @@ fn run_impl(
                             &reduction,
                             10,
                             0.0,
-                            config.min_query_len,
+                            0, // --min-query-len is query-only
                             None,
                             query_contexts,
                         ),

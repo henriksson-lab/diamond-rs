@@ -99,12 +99,9 @@ impl BucketWriter {
         match result {
             Err(message) => {
                 let error = cleanup.finish::<()>(Err(message)).unwrap_err();
-                if let Err(error) = crate::util::io::emit_source_perror(&error) {
-                    crate::util::io::abort_source_diagnostic_error(&error);
-                }
                 // Source main installs a terminate handler which only aborts;
                 // it never reaches its ordinary what/log exception catch.
-                crate::util::io::abort_source_process();
+                crate::util::io::fatal_source_error(&error);
             }
             Ok(value) => {
                 if let Some(message) = deferred {
@@ -593,9 +590,15 @@ fn spill(
                     // Requests can overflow its one T object when more than T
                     // bytes remain. Read safely within one record instead; the
                     // Source-undefined multi-record case gets defined Rust IO.
-                    // Source ignores the count: partial/EOF reads leave the
-                    // initialized prior object bytes intact within this volume.
-                    let _ = job.io(input.read_raw(&mut bytes))?;
+                    // Source ignored the count, so a truncated volume silently
+                    // re-emitted stale record bytes. Treat it as an error.
+                    let read = job.io(input.read_raw(&mut bytes))?;
+                    if read != bytes.len() {
+                        return Err(format!(
+                            "Unexpected end of file in temporary volume {}",
+                            path.display()
+                        ));
+                    }
                     buffers.write(((key(&bytes, kind) >> shift) & 255) as usize, &bytes)?;
                 }
                 job.io(input.close())?;
@@ -768,10 +771,7 @@ impl Drop for WorkerBucketBuffers {
             if let Err(message) = self.flush(radix, false) {
                 if source {
                     let error = self.errors.finish::<()>(Err(message)).unwrap_err();
-                    if let Err(error) = crate::util::io::emit_source_perror(&error) {
-                        crate::util::io::abort_source_diagnostic_error(&error);
-                    }
-                    crate::util::io::abort_source_process();
+                    crate::util::io::fatal_source_error(&error);
                 }
                 self.failure.lock().unwrap().get_or_insert(message);
                 break;
@@ -1138,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn radix_worker_eof_retains_the_previous_record_within_one_volume() {
+    fn radix_worker_rejects_truncated_volume() {
         let root = temp_dir();
         let input_dir = root.join("seeds").join("0");
         fs::create_dir_all(&input_dir).unwrap();
@@ -1148,22 +1148,15 @@ mod tests {
         let manifest = input_dir.join("bucket.tsv");
         fs::write(&manifest, manifest_line(&path, &[2]).unwrap()).unwrap();
         let job = Job::new(4, 1, 1, root.join("job"), 2).unwrap();
-        let children = radix_sort_with_threads(
+        let error = radix_sort_with_threads(
             &job,
             RadixedTable(vec![Bucket::new(&manifest, Some(2))]),
             ExternalRecordKind::Seed,
             RADIX_BITS,
             4,
         )
-        .unwrap();
-        let radix = (key(&bytes, ExternalRecordKind::Seed) & 255) as usize;
-        assert_eq!(children[radix].records, Some(2));
-        let rows = manifest_records(&children[radix].path).unwrap();
-        let mut input = InputFile::with_source_profile_path(&rows[0].0, 0, BUFFER_BYTES).unwrap();
-        let mut actual = vec![0; 40];
-        std::io::Read::read_exact(&mut input, &mut actual).unwrap();
-        input.close().unwrap();
-        assert_eq!(actual, [bytes.clone(), bytes].concat());
+        .unwrap_err();
+        assert!(error.contains("Unexpected end of file"), "{error}");
         drop(job);
         fs::remove_dir_all(root).unwrap();
     }

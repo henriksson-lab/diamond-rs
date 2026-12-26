@@ -103,6 +103,22 @@ impl Table {
         line: &[u8],
         record_id: Option<RecordId>,
     ) -> std::io::Result<()> {
+        // Roll back a partially pushed record on error so the table stays
+        // consistent for callers that keep using it.
+        let (data_len, limits_len) = (self.data.len(), self.limits.len());
+        let result = self.push_back_raw_line_unchecked(line, record_id);
+        if result.is_err() {
+            self.data.truncate(data_len);
+            self.limits.truncate(limits_len);
+        }
+        result
+    }
+
+    fn push_back_raw_line_unchecked(
+        &mut self,
+        line: &[u8],
+        record_id: Option<RecordId>,
+    ) -> std::io::Result<()> {
         let mut field = 0usize;
         self.limits.push(*self.limits.last().unwrap());
         if let Some(record_id) = record_id {
@@ -119,6 +135,10 @@ impl Table {
                 .position(|&byte| byte == b'\t')
                 .map_or(line.len(), |length| begin + length);
             let token = &line[begin..end];
+            if token.len() > i32::MAX as usize {
+                // Field lengths are stored as int32 (as in the source).
+                return Err(std::io::Error::other("Field too long in input line"));
+            }
             match self.schema[field] {
                 Type::String => self.push_bytes(token),
                 Type::Int64 => self.push_i64(convert_string_i64_bytes(token)?),

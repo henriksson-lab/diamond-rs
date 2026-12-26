@@ -58,10 +58,7 @@ where
                 if let Err(message) = worker(index) {
                     if job.io_errors().source_destructors() {
                         let error = job.io_errors().finish::<()>(Err(message)).unwrap_err();
-                        if let Err(error) = crate::util::io::emit_source_perror(&error) {
-                            crate::util::io::abort_source_diagnostic_error(&error);
-                        }
-                        crate::util::io::abort_source_process();
+                        crate::util::io::fatal_source_error(&error);
                     }
                     failure.lock().unwrap().get_or_insert(message);
                 }

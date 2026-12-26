@@ -1,0 +1,543 @@
+# Bugs in DIAMOND v2.1.24
+
+These issues came up while auditing a Rust port of DIAMOND against the C++ original. Every item in the main sections
+was reproduced with the upstream binary: DIAMOND 2.1.24, built from source (github.com/bbuchfink/diamond) on macOS
+arm64 (Apple Silicon), Release build. Some are architecture-dependent. Where an item says x86-64 behaviour differs
+(integer division by zero raising SIGFPE, AVX2-only code paths), that part was not tested. Source locations refer to
+the v2.1.24 `src/` tree.
+
+Items under "Suspected (not reproduced)" at the end come from reading the source only.
+
+Exit codes follow the shell convention: 134 = SIGABRT, 136 = SIGFPE, 138 = SIGBUS, 139 = SIGSEGV, 124 = killed by
+`timeout`.
+
+## Common setup
+
+Most reproductions use this small data set: 20 random 300-aa proteins as the database and a 30%-mutated copy of
+each as the queries. A plain search reports 20 aligned queries.
+
+```sh
+python3 -c "
+import random; random.seed(1); A='ACDEFGHIKLMNPQRSTVWY'
+db=[''.join(random.choice(A) for _ in range(300)) for _ in range(20)]
+open('db.faa','w').write(''.join(f'>s{i}\n{s}\n' for i,s in enumerate(db)))
+open('q.faa','w').write(''.join(f'>q{i}\n'+''.join(c if random.random()>0.3 else random.choice(A) for c in s)+'\n' for i,s in enumerate(db)))"
+diamond makedb --in db.faa -d db
+diamond blastp -q q.faa -d db -o out.tsv        # 20 queries aligned
+```
+
+Some items also use "setup M": one 300-aa query, a database holding that protein plus a 60-aa fragment of it, and a
+back-translated DNA version of the query.
+
+```sh
+python3 -c "
+import random; random.seed(4); A='ACDEFGHIKLMNPQRSTVWY'
+s=''.join(random.choice(A) for _ in range(300))
+C=dict(A='GCT',C='TGT',D='GAT',E='GAA',F='TTT',G='GGT',H='CAT',I='ATT',K='AAA',L='CTG',M='ATG',N='AAT',P='CCG',Q='CAG',R='CGT',S='TCT',T='ACC',V='GTT',W='TGG',Y='TAT')
+open('m_q.faa','w').write('>query\n'+s+'\n')
+open('m_q.fna','w').write('>dna\n'+''.join(C[c] for c in s)+'\n')
+open('m_db.faa','w').write('>long\n'+s+'\n>short\n'+s[100:160]+'\n')"
+diamond makedb --in m_db.faa -d m_db
+```
+
+---
+
+## 1. Command-line options
+
+### Negative `-k` / `--max-target-seqs` crashes the search
+- Affects: `blastp`, `blastx` with `-k -1`. Severity: crash (SIGSEGV)
+- Upstream location: `src/align/culling.cpp:110`. `i += std::min((ptrdiff_t)cfg.max_target_seqs, end - begin)` steps the iterator before `begin` when the count is negative. The returned cut point is `begin - 1`, which corrupts the `targets` vector. The crash then occurs in `Extension::align` (`src/align/gapped_final.cpp:69-71`; lldb shows "Start of vector data begins after end pointer").
+- Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv -k -1`
+- Observed (upstream 2.1.24): exit 139 after "Computing alignments...".
+- Expected: reject the value with an error message.
+- Suggested fix: reject `max_target_seqs < 0` (and `< 1`, if 0 is not meaningful) when the options are parsed.
+
+### `--bin 0` hangs (integer division by zero)
+- Affects: `blastp`/`blastx --bin 0`. Severity: hang on arm64; on x86-64 the same division should raise SIGFPE (not tested)
+- Upstream location: `src/data/sequence_set.cpp:71`. `(this->letters() + n_part - 1) / n_part` with `n_part = 0`, which comes from `run/double_indexed.cpp:151` and `search/setup.cpp:346`. On arm64 `udiv` by 0 returns 0, so the `while (n < l)` loop never advances `i`. `--bin -1` is cast from double to unsigned (UB) and also hangs.
+- Reproduction (common setup): `timeout 30 diamond blastp -q q.faa -d db -o out.tsv -p 1 --bin 0`
+- Observed (upstream 2.1.24): stuck at "Initializing temporary storage...", killed by timeout (124).
+- Expected: an error such as "--bin must be >= 1".
+- Suggested fix: validate `query_bins >= 1` in `search/setup.cpp` before using it.
+
+### `-p` and other integer options are parsed with `atoi`/`atoll`: silent truncation, garbage accepted
+- Affects: every integer option, e.g. `-p/--threads`, `--query-gencode`. Severity: resource exhaustion / wrong output
+- Upstream location: `src/util/command_line_parser.h:49-85`. `read_option<int/unsigned/long/...>` uses `atoi`/`atoll`, with no check for trailing characters, overflow or sign.
+- Reproduction (common setup and setup M):
+  - `diamond blastp -q q.faa -d db -o out.tsv -p 99999999999` (warning: this tries to start more than a billion threads)
+  - `diamond blastp -q q.faa -d db -o out.tsv -p abc`
+  - `diamond blastx -q m_q.fna -d m_db -o out.tsv --query-gencode 4294967297` compared with `--query-gencode 7`
+- Observed (upstream 2.1.24): `-p 99999999999` logs `#CPU threads: 1215752191`, thousands of threads are created and the run never finishes (killed). `-p abc` is silently treated as 0 (auto). `--query-gencode 4294967297` is accepted and runs as genetic code 1 (exit 0), while `--query-gencode 7` is rejected with "Invalid genetic code id.".
+- Expected: "Invalid value for option ..." for non-numeric or out-of-range input.
+- Suggested fix: parse with `strtol`/`strtoll` and check the end pointer, `errno == ERANGE` and the target type's range.
+
+### `--block-size -1` silently reports no alignments
+- Affects: `blastp`/`blastx -b -1`. Severity: wrong output
+- Upstream location: `src/basic/config.cpp:301`. `chunk_size` (`--block-size`) has no range check, and a negative block size yields empty query/reference blocks.
+- Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv --block-size -1`
+- Observed (upstream 2.1.24): exit 0, "0 queries aligned." (20 without the option).
+- Expected: an error for block sizes <= 0.
+- Suggested fix: reject `chunk_size <= 0` during option validation.
+
+### `--top nan` is accepted and silently drops every hit
+- Affects: `blastp`/`blastx`/`view --top nan`. Severity: wrong output
+- Upstream location: `src/output/output_format.cpp:228`. `if (config.toppercent < 0 || config.toppercent > 100)` is false for NaN, so the value is accepted. Every later comparison against it is also false.
+- Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv --top nan`
+- Observed (upstream 2.1.24): exit 0, "0 queries aligned.".
+- Expected: "Allowed value range for --top is between 0.0 and 100.0".
+- Suggested fix: `if (!(config.toppercent >= 0 && config.toppercent <= 100)) throw ...`.
+
+### Negative `--frameshift` is accepted and produces invalid coordinates
+- Affects: `blastx -F <negative>`. Severity: wrong output
+- Upstream location: `src/basic/config.cpp:303`. `frame_shift` has no range check, so a negative penalty turns frame shifts into a score bonus.
+- Reproduction (setup M): `diamond blastx -q m_q.fna -d m_db -o out.tsv --frameshift -1`
+- Observed (upstream 2.1.24): exit 0 with rows `dna long 100 300 0 0 0 900 1 300 ...` and `dna short 100 60 0 0 300 480 ...`. qstart 0 is not a valid 1-based coordinate (it is 1 and 301 without `-F`).
+- Expected: reject negative frame-shift penalties.
+- Suggested fix: require `frame_shift >= 0` (or >= 1) when validating options.
+
+### Negative values for unsigned options give "Error: vector"
+- Affects: `--threads -1`, `-c -1`, `--index-chunks -1`, `--ext-chunk-size -1` (in `blastp`, `blastx`, `view`, `cluster`, `linclust`). Severity: misleading error
+- Upstream location: `src/util/command_line_parser.h:55`. `read_option<unsigned>` stores `atoi("-1")` into an unsigned, which becomes 4294967295. A later `std::vector` sized from it throws `std::length_error`, and that is printed verbatim.
+- Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv --threads -1` (the same with `-c -1`, `--index-chunks -1`, `--ext-chunk-size -1`)
+- Observed (upstream 2.1.24): exit 1, "Building query histograms... Error: vector" ("Computing alignments... Error: vector" for `--ext-chunk-size`).
+- Expected: "Invalid value for option threads: -1".
+- Suggested fix: reject negative input for unsigned options in the parser (see the `atoi` item above).
+
+### `blastx --frameshift` fails with "Error: seqid" unless the output format includes `sseqid`
+- Affects: `blastx -F <n>` with any `--outfmt 6` field list that lacks `sseqid` (e.g. `qseqid evalue`, `qseqid btop`). Severity: misleading error (the run fails)
+- Upstream location: `src/align/legacy/query_mapper.cpp:238`. When target titles are not loaded, it calls `metadata.db->seqid(...)`. For `.dmnd` databases that is the base-class stub `SequenceFile::seqid` (`src/data/sequence_file.cpp:794-795`), which only does `throw std::runtime_error("seqid")`.
+- Reproduction (setup M): `diamond blastx -q m_q.fna -d m_db -o out.tsv --frameshift 15 --outfmt 6 qseqid evalue`
+- Observed (upstream 2.1.24): exit 1, "Computing alignments... Error: seqid". It succeeds with `--outfmt 6 qseqid sseqid evalue`, or without `--frameshift`.
+- Expected: normal output.
+- Suggested fix: in the legacy query mapper, load target titles (or skip title lookup) when the output format does not need `sseqid`, as the non-legacy path does.
+
+---
+
+## 2. Seed shapes (`--shape-mask`)
+
+`Shape::Shape(const char*, unsigned)` (`src/basic/shape.h:43-69`) validates its input only with `assert`s, which a
+Release build compiles out. None of the following inputs gets a clean error.
+
+### Shape longer than 19 positions overflows `PatternMatcher::table_`
+- Affects: `--shape-mask` with a code longer than `MAX_SHAPE_LEN` (19). Severity: crash (SIGBUS/SIGSEGV/SIGABRT, depending on length and thread count)
+- Upstream location: `src/util/algo/pattern_matcher.h:37-43`. `suffix_mask_ = (1 << max_len) - 1`, and the loop writes `table_[s]` for every `s <= suffix_mask_` into `unsigned char table_[1 << MAX_SHAPE_LEN]` (line 65; `MAX_SHAPE_LEN=19` from `CMakeLists.txt:44`). For codes longer than 32, `mask_ |= 1 << i` in `shape.h:61` is also an undefined shift.
+- Reproduction (common setup):
+  `diamond blastp -q q.faa -d db -o out.tsv -p 1 --shape-mask 1111011100000000000000001` (length 25)
+- Observed (upstream 2.1.24): exit 138 (SIGBUS). Length 22 (`1111011100000000000001`) gives exit 134 with `-p 1`/`-p 2` and 139 with `-p 4`. A comma-joined pair such as `111101110111,111101110111` is parsed as a single 25-position shape (',' counts as '0'). A 80-character mask with weight 2 runs, but reports 0 aligned queries.
+- Expected: "Invalid shape mask: length must be <= 19".
+- Suggested fix: in `Shape`/`ShapeConfig` construction, throw if the code is longer than `MAX_SHAPE_LEN`, contains characters other than '0'/'1', or does not start and end with '1'.
+
+### Shape weight above 32 writes past `positions_[32]`
+- Affects: `--shape-mask` with more than 32 '1's. Severity: crash (SIGBUS) / hang
+- Upstream location: `src/basic/shape.h:59`. `positions_[weight_] = i` with `positions_[Const::max_seed_weight]` (32 entries). The guarding `assert(weight_ < Const::max_seed_weight)` (line 58) is compiled out.
+- Reproduction (common setup):
+  `diamond blastp -q q.faa -d db -o out.tsv -p 2 --shape-mask $(python3 -c "print('1'*72)")`
+  `timeout 30 diamond blastp -q q.faa -d db -o out.tsv -p 2 --shape-mask $(python3 -c "print('1'*33)")`
+- Observed (upstream 2.1.24): 72 ones: exit 138 (SIGBUS) after "Masking queries...". 33 ones: still running at "Computing hash join..." after 30 s (killed, 124).
+- Expected: "Invalid shape mask: weight must be <= 32" (or a lower practical limit, see the next item).
+- Suggested fix: validate the weight in the `Shape` constructor and throw instead of `assert`.
+
+### More than 64 shape masks overflow `ShapeConfig::shapes_`
+- Affects: `--shape-mask` with more than 64 codes. Severity: crash (SIGABRT)
+- Upstream location: `src/basic/shape_config.h:48-50`. `shapes_[n_] = Shape(...)` for every code, into `Shape shapes_[Const::max_shapes]` (64 entries, `basic/const.h:25`), without a bound check.
+- Reproduction (common setup):
+  `diamond blastp -q q.faa -d db -o out.tsv -p 2 --shape-mask $(for i in $(seq 1 33); do printf '1101 1011 '; done)`
+- Observed (upstream 2.1.24): exit 134 (SIGABRT) after "Masking queries...".
+- Expected: "Too many shapes (maximum 64)".
+- Suggested fix: throw when `codes.size() > Const::max_shapes`.
+
+### Shape weight 0 silently produces no alignments (undefined behaviour)
+- Affects: `--shape-mask 0000` (any all-zero code). Severity: wrong output
+- Upstream location: `src/basic/shape.h:68`. `d_ = positions_[weight_/2-1]` reads `positions_[-1]` when the weight is 0. `src/search/setup.cpp:305` then computes `bit_length(power(size, 0) - 1) = bit_length(0)`, i.e. `64 - clz(0)` (`src/util/math/integer.h:39-41`), which is undefined.
+- Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv --shape-mask 0000`
+- Observed (upstream 2.1.24): exit 0, "0 queries aligned." (20 with the default shapes).
+- Expected: "Invalid shape mask: weight must be >= 1".
+- Suggested fix: reject zero-weight shapes in the `Shape` constructor.
+
+### High-weight shapes make memory use explode
+- Affects: `--shape-mask` with weight >= ~18. Severity: resource exhaustion
+- Upstream location: `src/search/setup.cpp:304-306`. `seedp_bits = bit_length(size^weight - 1) - 32` grows without bound (31 bits for weight 20), and partition arrays of `2^seedp_bits` entries are then allocated.
+- Reproduction (common setup; warning: this consumes tens of GB within a minute):
+  `timeout 60 diamond blastp -q q.faa -d db -o out.tsv --shape-mask 111101110111,111101110111`
+  (parsed as one weight-20 shape, see above)
+- Observed (upstream 2.1.24): resident memory reached 32.9 GB after 60 s, at which point it was killed.
+- Expected: an error for shapes whose seed space exceeds what the index supports.
+- Suggested fix: cap `seedp_bits` (e.g. at 24) and reject shapes that exceed it.
+
+---
+
+## 3. Alignment and scoring
+
+### `--band` near `INT_MAX` overflows the band arithmetic
+- Affects: `blastp`/`blastx --band 2147483647` (also `2147483600`, and `blastx -F 15 --band 2147483600`). Severity: crash (SIGBUS) or wrong output, depending on the input
+- Upstream location: `src/align/gapped_score.cpp:155-156`. `hsp.d_min - b` and `hsp.d_max + 1 + b` overflow `int` (signed overflow, UB).
+- Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv --band 2147483647`
+- Observed (upstream 2.1.24): with the common setup, exit 0 and "0 queries aligned." (20 with `--band 1000000000`). With a mixed query set (12 queries of 1 to 40000 aa, including low-complexity and stop-codon sequences), exit 138 (SIGBUS) for both `--band 2147483647` and `--band 2147483600`.
+- Expected: results identical to any band larger than query + subject length.
+- Suggested fix: clamp the band to `qlen + slen` (or `INT_MAX/4`) once when the configuration is set up.
+
+### A missing `--custom-matrix` file causes an infinite loop
+- Affects: `--custom-matrix <nonexistent path>`. Severity: hang
+- Upstream location: `src/stats/score_matrix.cpp:123-125`. The `std::ifstream` is never checked after opening, and `while (!f.eof())` never terminates on a stream in the fail state.
+- Reproduction (common setup): `timeout 10 diamond blastp -q q.faa -d db -o out.tsv --custom-matrix does_not_exist.txt --gapopen 11 --gapextend 1`
+- Observed (upstream 2.1.24): spins after "#CPU threads", killed by timeout (124).
+- Expected: "Error opening file does_not_exist.txt".
+- Suggested fix: `if (!f) throw File_open_exception(matrix_file);`, and loop on `while (std::getline(f, l))`.
+
+### Custom matrix with a huge `--gapextend` makes ALP run for many minutes
+- Affects: `--custom-matrix M --gapopen 11 --gapextend 2147483647`. Severity: hang
+- Upstream location: `src/stats/score_matrix.cpp:186`. `evaluer.initGapped(...)` is called with unvalidated gap penalties. Its 120 s time-limit argument did not stop it.
+- Reproduction (common setup): write a valid 20x20 matrix, for example
+  `python3 -c "A='ARNDCQEGHILKMFPSTWYV'; print('   '+'  '.join(A)); [print(a+' '+' '.join('5' if a==b else '-2' for b in A)) for a in A]" > mat.txt`, then
+  `timeout 300 diamond blastp -q q.faa -d db -o out.tsv --custom-matrix mat.txt --gapopen 11 --gapextend 2147483647`
+- Observed (upstream 2.1.24): still running after 300 s (killed).
+- Expected: a prompt "Gap penalty settings are outside the supported range" or the existing ALP failure message.
+- Suggested fix: range-check gap penalties for custom matrices (e.g. `gap_open + gap_extend` must fit comfortably in `int` and in the DP score width) before calling ALP.
+
+### `--stop-match-score` outside [-128, 127] is truncated to `int8_t`
+- Affects: `--stop-match-score` with values such as 128, 200, -129, 2147483647. Severity: wrong output / misleading error
+- Upstream location: `src/stats/score_matrix.h:45-46`. `data[24 * 32 + 24] = stop_match_score` stores an `int` into an `int8_t` table, while the 32-bit matrix keeps the full value. The 8-bit and 32-bit kernels then disagree, and the traceback check `src/dp/swipe/banded_swipe.h:179` throws.
+- Reproduction: create a query and database containing stop codons:
+```sh
+python3 -c "
+import random; random.seed(3); A='ACDEFGHIKLMNPQRSTVWY'
+s=''.join(random.choice(A)+('*' if i%10==9 else '') for i in range(300))
+print('>stop\n'+s)
+for i in range(5): print(f'>r{i}\n'+''.join(c if random.random()>0.2 else random.choice(A) for c in s.replace('*','')))" > s_db.faa
+head -2 s_db.faa > s_q.faa; diamond makedb --in s_db.faa -d s_db
+for v in 127 128 -129; do diamond blastp -q s_q.faa -d s_db -o out_$v.tsv -p 1 --stop-match-score $v; done
+```
+- Observed (upstream 2.1.24): 127 gives the self hit with bitscore 136. 128 (stored as -128) gives the same hit with bitscore 78.2, i.e. a higher stop score lowers the score. 200 and -128 give identical output. -129 and 2147483647 fail with exit 1 "Computing alignments... Error: Traceback error.".
+- Expected: reject values outside the supported range.
+- Suggested fix: validate `-128 <= stop_match_score <= 127` (or the narrowest kernel range) at startup.
+
+### Custom matrix scores are silently truncated to `int8_t`; short rows use uninitialised values
+- Affects: `--custom-matrix`. Severity: wrong output
+- Upstream location: `src/stats/score_matrix.cpp:141-145`. `int score; ss >> score; scores[...] = score;` narrows to `int8_t` without checking. When a row has fewer values than the header, `ss >> score` fails and the uninitialised `score` is stored.
+- Reproduction (common setup):
+```sh
+mk() { python3 -c "import sys; A='ARNDCQEGHILKMFPSTWYV'; m=int(sys.argv[1]); print('   '+'  '.join(A)); [print(a+' '+' '.join(str(m) if a==b else '-2' for b in A)[:None if (len(sys.argv)<3 or i!=5) else 20]) for i,a in enumerate(A)]" "$@"; }
+mk 5 > mat5.txt; mk 261 > mat261.txt; mk 5 ragged > matrag.txt
+for m in mat5 mat261 matrag; do diamond blastp -q q.faa -d db -o $m.tsv --custom-matrix $m.txt --gapopen 11 --gapextend 1; done
+cmp mat5.tsv mat261.tsv && echo identical
+```
+- Observed (upstream 2.1.24): `mat261.txt` (match score 261) produces output byte-identical to `mat5.txt` (261 mod 256 = 5). `matrag.txt` (row Q cut short) is accepted with exit 0 and no warning.
+- Expected: an error for scores outside the supported range and for rows with missing values.
+- Suggested fix: check `ss` after each extraction, and reject scores outside [-127, 127].
+
+### Frame-shift penalty near `INT_MAX` silently yields no alignments
+- Affects: `blastx -F 2147483647`. Severity: wrong output
+- Upstream location: the frame-shift penalty is used unchecked in DP score arithmetic, e.g. `src/dp/swipe/banded_3frame_swipe.cpp:380,385,453` and `src/dp/swipe/swipe.h:81` (`scores - frame_shift`). Signed overflow results.
+- Reproduction (setup M): `diamond blastx -q m_q.fna -d m_db -o out.tsv -F 2147483647`
+- Observed (upstream 2.1.24): exit 0, "0 queries aligned." (`-F 15` and `-F 1000000` both report the 2 hits).
+- Expected: the same hits as any very large penalty (frame shifts effectively disabled).
+- Suggested fix: clamp or reject `frame_shift` above a sane maximum (e.g. 16000) when validating options.
+
+### `--matrix PAM250` with default masking masks everything, so there are no hits
+- Affects: `blastp`/`blastx --matrix PAM250` with the default tantan masking. Severity: wrong output
+- Upstream location: `src/masking/masking.cpp:141-149`. `cbrc::LambdaCalculator` fails for PAM250 and returns `lambda_ = -1` (`src/lib/tantan/LambdaCalculator.cc:191`). The result is used unchecked in `exp(lambda * score)`, which inverts the likelihood ratios, so tantan masks almost every residue.
+- Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv --matrix PAM250`, then the same with `--masking 0`
+- Observed (upstream 2.1.24): "0 queries aligned." With `--masking 0`: 20 queries aligned. The other built-in matrices (e.g. PAM70) are unaffected.
+- Expected: masking similar to other matrices.
+- Suggested fix: if `lc.lambda() <= 0` (calculation failed), fall back to the matrix's ungapped Karlin lambda, or warn and disable tantan.
+
+---
+
+## 4. Search
+
+### `blastx` hangs when a query block contains only reads shorter than 3 nt
+- Affects: `blastx` with queries shorter than one codon (any block whose translated letters total 0). Severity: hang
+- Upstream location: `src/data/sequence_set.cpp:71-79`. With `letters() == 0`, `l = (0 + n_part - 1) / n_part = 0`, so the inner `while (i < size() && n < l)` never runs, `i` never advances, and the outer loop spins forever. It is reached from "Building query histograms" (`data/seed_histogram.cpp`, `run/double_indexed.cpp`).
+- Reproduction (common setup): `printf '>n1\nA\n' > short.fna; timeout 15 diamond blastx -q short.fna -d db -o out.tsv -p 1`
+- Observed (upstream 2.1.24): stuck at "Building query histograms...", killed by timeout (124). The same happens to the last block of a real run when that block contains only such reads (e.g. with a tiny `-b`).
+- Expected: "0 queries aligned.".
+- Suggested fix: in `SequenceSet::partition`, use `l = max(l, 1)` (or return an all-empty partition when `letters() == 0`).
+
+### `--min-query-len` also removes database sequences
+- Affects: `blastp`/`blastx --min-query-len N`. Severity: wrong output
+- Upstream location: `src/data/enum_seeds.h:36,66,95,125`. `if (config.min_query_len > 0 && seqs->source_length(i) < config.min_query_len) continue;` runs for both the query and the reference `SequenceSet`. The option is documented as "filter query sequences shorter than this length".
+- Reproduction (setup M):
+  `diamond blastp -q m_q.faa -d m_db -o out.tsv` (hits `long` and `short`), then
+  `diamond blastp -q m_q.faa -d m_db -o out.tsv --min-query-len 100`
+- Observed (upstream 2.1.24): with `--min-query-len 100`, the 60-aa target `short` disappears, although the 300-aa query passes the filter.
+- Expected: only queries are filtered; `short` is still reported.
+- Suggested fix: apply the `min_query_len` filter only when enumerating seeds of the query set.
+
+### `blastx --min-query-len` drops trailing database proteins (out-of-bounds read)
+- Affects: `blastx --min-query-len N` (any N > 0). Severity: wrong output
+- Upstream location: `src/data/sequence_set.cpp:131-136`. `source_length(i)` groups records in sets of 3 (`length(j) + length(j+1) + length(j+2) + 2`) using `align_mode.query_contexts`, and because of the previous item it is also called on the protein reference set. For the last 1-2 proteins, `j+1`/`j+2` index past the end of `limits_`.
+- Reproduction (setup M; the database has 2 proteins):
+  `diamond blastx -q m_q.fna -d m_db -o out.tsv` (2 hits), then
+  `diamond blastx -q m_q.fna -d m_db -o out.tsv --min-query-len 1`
+- Observed (upstream 2.1.24): with `--min-query-len 1`, "0 queries aligned.". With a 3-protein database the hits return.
+- Expected: the same 2 hits.
+- Suggested fix: same as the previous item (do not filter reference sequences). `source_length` should also never be called on non-translated sets.
+
+---
+
+## 5. Input files
+
+### Truncated gzip input is accepted as complete
+- Affects: every command that reads FASTA/FASTQ (`makedb --in x.gz`, `blastp -q x.gz`, ...). Severity: wrong output
+- Upstream location: `src/util/io/compressed_stream.cpp:61-65`. When the underlying buffer is exhausted, `eos_ = true` is set without checking whether `inflate` reached `Z_STREAM_END`. A partially decoded member is treated as a clean end of file.
+- Reproduction (common setup):
+  `gzip -c db.faa > db.faa.gz; head -c 2000 db.faa.gz > trunc.faa.gz; gzip -t trunc.faa.gz` (reports "unexpected end of file"), then
+  `diamond makedb --in trunc.faa.gz -d tr`
+- Observed (upstream 2.1.24): exit 0, "Database sequences 11, letters 3226". The 11th sequence is cut mid-record and stored as if complete.
+- Expected: "Error reading gzip-compressed input file. The file may be corrupted".
+- Suggested fix: at `avail_in == 0`, if the current member has not returned `Z_STREAM_END`, throw instead of setting `eos_`.
+
+### FASTQ quality line length is not checked
+- Affects: FASTQ input to any command. Severity: wrong output (malformed input accepted silently; low impact, because quality values are not used)
+- Upstream location: `src/data/fasta/fasta_file.cpp:162-172`. `FastaFile::read_seq` takes the sequence (field 1) and quality string (field 2) of a FASTQ record without comparing their lengths.
+- Reproduction (common setup): `head -2 q.faa | sed '1s/^>/@/' > r.fq; printf '+\nIIIII\n' >> r.fq; diamond blastp -q r.fq -d db -o out.tsv`
+- Observed (upstream 2.1.24): exit 0, 1 query aligned. A 300-residue read with a 5-character quality line is accepted.
+- Expected: "Invalid FASTQ format" (or at least a warning).
+- Suggested fix: compare `qual.size()` with `seq.size()` in the FASTQ parser.
+
+---
+
+## 6. Database, DAA and seed-index files
+
+### Corrupt table size in `.seed_idx` crashes `--target-indexed` searches
+- Affects: `blastp --target-indexed` with a damaged `makeidx` output. Severity: crash (SIGSEGV)
+- Upstream location: `src/data/seed_set.cpp:132-139`. The per-shape `*size_ptr` is used without validation (non-zero, power of two, within the mapped length). `src/util/data_structures/hash_set.h:85` then indexes `table + modulo(hash, size_)`.
+- Reproduction (common setup):
+```sh
+diamond makeidx -d db
+python3 -c "
+import struct; d=bytearray(open('db.dmnd.seed_idx','rb').read()); struct.pack_into('<Q',d,16,0)
+open('db.dmnd.seed_idx','wb').write(d)"
+diamond blastp -q q.faa -d db -o out.tsv --target-indexed -c1
+```
+- Observed (upstream 2.1.24): exit 139 after "Building query seed array...".
+- Expected: "Invalid seed index file.".
+- Suggested fix: require `size != 0`, `size` a power of two, and `data_ptr + size + PADDING <= mmap end` for each shape.
+
+### Truncated `.seed_idx` crashes `--target-indexed` searches
+- Affects: `blastp --target-indexed`. Severity: crash (SIGSEGV)
+- Upstream location: `src/data/seed_set.cpp:118-139`. Only the header length is checked. The shape tables are read from the mmap with no bound against `mmap_->length()`.
+- Reproduction (common setup): `diamond makeidx -d db; python3 -c "d=open('db.dmnd.seed_idx','rb').read(); open('db.dmnd.seed_idx','wb').write(d[:len(d)//10])"; diamond blastp -q q.faa -d db -o out.tsv --target-indexed -c1`
+- Observed (upstream 2.1.24): exit 139 after "Loading database seed index...".
+- Expected: "Invalid seed index file.".
+- Suggested fix: the same bound check as the previous item.
+
+### `taxon_array_size = 0` in a `.dmnd` header crashes taxonomy output
+- Affects: searches that use taxonomy (`--outfmt 6 ... staxids`, `--taxonlist`) on a damaged database. Severity: crash (SIGSEGV)
+- Upstream location: `src/legacy/dmnd/compact_array.h:40-47` (`init` decodes `size` varints from a `data_size`-byte buffer with no bound), reached from `src/data/dmnd/dmnd.cpp:190`.
+- Reproduction (common setup):
+```sh
+printf 'accession.version\ttaxid\n' > map.tsv; for i in $(seq 0 19); do printf 's%d\t2\n' $i >> map.tsv; done
+printf '1\t|\t1\t|\tno rank\t|\t\n2\t|\t1\t|\tspecies\t|\t\n' > nodes.dmp
+printf '1\t|\troot\t|\t\t|\tscientific name\t|\n2\t|\tTestus\t|\t\t|\tscientific name\t|\n' > names.dmp
+diamond makedb --in db.faa -d tdb --taxonmap map.tsv --taxonnodes nodes.dmp --taxonnames names.dmp
+python3 -c "
+import struct; d=bytearray(open('tdb.dmnd','rb').read()); struct.pack_into('<Q',d,72,0)
+open('tax0.dmnd','wb').write(d)"
+diamond blastp -q q.faa -d tax0 -o out.tsv --outfmt 6 qseqid sseqid staxids
+```
+- Observed (upstream 2.1.24): exit 139 at "Opening the database...". The unmodified `tdb` works.
+- Expected: "Error loading CompactArray" / "Invalid database file".
+- Suggested fix: in `CompactArray::init`, stop with an error when the read pointer would pass `data_.end()`.
+
+### DAA with `db_seqs_used` smaller than the real subject ids crashes `view`
+- Affects: `view -a file.daa`. Severity: crash (SIGSEGV)
+- Upstream location: `src/output/daa/daa_record.cpp:82-83`. `file_.ref_name(subject_id)` / `ref_len(subject_id)` are indexed with no bound check against the number of loaded subject names.
+- Reproduction (common setup):
+```sh
+diamond blastp -q q.faa -d db -f 100 -o x.daa
+python3 -c "
+import struct; d=bytearray(open('x.daa','rb').read()); struct.pack_into('<Q',d,32,1)
+open('used1.daa','wb').write(d)"
+diamond view -a used1.daa -o out.tsv
+```
+- Observed (upstream 2.1.24): exit 139 after "Generating output..." (the same with value 0).
+- Expected: "Subject id out of bounds" / "Invalid DAA file".
+- Suggested fix: check `subject_id < ref_name_.size()` when decoding a record.
+
+### DAA with an invalid `mode` crashes `view`
+- Affects: `view -a file.daa`. Severity: crash (SIGBUS/SIGSEGV)
+- Upstream location: `src/output/daa/daa_file.h:121`. `align_mode = AlignMode(h2_.mode)` accepts any integer. Later code (`daa_record.cpp:84-91`, output printers) assumes 2, 3 or 4.
+- Reproduction (common setup, with `x.daa` from the previous item):
+  `python3 -c "import struct; d=bytearray(open('x.daa','rb').read()); struct.pack_into('<i',d,64,100); open('mode100.daa','wb').write(d)"; diamond view -a mode100.daa -o out.tsv`
+- Observed (upstream 2.1.24): exit 138 (also with mode 0). Earlier testing on another DAA file gave SIGSEGV with mode 0, -1, 3, 100 and INT_MAX.
+- Expected: "Invalid DAA file: unsupported alignment mode".
+- Suggested fix: validate `h2_.mode` against the known `AlignMode` values when opening the file.
+
+### Corrupt DAA alignment records crash `view` (transcript letters and other unchecked fields)
+- Affects: `view -a file.daa` in tabular, pairwise and SAM formats. Severity: crash (SIGABRT/SIGSEGV/SIGBUS) or garbage output
+- Upstream location: packed transcript letters (`src/basic/packed_transcript.h:72-75`, `letter() = code & 63`) index the 26-entry alphabet unchecked in `src/basic/match.h:347-365` and `src/output/sam_format.cpp:59,68`. Subject ids are also unchecked (see above).
+- Reproduction (common setup, with `x.daa` from above): seeded random byte corruption of the record area:
+```sh
+python3 - <<'EOF'
+import random, subprocess, collections
+src = open('x.daa', 'rb').read(); random.seed(1); res = collections.Counter()
+for n in range(100):
+    b = bytearray(src)
+    for _ in range(random.choice([1, 2, 4, 8])):
+        p = random.randrange(2448, len(b)); b[p] = random.randrange(256)
+    open('mut.daa', 'wb').write(b)
+    for fmt in (['6', 'qseqid', 'sseqid', 'sseq', 'btop'], ['0'], ['101']):
+        res[subprocess.run(['diamond', 'view', '-a', 'mut.daa', '-o', 'mut.out', '-f'] + fmt,
+                           capture_output=True).returncode] += 1
+print(dict(res))
+EOF
+```
+- Observed (upstream 2.1.24): `{0: 111, 1: 21, -6: 149, -11: 16, -10: 3}`: of 300 `view` runs, 149 ended in SIGABRT, 16 in SIGSEGV and 3 in SIGBUS (exact counts depend on the DAA contents). On a different DAA, 29 of 60 mutants crashed (SIGSEGV, SIGBUS or SIGABRT), and others printed letters taken from beyond the alphabet string.
+- Expected: "Invalid DAA file" for every corrupt record.
+- Suggested fix: validate each decoded edit operation (letter < alphabet size, op code valid) and each subject id while reading a record.
+
+### `getseq` keeps printing empty records after end of file
+- Affects: `getseq -d db` on a truncated database, or one whose header `sequences` count is too large. Severity: resource exhaustion (effectively unbounded output)
+- Upstream location: `src/data/sequence_file.cpp:402-403` loops `for (n = 0; n < sequence_count(); ++n) read_seq(...)`. `DatabaseFile::read_seq` (`src/data/dmnd/dmnd.cpp:413-421`) ignores end of file and returns empty sequences.
+- Reproduction (common setup):
+  `python3 -c "import struct; d=bytearray(open('db.dmnd','rb').read())[:400]; struct.pack_into('<Q',d,16,10**9); open('eof.dmnd','wb').write(d)"; timeout 5 diamond getseq -d eof.dmnd | wc -c`
+- Observed (upstream 2.1.24): hundreds of MB of `>\n\n` records within 5 s (457 MB in one run), still running when killed.
+- Expected: "Unexpected end of file".
+- Suggested fix: make `read_seq` throw when the leading byte or the 0xff delimiter cannot be read.
+
+### `getseq` prints bytes from beyond the alphabet for out-of-range residue codes
+- Affects: `getseq` on a corrupt `.dmnd`. Severity: wrong output (garbage, including NUL bytes)
+- Upstream location: `src/basic/sequence.h:120`. `value_traits.alphabet[data_[i] & LETTER_MASK]` with `LETTER_MASK = 31` (`basic/value.h:74`), but the alphabet has only 26 entries, so codes 26-31 read past its end. It is reached from `src/data/sequence_file.cpp:417`.
+- Reproduction (common setup): set the second residue of the first sequence (byte 98) to 26..31:
+  `python3 -c "d=bytearray(open('db.dmnd','rb').read()); d[98]=27; open('bad.dmnd','wb').write(d)"; diamond getseq -d bad.dmnd | sed -n 2p | cut -c1-4 | od -c`
+- Observed (upstream 2.1.24): exit 0. Codes 26..31 print as `\0`, `U`, `O`, `-`, `\0`, `A`.
+- Expected: an error (or 'X') for residue codes >= 26.
+- Suggested fix: validate residue codes when reading `.dmnd` sequences (one compare per letter on the `getseq` path).
+
+### Huge size fields in `.dmnd`/DAA headers give "Error: vector" or try to allocate terabytes
+- Affects: opening damaged `.dmnd` files (taxonomy loading) and DAA files in `view`. Severity: misleading error / resource exhaustion
+- Upstream location: `src/data/dmnd/dmnd.cpp:190` → `src/legacy/dmnd/compact_array.h:40-42` (`data_(data_size)` from `header2.taxon_array_size`). Similarly, `ref_header.sequences` sizes the `TaxonList`, and DAA `db_seqs_used` sizes the subject-name vectors in `src/output/daa/daa_file.h`. None is checked against the file size.
+- Reproduction (taxonomy database `tdb.dmnd` from the `taxon_array_size = 0` item):
+  `python3 -c "import struct; d=bytearray(open('tdb.dmnd','rb').read()); struct.pack_into('<Q',d,72,2**64-1); open('taxmax.dmnd','wb').write(d)"; diamond blastp -q q.faa -d taxmax -o out.tsv --outfmt 6 qseqid staxids`
+  For a DAA: `struct.pack_into('<Q',d,32,2**61)` on `x.daa`, then `diamond view -a ...`.
+- Observed (upstream 2.1.24): "Opening the database... Error: vector" (exit 1). DAA: "Loading subject IDs... Error: vector". With `taxon_array_size = 2^40` the process hung or was killed instead.
+- Expected: "Invalid database file" before attempting the allocation.
+- Suggested fix: check `offset + size <= file length` for every header-declared section before allocating.
+
+---
+
+## 7. Clustering
+
+### `greedy-vertex-cover` aborts without a message on malformed edge files
+- Affects: `greedy-vertex-cover --edges` with an unknown ID, too few fields, or non-numeric coverage/evalue fields. Severity: crash (SIGABRT)
+- Upstream location: `src/tools/greedy_vertex_cover.cpp:112-118`. `Tokenizer >>` and `acc2oid.at(...)` throw inside the per-line callback, which `Util::Tsv::File::read` (`:142`) runs on worker threads. The uncaught exception reaches `std::terminate`.
+- Reproduction:
+```sh
+printf 'n0\nn1\n' > map.tsv
+printf 'n0\tn1\t90\t90\t1\n' > e_ok.tsv     # works
+printf 'n0\tn5\t90\t90\t1\n' > e_unk.tsv    # unknown id
+printf 'n0\tn1\n' > e_few.tsv               # too few fields
+for e in e_ok e_unk e_few; do diamond greedy-vertex-cover -d map.tsv --edges $e.tsv -p 1 -o out.tsv; echo rc=$?; done
+```
+- Observed (upstream 2.1.24): `e_ok` rc 0. `e_unk`, `e_few` and `n0 n1 abc xyz q`: rc 134, no error text.
+- Expected: "Error: Unknown sequence id n5" / "Missing fields in input line", exit 1.
+- Suggested fix: catch exceptions in the worker callback, store the first one, and rethrow it on the main thread after joining.
+
+### External clustering with no seeds divides by zero
+- Affects: `linclust -d VOLUME_LIST --parallel-tmpdir DIR` when every sequence is shorter than the seed shape. Severity: crash on x86-64 (SIGFPE, not tested); undefined behaviour on arm64 (result 0)
+- Upstream location: `src/cluster/external/pair_table.cpp:43-44`. `seed_table.max_buckets(...)` (`volume.h:155-169`) returns 0 for an empty seed table, then `div_up(config.threads_, 0)`.
+- Reproduction: `printf '>a\nMKV\n' > one.faa; echo "$PWD/one.faa 1" > vols.txt; mkdir -p ptmp out; diamond linclust -d vols.txt -p 2 --parallel-tmpdir ptmp -o out/o --log`
+- Observed (upstream 2.1.24, arm64): `diamond.log` shows "Building pair table. Concurrent buckets=0 Workers per bucket=0". The output is correct (`a a`) and the exit code is 0 only because arm64 integer division by zero returns 0.
+- Expected: no division by zero; each sequence becomes its own representative.
+- Suggested fix: skip the pair-table stage when the seed table has no records (or use `max(concurrent_buckets, 1)`).
+
+### External clustering hangs when a volume's OID range lies beyond its records
+- Affects: `linclust -d VOLUME_LIST` with explicit `oid_begin oid_end`. Severity: hang
+- Upstream location: `src/cluster/external/volume.h:88-111`. Explicit OID ranges are accepted without checking `oid_end - oid_begin == record_count` or that the ranges cover `0..N-1`.
+- Reproduction (common setup): `echo "$PWD/db.faa 20 100 120" > vols.txt; mkdir -p ptmp out; timeout 30 diamond linclust -d vols.txt -p 2 --parallel-tmpdir ptmp -o out/o`
+- Observed (upstream 2.1.24): killed by timeout (124), no output. In an earlier run it was stuck at "Building output (round 2). Bucket=1/256".
+- Expected: "Invalid volume list: OID range does not match record count".
+- Suggested fix: validate the volume list when reading it (contiguous, non-overlapping ranges starting at 0, with `oid_end - oid_begin == record_count`).
+
+### Huge `oid_end` in the volume list causes an unbounded allocation
+- Affects: `linclust -d VOLUME_LIST`. Severity: resource exhaustion
+- Upstream location: `src/cluster/external/volume.h:109` (`max_oid_` taken from the untrusted `oid_end`), which then sizes the representative/mapping vectors.
+- Reproduction (common setup; warning: this allocates about 24 GB): `echo "$PWD/db.faa 20 0 3000000000" > vols.txt; diamond linclust -d vols.txt -p 2 --parallel-tmpdir ptmp -o out/o`
+- Observed (upstream 2.1.24): grows to tens of GB at "Reading assignments...", killed by timeout.
+- Expected: rejected by the volume-list validation above.
+- Suggested fix: as in the previous item.
+
+### Overlapping volume ranges produce duplicated cluster assignments
+- Affects: `linclust -d VOLUME_LIST`. Severity: wrong output
+- Upstream location: `src/cluster/external/volume.h:88-111`. Overlapping OID ranges are accepted.
+- Reproduction (common setup): `printf "$PWD/db.faa 20 0 20\n$PWD/db.faa 20 0 20\n" > vols.txt; mkdir -p ptmp out; diamond linclust -d vols.txt -p 2 --parallel-tmpdir ptmp -o out/o; cat out/* | sort | uniq -d | head`
+- Observed (upstream 2.1.24): exit 0 and 40 output lines for 20 sequences. Every assignment (`s0 s0`, ...) appears twice.
+- Expected: an error for overlapping ranges.
+- Suggested fix: as in the previous items.
+
+---
+
+## Suspected (not reproduced)
+
+These come from reading the v2.1.24 source while auditing; none was triggered with the upstream binary.
+
+### `--mutual-cover` > 100 reaches `bit_length(0)`
+- Affects: `cluster --mutual-cover 200`. Severity: undefined behaviour (no visible failure; the value is accepted silently)
+- Upstream location: `src/search/hamming/kernel_mutual_cov.h:117` calls `work_set.hits.init(ss, ss)` with an empty seed set, then `src/search/hamming/hit_field.h:46` evaluates `bit_length(0)` = `64 - clz(0)`. The `std::max(..., 8)` hides the result in practice. Coverage values > 100 are not rejected (`cluster -d db.faa --mutual-cover 200` exits 0).
+- Suggested fix: reject coverage options outside 0..100. Use `bit_length(max(max_target, 1))`.
+
+### `interpret_number` float-to-int conversion is undefined for huge values; negative limits accepted
+- Affects: `-M/--memory-limit` and other size options. Severity: undefined behaviour
+- Upstream location: `src/util/string/string.cpp:127`. `int64_t(n * mult)` is UB when the product exceeds `INT64_MAX` (e.g. `-M 1e300T`). Negative values are also accepted: `cluster -d db.faa -M -1G` runs normally.
+- Suggested fix: reject non-finite, negative or out-of-range products.
+
+### Custom matrices containing -128 or asymmetric minima corrupt the biased 8-bit tables (x86 AVX2)
+- Affects: `--custom-matrix` on x86 AVX2 builds. Severity: wrong output
+- Upstream location: `src/stats/score_matrix.cpp:168`. `bias_((char)(-low_score()))` overflows for a minimum of -128. `low_score()` (`:77-84`) scans only `j > i`, so an asymmetric matrix with a lower minimum below the diagonal gets too small a bias, and `matrix8u_` entries wrap.
+- Suggested fix: compute the bias over the full matrix in `int`, and reject matrices whose range does not fit the 8-bit biased tables (or route them to 16-bit kernels).
+
+### Composition-based score corrections wrap in `int8_t` on non-AVX2 paths
+- Affects: profiles with CBS. Severity: wrong output (only with large custom-matrix scores)
+- Upstream location: `src/dp/score_profile.cpp:59-69`. `score += cbs[i]` (scalar) and `scores += Sv(cbs + i)` wrap on overflow, whereas the AVX2 path saturates.
+- Suggested fix: use saturating addition everywhere.
+
+### Truncated zstd input is accepted as complete
+- Affects: `.zst` FASTA input. Severity: wrong output
+- Upstream location: `src/util/io/zstd_stream.cpp:105` sets `eos_ = true` at end of input even mid-frame. The truncation check at `:127` is commented out (`//throw runtime_error("truncated zstd stream (need more input)")`).
+- Suggested fix: restore the throw when input ends while a frame is incomplete.
+
+### Sequences of 2^31 letters or more are truncated by `int`/`uint32` casts
+- Affects: `makedb` and searches with extremely long sequences. Severity: wrong output / undefined behaviour
+- Upstream location: `src/data/dmnd/dmnd.cpp:248` (`uint32` length in the position array), `:328` (`MurmurHash3_x64_128(seq.data(), (int)seq.length(), ...)`), `:667` (`(Loc)seq.size()`). `SequenceSet::length()` returns `int`.
+- Suggested fix: reject sequences longer than `INT32_MAX` (or a lower practical cap) when they are loaded.
+
+### `radix_cluster_read` passes `sizeof(T)` as an element count and ignores short reads
+- Affects: external clustering (`linclust` with a volume list) when a bucket exceeds the memory limit and is radix-clustered. Severity: memory corruption / wrong output
+- Upstream location: `src/cluster/external/radix_sort.h:38`. `in.read(&x, sizeof(T))` resolves to `Deserializer::read(T* ptr, size_t count)` (`src/util/io/deserializer.h:118-121`), which reads `count * sizeof(T)` bytes, i.e. `sizeof(T)^2` bytes into one stack object. The returned count is also discarded, so a truncated volume would re-use stale data. This path is only taken when `data_size > job.mem_limit` (`radix_sort.h:101`). It was not triggered with a 20-sequence test even with `-M 1K`.
+- Suggested fix: `in.read(&x)` (the single-object overload, which throws `EndOfStream` on a short read).
+
+### `InputBuffer` ignores short reads of volume files
+- Affects: external clustering. Severity: wrong output on truncated or damaged temporary files
+- Upstream location: `src/cluster/external/input_buffer.h:45`. The return value of `in.read(&data_[oid_begin], record_count)` is ignored, so missing records stay value-initialised (OID 0, length 0).
+- Suggested fix: compare the returned count with `record_count` and throw on mismatch.
+
+### Data race in external clustering `compute_closure`
+- Affects: external clustering with more than one thread. Severity: undefined behaviour (data race)
+- Upstream location: `src/cluster/external/cluster.cpp:49-62`. Worker threads read `rep[r]` for arbitrary `r` while other threads write `rep[i]` in their own partitions, with plain (non-atomic) `uint64_t` accesses.
+- Suggested fix: use `std::atomic<uint64_t>` (relaxed) or a two-pass scheme.
+
+### `Search::Config::current_ref_block` may be read uninitialised
+- Affects: cascaded clustering. Severity: undefined behaviour
+- Upstream location: `src/run/config.h:142` declares `int current_ref_block`, which the `Config()` constructor (`src/run/config.cpp:44`) does not initialise. It is read in many places (`align/extend.cpp:144`, `search/hamming/stage1_2.cpp:40`, `align/output.cpp:81`). The audit of the cascaded path found a code path that reads it before assignment. Not confirmed with a sanitizer.
+- Suggested fix: initialise it to 0 in the constructor.
+
+### `FileStack::pop` returns a fragment for an unterminated or over-long last line
+- Affects: multiprocessing work queues (`--multiprocessing`, `--parallel-tmpdir`). Severity: wrong output
+- Upstream location: `src/util/parallel/filestack.cpp:188-221`. For a file `abc` without a trailing newline, `end = 0` and `line_size = 1`, so it pops `"a"` and truncates the file to `"ab"`. A last line longer than `max_line_length` returns only its tail and leaves the head behind as a bogus line.
+- Suggested fix: treat a missing trailing newline as an end-of-line, and fail on lines longer than `max_line_length`.
+
+### TSV string fields longer than 2 GiB corrupt the table
+- Affects: TSV-processing commands. Severity: wrong output / crash
+- Upstream location: `src/util/tsv/table.cpp:115`. `push((int32_t)s.length())` truncates the field length, and readers in `util/tsv/record.h` reinterpret it as `int32`.
+- Suggested fix: reject fields longer than `INT32_MAX`.
+
+### `Table::push_back` leaves a partial record after "Missing fields in input line"
+- Affects: TSV tables when a caller catches the exception and continues. Severity: wrong output / out-of-bounds read
+- Upstream location: `src/util/tsv/table.cpp:95-112`. Field data and `limits_` are appended before the "Missing fields" / conversion exception is thrown, and nothing is rolled back.
+- Suggested fix: remember `data_.size()`/`limits_.size()` on entry and restore them on error.
+
+### BLAST database: non-monotonic `.pin` offsets underflow sequence lengths
+- Affects: BLAST-database input (`-d` pointing to a BLAST db). Severity: wrong output / out-of-bounds read
+- Upstream location: `src/data/blastdb/psq.cpp:85`. `sequence_index[oid + 1] - sequence_index[oid] - 1` underflows when consecutive offsets are equal or decreasing. The `.pin` index is not validated when it is loaded. (Not tested: this build has no BLAST-db support.)
+- Suggested fix: validate that the header and sequence offsets in `.pin` are strictly increasing when loading it.

@@ -1,7 +1,7 @@
 centroid	member
 a	a
-a	member_base
-a	duplicate_member
+a	member_a
+a	fragment
 b	b
-b	member_a
-b	fragment
+b	member_base
+b	duplicate_member

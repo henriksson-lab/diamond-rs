@@ -275,23 +275,39 @@ pub(crate) fn abort_source_diagnostic_error(error: &(dyn std::error::Error + 'st
             b"Source diagnostic encoding failed."
         }
     };
+    exit_with_error_message(message)
+}
+
+fn exit_with_error_message(message: &[u8]) -> ! {
+    crate::util::log_stream::flush_tied_stdout();
     let mut bytes = b"Error: ".to_vec();
     bytes.extend_from_slice(message);
     bytes.push(b'\n');
     let _ = std::io::Write::write_all(&mut console::stderr(), &bytes);
     let _ = std::io::Write::flush(&mut console::stderr());
-    abort_source_process()
+    std::process::exit(1)
 }
 
-/// Source's terminate handler calls std::abort in the selected C runtime.
-/// In particular, Windows must use that CRT's abort behavior and SIGABRT path.
+/// Fatal error raised on a worker thread or in a cleanup path where the
+/// source let an exception reach std::terminate (SIGABRT with no message).
+/// Report it like an ordinary error instead: the source's perror text for
+/// low-level I/O failures, then `Error: <message>`, exit status 1.
+pub(crate) fn fatal_source_error(error: &(dyn std::error::Error + 'static)) -> ! {
+    let _ = emit_source_perror(error);
+    let text;
+    let message = if let Some(bytes) = RawDiagnosticError::find(error) {
+        bytes
+    } else {
+        text = error.to_string();
+        text.as_bytes()
+    };
+    exit_with_error_message(message)
+}
+
+/// Fatal failure without an error value (e.g. a worker thread could not be
+/// started or a worker channel broke). The source aborted silently here.
 pub(crate) fn abort_source_process() -> ! {
-    #[cfg(any(unix, windows))]
-    unsafe {
-        libc::abort()
-    }
-    #[cfg(not(any(unix, windows)))]
-    std::process::abort()
+    exit_with_error_message(b"An internal worker failed.")
 }
 
 /// Concrete native counterpart of a failed Source allocation. Keeping its

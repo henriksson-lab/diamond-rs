@@ -128,8 +128,9 @@ impl BlastVolume {
         }
 
         let count = index.num_oids as usize + 1;
-        index.header_index.reserve(count);
-        index.sequence_index.reserve(count);
+        // num_oids is untrusted; let the vectors grow as entries are read.
+        index.header_index.reserve(count.min(1 << 20));
+        index.sequence_index.reserve(count.min(1 << 20));
         for _ in 0..count {
             index
                 .header_index
@@ -139,6 +140,14 @@ impl BlastVolume {
             index
                 .sequence_index
                 .push(errors.capture(read_be32(mapping).map_err(std::io::Error::other))?);
+        }
+        // Lengths are computed as idx[oid + 1] - idx[oid] (- 1 for the
+        // sequence separator) in u32; the source let corrupt, non-monotonic
+        // offsets wrap and then sliced with the wrapped length.
+        if index.header_index.windows(2).any(|w| w[1] < w[0])
+            || index.sequence_index.windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err("Invalid BLAST database index file.".to_string());
         }
         Ok(index)
     }

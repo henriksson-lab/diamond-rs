@@ -44,6 +44,11 @@ impl CompactArray {
     }
 
     fn init_u32(size: i64, data_size: i64, data: &[u8]) -> Result<Vec<u32>, String> {
+        // `size` comes from the file header; every entry occupies at least
+        // one data byte, so bound it before reserving.
+        if size < 0 || size > data_size || data_size as usize > data.len() {
+            return Err("Error loading CompactArray.".to_string());
+        }
         let mut limits = Vec::with_capacity(size as usize + 1);
         limits.push(0);
         let mut ptr = 0usize;
@@ -61,6 +66,11 @@ impl CompactArray {
     }
 
     fn init_i64(size: i64, data_size: i64, data: &[u8]) -> Result<Vec<i64>, String> {
+        // `size` comes from the file header; every entry occupies at least
+        // one data byte, so bound it before reserving.
+        if size < 0 || size > data_size || data_size as usize > data.len() {
+            return Err("Error loading CompactArray.".to_string());
+        }
         let mut limits = Vec::with_capacity(size as usize + 1);
         limits.push(0);
         let mut ptr = 0usize;

@@ -419,9 +419,22 @@ impl<N: DaaName> DaaFile<N> {
                 "Invalid DAA file. DIAMOND run has probably not completed successfully.",
             ));
         }
+        // The source dereferenced per-mode tables with an unchecked mode.
+        if !matches!(h2.mode, AlignMode::BLASTP | AlignMode::BLASTX | AlignMode::BLASTN) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid DAA file: unknown alignment mode.",
+            ));
+        }
 
-        reader.seek_absolute((DAA_HEADER1_SIZE + DAA_HEADER2_SIZE) as u64 + h2.block_size[0])?;
-        let mut ref_name = Vec::with_capacity(h2.db_seqs_used as usize);
+        let names_offset = ((DAA_HEADER1_SIZE + DAA_HEADER2_SIZE) as u64)
+            .checked_add(h2.block_size[0])
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid DAA file."))?;
+        reader.seek_absolute(names_offset)?;
+        // db_seqs_used comes from the header; grow the vectors as records are
+        // actually read rather than reserving an untrusted size up front.
+        let reserve = (h2.db_seqs_used as usize).min(1 << 20);
+        let mut ref_name = Vec::with_capacity(reserve);
         for _ in 0..h2.db_seqs_used {
             let mut s = Vec::new();
             loop {
@@ -438,7 +451,7 @@ impl<N: DaaName> DaaFile<N> {
             );
         }
 
-        let mut ref_len = Vec::with_capacity(h2.db_seqs_used as usize);
+        let mut ref_len = Vec::with_capacity(reserve);
         for _ in 0..h2.db_seqs_used {
             let mut buf = [0u8; 4];
             reader.read_exact(&mut buf)?;
@@ -853,6 +866,24 @@ impl<'a, N: DaaName> Iterator for DaaMatchIterator<'a, N> {
 
         if self.subject_id as usize >= self.file.ref_name.len() {
             return Some(Err("Subject id out of bounds.".to_string()));
+        }
+
+        // Substitution/deletion letters index the alphabet when printed; the
+        // source read out of bounds on corrupt transcripts.
+        let alphabet_size = if self.file.mode() == AlignMode::BLASTN as u32 {
+            crate::basic::value::NUCLEOTIDE_COUNT
+        } else {
+            crate::basic::value::AMINO_ACID_COUNT
+        };
+        for &code in raw.transcript {
+            let op = code >> 6;
+            let letter = (code & 63) as usize;
+            let frameshift = op == 3
+                && alphabet_size == crate::basic::value::AMINO_ACID_COUNT
+                && (letter == alphabet_size || letter == alphabet_size + 1);
+            if (op == 2 || op == 3) && letter >= alphabet_size && !frameshift {
+                return Some(Err("Invalid DAA file: corrupt alignment transcript.".to_string()));
+            }
         }
 
         let mut hsp = Hsp::with_backtraced(true);

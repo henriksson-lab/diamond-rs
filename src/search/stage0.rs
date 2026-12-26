@@ -283,6 +283,11 @@ where
         min_query_len: config.min_query_len,
         query_contexts: config.query_contexts,
     };
+    // --min-query-len is query-only (upstream also filtered references).
+    let reference_context = EnumSeedsContext {
+        min_query_len: 0,
+        ..enum_context
+    };
     let patterns = config.shapes.patterns(0, shape_id + 1);
     let mut report = SearchShapeReport {
         seed_loc_kind: Some(search_shape_seed_loc_kind(config.keep_target_id)),
@@ -321,7 +326,7 @@ where
                 config.seedp_bits,
                 &NO_FILTER,
                 &reference_cfg,
-                &enum_context,
+                &reference_context,
             )?,
             ReferenceSeedFilter::BitSet(filter) => SeedArray::<SeedLoc>::from_histogram(
                 reference,
@@ -330,7 +335,7 @@ where
                 config.seedp_bits,
                 filter,
                 &reference_cfg,
-                &enum_context,
+                &reference_context,
             )?,
             ReferenceSeedFilter::Hashed(filter) => SeedArray::<SeedLoc>::from_histogram(
                 reference,
@@ -339,7 +344,7 @@ where
                 config.seedp_bits,
                 filter,
                 &reference_cfg,
-                &enum_context,
+                &reference_context,
             )?,
         };
 
