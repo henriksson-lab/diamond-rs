@@ -463,6 +463,15 @@ impl Worker<'_> {
                 .0
         } else {
             let mut bytes = Vec::new();
+            // Upstream re-derives approx_pident for globally ranked hits
+            // against the unmasked target; clear the DP-time value so the
+            // writer recomputes it.
+            let mut matches = matches;
+            for target in &mut matches {
+                for hsp in &mut target.hsps {
+                    hsp.approx_id = 0.0;
+                }
+            }
             crate::commands::search_output::write_tabular_query(
                 &mut bytes,
                 self.tabular.unwrap(),

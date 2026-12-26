@@ -272,10 +272,16 @@ pub(crate) fn write_tabular_query_state<W: Write, S: SearchSubjects + ?Sized>(
                     context_self_aln_score(query_self_aln_score, context.hsp.frame)
                         .ok_or_else(|| io::Error::other("Missing query self-alignment score"))?;
             }
-            if format
-                .format
-                .fields
-                .contains(&crate::output::format::FieldId::ApproxPIdent)
+            // Print the value computed during alignment (against the masked
+            // target) when there is one, as upstream does; recomputing it here
+            // against the unmasked target contradicted --approx-id filtering.
+            // Paths without a DP-time value (blocked join, global ranking)
+            // still compute it here.
+            if context.hsp.approx_id == 0.0
+                && format
+                    .format
+                    .fields
+                    .contains(&crate::output::format::FieldId::ApproxPIdent)
             {
                 context.hsp.approx_id = context.hsp.approx_id_percent(
                     context.query_index(context.hsp.frame),

@@ -48,7 +48,10 @@ impl<S: StreamEntity> OutputStreamBuffer<S> {
     /// C++ `write_buffer()` pair represented as a mutable slice and length.
     pub fn write_buffer(&mut self) -> (&mut [u8], usize) {
         if self.buf.len() != self.buf_size {
-            self.buf.resize(self.buf_size, 0);
+            // A fresh zeroed allocation (calloc) keeps untouched pages
+            // non-resident; resize() wrote all 64 MB of the default buffer.
+            // Callers treat the slice as scratch, so contents need not carry.
+            self.buf = vec![0; self.buf_size];
         }
         (self.buf.as_mut_slice(), self.buf_size)
     }

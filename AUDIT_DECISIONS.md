@@ -207,3 +207,41 @@ accepts go behind the opt-in `validateinput` cargo feature.
 
 ### Open (queued for a dedicated fix pass)
 - x86 AVX2 FULL_MATRIX trace kernels: band-wide loops/trace (see above).
+
+## Round 3 (2026-12-26)
+
+### Fixed
+- **approx_pident** prints the alignment-time value (against the masked
+  target), as upstream; the normal output path had recomputed it against the
+  unmasked target (55.0 vs 100 on self hits of repeat-rich proteins, and
+  contradicting --approx-id filtering). Blocked join still computes it when no
+  DP value exists; global ranking recomputes (as upstream re-derives it).
+- **blastx blocked qframe:** joined blastx records always store the query
+  start, so the frame is decoded correctly (upstream decodes garbage from an
+  uninitialized query_begin when no coordinate field is requested).
+- **SAM with blastx -F** clamps a range ending one letter past the frame
+  (upstream reads it out of bounds; the port failed the whole run).
+- **E-value multiplication order** matches upstream (`area * (K * exp)`),
+  which matters only below ~1e-308.
+- **realign/recluster/reassign multi-block merge** uses an exact port of
+  libc++'s priority_queue heap algorithms, so rows that tie on the key come
+  out in upstream's order.
+- **merge-daa** rejects inputs whose mode, matrix, gap penalties, database
+  letters or Lambda/K differ from the first input (the source silently
+  rescored rows with the first file's matrix or wrote a corrupt file).
+  Reward/penalty are not compared (upstream writes uninitialized values).
+- **--ext none** rejected (not a 2.1.24 mode; produced empty columns).
+- **--unal** parsed as signed (upstream default -1); **--bin** parsed as a
+  double >= 1 and truncated, like upstream.
+
+### Decisions
+- **Cascaded clustering `current_ref_block`:** upstream reads it
+  uninitialized when deciding query length sorting, and audit round 3 showed
+  upstream's own choice varies with dataset, thread count and super-block (its
+  -p 1 and -p 2 outputs disagree on some inputs). Tried: using a real index of
+  0 everywhere except the sort decision — diverged on every measured input.
+  Kept the stand-in 1 for all reads: byte-identical on the round-2 inputs,
+  small differences remain on some round-3 inputs. Exact parity is undefined
+  here; revisit only if upstream initializes the field.
+- Strictly parsed integer options reject `1e3`, `0x10`, `5.0`, `""` (upstream
+  silently reads 1, 0, 5, 0 — e.g. `-k 1e3` becomes 1 target).

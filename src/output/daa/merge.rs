@@ -104,6 +104,34 @@ pub fn write_file<W: Write, N: DaaName>(
     Ok(last_query_number.map_or(0, |query_number| query_number as i64 + 1))
 }
 
+/// The merged file keeps only the first input's header (mode, scoring and
+/// database statistics), so every input must agree on it. The source merged
+/// incompatible files silently: rows were rescored with the first file's
+/// matrix, and mixing blastp/blastx produced a corrupt file.
+fn check_compatible(
+    first: &ByteDaaFile,
+    file: &ByteDaaFile,
+    path: &impl AsRef<Path>,
+) -> io::Result<()> {
+    let same = first.mode() == file.mode()
+        && first.score_matrix_bytes() == file.score_matrix_bytes()
+        && first.gap_open_penalty() == file.gap_open_penalty()
+        && first.gap_extension_penalty() == file.gap_extension_penalty()
+        // reward/penalty are not compared: upstream protein DAA files carry
+        // uninitialized values there.
+        && first.db_letters() == file.db_letters()
+        && first.lambda().to_bits() == file.lambda().to_bits()
+        && first.kappa().to_bits() == file.kappa().to_bits();
+    if same {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Incompatible DAA file (different alignment mode, scoring parameters or database): {}",
+            path.as_ref().display()
+        )))
+    }
+}
+
 /// Mirrors C++ `merge_daa`, with its global config made explicit.
 pub fn merge_daa(config: &DaaMergeConfig) -> io::Result<i64> {
     config.validate()?;
@@ -122,6 +150,9 @@ pub fn merge_daa(config: &DaaMergeConfig) -> io::Result<i64> {
             &mut sequence_lengths,
             &file,
         ));
+        if let Some(first) = files.first() {
+            check_compatible(first, &file, input_file)?;
+        }
         files.push(file);
     }
 

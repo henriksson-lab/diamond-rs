@@ -781,6 +781,9 @@ impl CascadedBackend for NativeBlock {
         // for Source's indeterminate first current_ref_block read. This is a
         // diagnostic compatibility choice, not a claim of defined C++ order.
         // The master driver replaces it with real counters after traversal.
+        // Tried in audit round 3: a real reference index of 0 here with the
+        // stand-in used only for the length-sort read diverged from upstream
+        // on every measured input, so the stand-in is used for both.
         search.tuning.search_block.reference = config.current_ref_block as u32;
         search.tuning.mapany = false;
         search.tuning.setup.lin_stage1_query = config.lin_stage1_query;

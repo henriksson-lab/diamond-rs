@@ -31,13 +31,14 @@ impl ExtensionMode {
             b"banded-fast" => Ok(Self::BandedFast),
             b"banded-slow" => Ok(Self::BandedSlow),
             b"full" => Ok(Self::Full),
-            b"none" => Ok(Self::None),
+            // 2.1.24 has no "none" extension mode (it produced empty
+            // identity/length columns here); reject it like upstream.
             b"global" => Ok(Self::Global),
             _ => {
                 let mut message = b"Invalid value for string field: ".to_vec();
                 message.extend_from_slice(s);
                 message.extend_from_slice(
-                    b". Permitted values: banded-fast, banded-slow, full, global, none",
+                    b". Permitted values: banded-fast, banded-slow, full, global",
                 );
                 Err(crate::util::io::RawDiagnosticError(message).into_io())
             }

@@ -1456,7 +1456,8 @@ pub fn evalue_with_area(
     query_len: f64,
     subject_len: f64,
 ) -> f64 {
-    compute_area(params, score, query_len, subject_len) * k * (-lambda * score).exp()
+    // Upstream multiplication order (matters near the subnormal range).
+    compute_area(params, score, query_len, subject_len) * (k * (-lambda * score).exp())
 }
 
 #[cfg(test)]

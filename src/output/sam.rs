@@ -147,8 +147,13 @@ pub fn print_match_context_bytes<W: Write, T: AsRef<[u8]>>(
         ));
     }
     let frame = Frame::from_index(r.frame() as i32);
-    let query_range = r.query_range();
+    let mut query_range = *r.query_range();
     let query = r.query_index(r.hsp.frame);
+    // A frameshift alignment can end one letter past a single frame (upstream
+    // reads that letter out of bounds); clamp instead of failing the run.
+    if query_range.end as usize > query.len() && query_range.begin >= 0 {
+        query_range.end = query.len() as i32;
+    }
     if query_range.begin < 0
         || query_range.end < query_range.begin
         || query_range.end as usize > query.len()
@@ -443,7 +448,9 @@ mod tests {
         assert!(output.contains("\trNDC\t"));
 
         let mut bad = hsp;
-        bad.query_range = Interval::new(1, 99);
+        // An end past the frame is clamped (frameshift alignments can end one
+        // letter past a frame); a negative begin is still rejected.
+        bad.query_range = Interval::new(-1, 3);
         let bad_ctx = HspContext::new(
             bad,
             0,

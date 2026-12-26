@@ -106,8 +106,8 @@ impl Options {
     fn extension(&self) -> io::Result<Option<crate::search::sensitivity::ExtensionMode>> {
         let value = self.enum_text(
             "ext",
-            &["", "banded-fast", "banded-slow", "full", "global", "none"],
-            "banded-fast, banded-slow, full, global, none",
+            &["", "banded-fast", "banded-slow", "full", "global"],
+            "banded-fast, banded-slow, full, global",
         )?;
         value
             .filter(|v| !v.is_empty())
@@ -302,12 +302,12 @@ fn parse_tuning(
     tuning.setup.freq_sd = Some(options.number("freq-sd", 0.0)?);
     tuning.setup.min_identities = Some(options.number("id2", 0)?);
     tuning.setup.query_bins = if options.has("bin") {
-        let bins = options.number::<u32>("bin", 0)?;
-        if bins == 0 {
-            // The source divides by zero here.
-            return Err(io::Error::other("--bin must be a positive integer."));
+        // Upstream reads a double and truncates; 0 divided by zero there.
+        let bins = options.number::<f64>("bin", 0.0)?;
+        if !(bins >= 1.0 && bins <= f64::from(u32::MAX)) {
+            return Err(io::Error::other("--bin must be at least 1."));
         }
-        Some(bins)
+        Some(bins as u32)
     } else {
         None
     };
@@ -518,7 +518,8 @@ fn blastp_config(options: &Options, invocation: &[u8]) -> io::Result<BlastpConfi
             value => value,
         },
         max_hsps: options.number("max-hsps", 1u32)?,
-        report_unaligned: options.number("unal", u32::MAX)? as i32,
+        // Signed like upstream (its own default is -1).
+        report_unaligned: options.number("unal", -1i32)?,
         include_lineage: options.has("include-lineage"),
         output_header: options.raw_vector("header")?,
         compression: options.raw("compress")?.unwrap_or_default(),

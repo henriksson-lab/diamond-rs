@@ -214,48 +214,57 @@ where
             .collect::<io::Result<Vec<_>>>(),
         errors,
     )?;
-    // Same push/adjust operations as Source merge_sorted_files' priority_queue:
-    // equal query OIDs rise, without an invented stream-index tie breaker.
+    // Source merge_sorted_files uses std::priority_queue with comparator
+    // `!(a < b)`; equal keys (all rows of one centroid) come out in the order
+    // libc++'s heap algorithms produce. Port those algorithms exactly
+    // (__sift_up and __floyd_sift_down based pop_heap) so multi-block output
+    // order matches upstream.
     let mut heap: Vec<(HspContext, usize)> = Vec::new();
-    fn push(heap: &mut Vec<(HspContext, usize)>, value: (HspContext, usize)) {
-        heap.push(value);
-        let mut hole = heap.len() - 1;
+    fn comp(a: &(HspContext, usize), b: &(HspContext, usize)) -> bool {
+        !(a.0 < b.0)
+    }
+    fn sift_up(heap: &mut [(HspContext, usize)], len: usize) {
+        if len <= 1 {
+            return;
+        }
+        let mut hole = len - 1;
         while hole > 0 {
             let parent = (hole - 1) / 2;
-            if heap[parent].0 < heap[hole].0 {
+            if !comp(&heap[parent], &heap[hole]) {
                 break;
             }
             heap.swap(parent, hole);
             hole = parent;
         }
     }
+    fn push(heap: &mut Vec<(HspContext, usize)>, value: (HspContext, usize)) {
+        heap.push(value);
+        let len = heap.len();
+        sift_up(heap, len);
+    }
     fn pop(heap: &mut Vec<(HspContext, usize)>) -> Option<(HspContext, usize)> {
-        let last = heap.pop()?;
-        if heap.is_empty() {
-            return Some(last);
-        }
-        let out = std::mem::replace(&mut heap[0], last);
-        let mut hole = 0;
-        while 2 * hole + 1 < heap.len() {
-            let left = 2 * hole + 1;
-            let right = left + 1;
-            let child = if right < heap.len() && heap[right].0 < heap[left].0 {
-                right
-            } else {
-                left
-            };
-            heap.swap(hole, child);
-            hole = child;
-        }
-        while hole > 0 {
-            let parent = (hole - 1) / 2;
-            if heap[parent].0 < heap[hole].0 {
-                break;
+        let len = heap.len();
+        if len > 1 {
+            // Floyd sift-down: move the larger child up until a leaf.
+            let mut hole = 0;
+            loop {
+                let mut child = 2 * hole + 1;
+                if child + 1 < len && comp(&heap[child], &heap[child + 1]) {
+                    child += 1;
+                }
+                heap.swap(hole, child);
+                hole = child;
+                if child > (len - 2) / 2 {
+                    break;
+                }
             }
-            heap.swap(parent, hole);
-            hole = parent;
+            let last = len - 1;
+            if hole != last {
+                heap.swap(hole, last);
+                sift_up(heap, hole + 1);
+            }
         }
-        Some(out)
+        heap.pop()
     }
     for (index, reader) in readers.iter_mut().enumerate() {
         if let Some(value) = capture_io(read_context(reader), errors)? {

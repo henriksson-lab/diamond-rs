@@ -1814,8 +1814,10 @@ mod tests {
     ) {
         let (mut daa, daa_path) = daa_file_for_mode(2);
         daa.h2 = DaaHeader2::with_params(
-            refs.len() as u64,
-            refs.iter().map(|(_, len)| *len as u64).sum(),
+            // Database totals are those of the searched database, which is
+            // the same for every input of a merge (merge-daa checks it).
+            1000,
+            100_000,
             11,
             1,
             2,

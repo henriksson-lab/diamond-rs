@@ -589,3 +589,34 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 
 ### `--custom-matrix` leaves the frameshift penalty uninitialized
 - Upstream location: `src/stats/score_matrix.cpp:159-175` (custom constructor never sets `frame_shift_`), `src/basic/config.cpp:841`. `-F N --custom-matrix` runs with an indeterminate penalty. The port uses N.
+
+## Additional upstream bugs found in audit round 3
+
+### `merge-daa` merges incompatible files silently
+- Affects: `merge-daa`. Severity: wrong output / corrupt file
+- The merged file keeps only the first input's header (mode, matrix, gap penalties, Lambda/K, database size). Merging a BLOSUM62 DAA with a BLOSUM45 DAA exits 0 and `view` rescores the second file's rows with BLOSUM62 (wrong bit scores/e-values). Merging blastp with blastx output produces a file on which `view` crashes (SIGBUS).
+- Suggested fix: refuse to merge when headers differ.
+
+### `merge-daa` writes an uninitialized query count
+- When an input DAA contains no query records, the header's query count is taken from an uninitialized variable (observed 109 instead of 3).
+
+### DAA header reward/penalty fields are uninitialized in protein mode
+- Bytes 76–83 of every protein DAA header contain arbitrary values (upstream never sets `match_reward`/`mismatch_penalty` for blastp/blastx).
+
+### `--iterate` reports the wrong subject
+- With `--iterate`, an alignment is attributed to another target (e.g. `q1_2 r2_3` with r2_3's sequence and length) although its btop matches `r1_3`; without `--iterate` the correct subject is reported.
+
+### `--max-hsps` != 1 drops alternative HSPs depending on database contents
+- In `align/alt_hsp.cpp`, a copy constructor resets each target's state when the internal target vector grows, so all but the last few targets get no further HSPs. The number of HSPs reported for a target depends on which other targets are present (2 instead of 18 with two targets; 18 when the target is alone). Visible from about `--evalue 300` upward.
+
+### approx_pident / qframe in blocked blastx use an uninitialized `query_begin`
+- When no coordinate field is requested, blocked blastx (`-b`/`-c` giving several blocks) decodes the frame from an uninitialized query start, printing wrong `qframe` (and frame-dependent values).
+
+### `--global-ranking` normalized_bitscore and masking
+- `normalized_bitscore` divides by the query self score only (ignores the target self score used elsewhere), and `full_sseq` contains masking X's.
+
+### SAM output with `blastx -F` reads one letter past the frame
+- A frameshift alignment can end one letter beyond a single frame; the SAM writer reads it out of bounds.
+
+### Cascaded clustering reads `Search::Config::current_ref_block` uninitialized
+- `run/double_indexed.cpp:707` evaluates `keep_target_id` (which reads `current_ref_block`) before the reference loop assigns it, so whether queries are length-sorted (and therefore cluster assignments) depends on uninitialized memory; outputs differ between thread counts and super-blocks.

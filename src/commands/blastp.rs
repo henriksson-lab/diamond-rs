@@ -2357,11 +2357,11 @@ impl NativeSearchWriter {
                 .fields
                 .iter()
                 .fold(HspValues::NONE, |values, field| values | field.hsp_values());
-            if self.query_mode == 3 && self.fields.contains(&FieldId::NormalizedBitscore) {
-                // normalized_bitscore needs the HSP's frame (per-frame query
-                // self score). Joined records derive it from query_begin,
-                // which is not stored when no coordinate is requested (upstream
-                // then decodes a garbage frame). Store the start.
+            if self.query_mode == 3 {
+                // Joined blastx records derive the HSP frame (qframe,
+                // per-frame normalized_bitscore) from query_begin, which is
+                // not stored when no coordinate is requested (upstream then
+                // decodes a garbage frame). Always store the start.
                 values | HspValues::QUERY_START
             } else {
                 values
