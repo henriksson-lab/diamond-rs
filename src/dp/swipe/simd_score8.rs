@@ -439,15 +439,35 @@ unsafe fn score_impl<const SEMI_GLOBAL: bool, const HAS_CBS: bool>(
     part_masks[part_count] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
     part_count += 1;
     part_bounds[part_count] = band;
+    // Semi-global: all-ones lanes inside their own band in each part.
+    let mut part_in_band = [arch::_mm256_setzero_si256(); 33];
+    if SEMI_GLOBAL {
+        for part in 0..part_count {
+            let mut lanes = [0i8; 32];
+            for lane in 0..targets.len() {
+                if part_bounds[part] >= band_offset[lane] {
+                    lanes[lane] = -1;
+                }
+            }
+            part_in_band[part] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
+        }
+    }
     for column in 0..columns {
+        // Semi-global mode holds every cell of a lane outside its subject or
+        // its own band at zero, the boundary of a lone target, so a score
+        // does not depend on the other targets of the batch (round 9; see
+        // `simd_endpoint_pair::banded_impl`). Local mode is upstream's.
         let mut subject = [SUPER_HARD_MASK; 32];
+        let mut started = [0i8; 32];
         for lane in 0..targets.len() {
             let pos = subject_start[lane] + column as i32;
             if pos >= 0 && pos < targets[lane].subject.len() as i32 {
                 let letter = targets[lane].subject[pos as usize];
                 subject[lane] = (letter & LETTER_MASK) as i8;
+                started[lane] = -1;
             }
         }
+        let started = arch::_mm256_loadu_si256(started.as_ptr().cast());
         let subject = arch::_mm256_loadu_si256(subject.as_ptr().cast());
         let profile = build_profile(matrix_low, matrix_high, subject);
         let moving_i0 = i0 + column as i32;
@@ -464,6 +484,10 @@ unsafe fn score_impl<const SEMI_GLOBAL: bool, const HAS_CBS: bool>(
                 continue;
             }
             let band_mask = *part_masks.get_unchecked(part);
+            let keep = arch::_mm256_and_si256(*part_in_band.get_unchecked(part), started);
+            if SEMI_GLOBAL {
+                vertical = arch::_mm256_and_si256(vertical, keep);
+            }
             let q_start = (moving_i0 + r_begin as i32) as usize;
             let mut query_ptr = query.as_ptr().add(q_start);
             let mut cbs_ptr = if HAS_CBS {
@@ -490,9 +514,17 @@ unsafe fn score_impl<const SEMI_GLOBAL: bool, const HAS_CBS: bool>(
                         arch::_mm256_adds_epi8(*scratch.prev_e.get_unchecked(r + 1), band_mask);
                     let mut h = arch::_mm256_max_epi8(diag, horizontal);
                     h = arch::_mm256_max_epi8(h, vertical);
+                    if SEMI_GLOBAL {
+                        h = arch::_mm256_and_si256(h, keep);
+                    }
                     let open = arch::_mm256_subs_epi8(h, go_v);
-                    let e = arch::_mm256_max_epi8(arch::_mm256_subs_epi8(horizontal, ge_v), open);
+                    let mut e =
+                        arch::_mm256_max_epi8(arch::_mm256_subs_epi8(horizontal, ge_v), open);
                     vertical = arch::_mm256_max_epi8(arch::_mm256_subs_epi8(vertical, ge_v), open);
+                    if SEMI_GLOBAL {
+                        e = arch::_mm256_and_si256(e, keep);
+                        vertical = arch::_mm256_and_si256(vertical, keep);
+                    }
                     *scratch.prev_h.get_unchecked_mut(r) = h;
                     *scratch.prev_e.get_unchecked_mut(r) = e;
                     col_best = arch::_mm256_max_epi8(col_best, h);

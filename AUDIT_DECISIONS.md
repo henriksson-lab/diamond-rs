@@ -1033,8 +1033,8 @@ accepts go behind the opt-in `validateinput` cargo feature.
   (upstream hangs).
 
 ### Decisions
-- **Semi-global score-only stays batch-dependent exactly like upstream.**
-  After R8-RR-1 the kernels mirror upstream, including its quirks: the cbs
+- **[Superseded in round 9: see "Round 9" below.] Semi-global score-only
+  stays batch-dependent exactly like upstream.** After R8-RR-1 the kernels mirror upstream, including its quirks: the cbs
   bonus is added to SUPER_HARD_MASK substitutions in a late lane's
   pre-start columns, and its left-edge boundary values come from the
   shared column scan instead of a fresh start. So the score can depend on
@@ -1115,3 +1115,127 @@ unchanged.
     initializes the three 32-entry lane arrays on every call.
   - blastx `-F` 3-frame DP (Q4) and `seed_is_complex` (Q5) were not
     changed.
+
+## Round 9 (2026-12-27)
+
+### Fixed
+- **SP-3/SP-4/SP-5 (High): `--ext global` scores depended on the batch,
+  the lane count and the output fields.** Every banded kernel family now
+  holds a lane's cells at zero (score, horizontal and vertical gap) outside
+  its own subject and band: before its subject starts, after it ends, and
+  in rows below its own band. Only cells with `0 <= pos < len` update the
+  best score. With DELTA = 0 this is an AND with a keep mask per part. The
+  traceback kernels, the adjusted-matrix kernels and the portable score
+  kernels already worked this way; the round 9 changes are:
+  - AVX2 `simd_score8::score_impl`, `simd_score::score_batch_avx2_upstream_impl`,
+    `simd_endpoint::endpoint_i8_impl`/`endpoint_i16_impl`;
+  - the NEON/SSE4.1/portable pair kernels (`simd_endpoint_pair::banded_impl`).
+
+  The pair kernels now also serve the semi-global score-only path on arm64
+  (`banded_score_pair`). Repro t0_7 (q0_0): 203 alone and in every batch,
+  for score-only, coordinate and traceback fields. Upstream gives
+  208/180/187/158/158 and "Traceback error.".
+- **SP-2: the reversed (start coordinate) pass scored t17_6 449 next to
+  t17_3** (upstream 437, alone 506). This was the same batch effect, in the
+  reversed pass, not a separate Rust bug. The exact 449-vs-437 mismatch
+  between the old mirror and upstream was not pinned down; it is moot now.
+  Fixed by the decision below: 506 in every case.
+- **SP-1: semi-global bands of 128..254 diagonals aborted the run** ("Band
+  size exceeds row counter maximum.", as upstream does). The AVX2 byte
+  endpoint/score entry points return `EndpointBatch::all_overflow`, which
+  sends the targets to the 16-bit tier. `banded_score_pair` uses i8::MAX
+  (u8::MAX local) as the byte tier limit. q11_0/t11_3: 243 for every field
+  set.
+- **Semi-global traceback walk: leading boundary gaps.** A path may begin
+  with a gap that runs out of the computed region (matrix edge, band top,
+  the first row of a lane's own band, before the subject start). The DP
+  charges it `(n - 1) * gap_extend` with no opening, so the walk never
+  reproduced the score. The lane was then promoted to the local 32-bit
+  tier: q20_0/t20_7 reported 237 with score-only fields and 246 with
+  `pident`. `semi_global_boundary_gap` (portable `finish_results`, AVX2
+  `finish_i8`/`finish_i16`) accepts the walk when the gap reaches the
+  boundary and the cost matches, and starts the alignment after the gap.
+  The reported score is the DP score, so the printed alignment can score
+  up to `(n - 1) * gap_extend` more than the reported score. Upstream:
+  "Traceback error.".
+- **R9-RR-1: `--un`/`--al` naming the database truncated it.**
+  `refuse_output_overwriting_input` checks `out`, `un` and `al` for
+  blastp/blastx against `-d` and `-d`.dmnd.
+- Tests:
+  - `swipe.rs`
+    `semi_global_kernels_score_targets_as_if_alone_and_agree`: every family
+    reachable on the host (score8/16 AVX2/pair/portable, endpoint, adjusted
+    AVX2/portable, trace AVX2/portable). It checks batch == alone per
+    family, that the families agree, and that no traceback lane is promoted
+    unless its score overflows. A mutation check (walk fix disabled) makes
+    it fail.
+  - `banded_score_pair_matches_portable_score_kernels` now covers
+    semi-global.
+  - `simd_endpoint.rs` `banded_model` uses the alone semantics.
+  - `tests/native_round9_cli.rs`: t0_7 batch/fields, the q20_0 boundary gap,
+    SP-2, SP-1, the qrep repeat at three sensitivities, and the `--un`/`--al`
+    refusal.
+
+### Decisions
+- **Semi-global scores are batch-independent (supersedes the round 8
+  decision).** Owner policy: a score must not depend on unrelated targets
+  in the SIMD batch, on the lane count or on the output fields; upstream's
+  dependence is an upstream bug (UPSTREAM_BUGS.md). Each target scores as
+  if it were alone in its batch.
+  - Where upstream's result does not depend on these things, the port
+    matches upstream run on each target alone: `--very-sensitive` 852/852
+    rows, traceback fields 784/784 rows where upstream does not throw.
+  - Rows that differ from upstream run on the full database: on
+    `work/score-parity` d1, per query, the port differs in 241 of 275 rows
+    with score-only fields (cbs 0), against 81 for the round 8 build. Most
+    of this is the reversed-score decision below; the rest is the batch
+    effect.
+  - *Revisitable:* restoring upstream parity means reverting the keep
+    masks in the five kernels listed above, `semi_global_traceback_bins`,
+    and the forward-score carry-over.
+- **The semi-global score is the forward score.** Upstream's endpoint
+  (COORDS) first round reports the reversed pass's score, which in
+  semi-global mode is a different quantity: anchored at the end, not the
+  start. So upstream's score depends on the fields (t0_7 alone: 208 with
+  `score evalue`, 203 with `pident`). The port reports the forward score,
+  which is what upstream prints with traceback fields and above the
+  default sensitivity:
+  - `swipe::semi_global_traceback_bins` sends semi-global endpoint-bin
+    targets with DP <= `max_swipe_dp` to the traceback tiers, so their
+    coordinates come from the walk.
+  - Above `max_swipe_dp` the endpoint path stays (memory), and
+    `CarryOver::score` keeps the forward score through
+    `recompute_reversed` (`endpoint_hsp`, `traceback_hsp`). The begin
+    coordinates still come from the reversed pass.
+  - *Revisitable*, as above.
+- **R9-RR-2 is the batch effect, not a band-selection bug.** The repeat
+  query gives three bands for one target in one batch; upstream's batch
+  effect lowers bands 2 and 3, so its band choice depends on the
+  sensitivity. The port reports 1849 at 338-674 / 1-337 in every mode.
+  Upstream: 1847 at 1-337 above the default sensitivity, and 1848 at
+  675-1011 at the default.
+- Costs, CPU user+sys, arm64, `-p 1`, perf-sweep q.faa against the fix13
+  db, `--ext global`:
+  - traceback fields: 1.29 s -> 1.01 s (fewer local promotions);
+  - score-only and coordinate fields: 0.77 s. Upstream and the round 8
+    build abort there with SP-1; on d1 the old path ran 0.02 s vs 0.04 s.
+
+  647 of 4405 traceback rows changed. All of them are lower: they were
+  promoted local scores. Score-only, coordinate and traceback rows are now
+  identical on this data and on d1 (cbs 0/1, `-p 4`, `-b` blocks, FASTA
+  `-d`, `--very-sensitive`, blastx).
+- Local modes are unchanged: blastp default/`--very-sensitive`/
+  `--ext full`/`--swipe`, blastx (with and without `-F`) and
+  cluster/linclust/deepclust outputs are byte-identical to the round 8
+  build. The bench `--ext global` run (q200, btop fields) changed 66 of
+  434 rows, all lower (formerly promoted local scores).
+
+### Open
+- **Semi-global targets in the 32-bit tier are aligned locally** (upstream
+  does the same: `saturate(int32)` floors at 0). They get there by
+  byte/word overflow, very long queries, or traceback fields with DP >
+  `max_swipe_dp` (1M cells). In the last case, traceback fields can give a
+  local score while score-only fields give the semi-global score. This
+  needs semi-global 32-bit score/endpoint/traceback paths (scalar
+  `banded_sw_table_range`, `full_score_endpoint_i32`). Not seen in the
+  test data (the long synthetic cases 4500/4700 aa gave equal scores).

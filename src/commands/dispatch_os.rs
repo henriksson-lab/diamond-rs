@@ -1070,10 +1070,18 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
 /// checked: queries are read before the output is opened, which upstream
 /// (and the port) handle.
 fn refuse_output_overwriting_input(options: &Options) -> io::Result<()> {
-    let Some(output) = options.path("out") else {
-        return Ok(());
+    // `--un`/`--al` (blastp/blastx) are opened at startup like `-o`, before
+    // the reference is read (in place for a FASTA `-d`, R9-RR-1).
+    let output_options: &[&str] = match options.command.as_str() {
+        "blastp" | "blastx" => &["out", "un", "al"],
+        _ => &["out"],
     };
-    if output.as_os_str().is_empty() || output == Path::new("-") {
+    let outputs: Vec<PathBuf> = output_options
+        .iter()
+        .filter_map(|name| options.path(name))
+        .filter(|output| !output.as_os_str().is_empty() && output != Path::new("-"))
+        .collect();
+    if outputs.is_empty() {
         return Ok(());
     }
     let database = || {
@@ -1090,13 +1098,15 @@ fn refuse_output_overwriting_input(options: &Options) -> io::Result<()> {
         | "greedy-vertex-cover" => database().chain(options.path("clusters")).collect(),
         _ => Vec::new(),
     };
-    for input in inputs {
-        if !input.as_os_str().is_empty() && same_existing_file(&output, &input) {
-            return Err(io::Error::other(format!(
-                "The output file {} is the same file as the input file {}.",
-                output.display(),
-                input.display()
-            )));
+    for output in &outputs {
+        for input in &inputs {
+            if !input.as_os_str().is_empty() && same_existing_file(output, input) {
+                return Err(io::Error::other(format!(
+                    "The output file {} is the same file as the input file {}.",
+                    output.display(),
+                    input.display()
+                )));
+            }
         }
     }
     Ok(())

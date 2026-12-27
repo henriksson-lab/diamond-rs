@@ -159,11 +159,20 @@ pub struct CarryOver {
     pub j1: i32,
     pub ident: i32,
     pub len: i32,
+    /// Semi-global only: the forward pass's reported score, which the
+    /// reversed (start coordinate) pass keeps; 0 = report the reversed score.
+    pub score: i32,
 }
 
 impl CarryOver {
     pub fn new(i1: i32, j1: i32, ident: i32, len: i32) -> Self {
-        CarryOver { i1, j1, ident, len }
+        CarryOver {
+            i1,
+            j1,
+            ident,
+            len,
+            score: 0,
+        }
     }
 }
 
@@ -795,20 +804,19 @@ fn banded_score_pair<const WIDE: bool>(
     semi_global: bool,
     scratch: &mut simd_endpoint::EndpointScratch,
 ) -> Option<([i32; 32], u32)> {
-    // Local alignment only: with SEMI_GLOBAL (DELTA=0) the two kernel
-    // families model different boundary scores, so those batches stay on
-    // the portable kernels.
-    if semi_global
-        || lanes.is_empty()
+    if lanes.is_empty()
         || lanes.len() > if WIDE { 16 } else { 32 }
         || !simd_endpoint::banded_pair_native()
     {
         return None;
     }
-    let max_band = if WIDE {
-        u16::MAX as i32
-    } else {
-        u8::MAX as i32
+    // The endpoint dispatcher's row-counter limit (signed without the
+    // local score shift); wider bands stay on the portable kernels.
+    let max_band = match (WIDE, semi_global) {
+        (true, false) => u16::MAX as i32,
+        (true, true) => i16::MAX as i32,
+        (false, false) => u8::MAX as i32,
+        (false, true) => i8::MAX as i32,
     };
     let mut targets = [simd_trace::TraceTarget {
         subject: &[],
@@ -889,10 +897,15 @@ fn traceback_hsp(
     sw: SwResult,
     p: &Params<'_>,
 ) -> Option<Hsp> {
-    if sw.score <= 0 {
+    // Semi-global reversed (start coordinate) pass: keep the forward score,
+    // as in `endpoint_hsp`.
+    let forward_score = target.carry_over.score;
+    if sw.score <= 0 && forward_score <= 0 {
         return None;
     }
-    let score = if target.adjusted_matrix() {
+    let score = if forward_score > 0 {
+        forward_score
+    } else if target.adjusted_matrix() {
         sw.score
     } else {
         sw.score * p.cbs_matrix_scale
@@ -1050,10 +1063,17 @@ fn endpoint_hsp(
     sw: SwResult,
     p: &Params<'_>,
 ) -> Option<Hsp> {
-    if sw.score <= 0 {
+    let forward_score = target.carry_over.score;
+    if sw.score <= 0 && forward_score <= 0 {
         return None;
     }
-    let score = if target.adjusted_matrix() {
+    // Semi-global: the reversed pass only recovers the start coordinates;
+    // its own best score is a different (reverse-direction) optimum, so the
+    // forward score is reported (round 9 decision; upstream reports the
+    // reversed one).
+    let score = if forward_score > 0 {
+        forward_score
+    } else if target.adjusted_matrix() {
         sw.score
     } else {
         sw.score * p.cbs_matrix_scale
@@ -2816,12 +2836,15 @@ pub fn recompute_reversed(hsps: &mut [Hsp], p: &mut Params<'_>) -> Vec<Hsp> {
         if b >= BINS {
             continue;
         }
-        let carry_over = CarryOver::new(
+        let mut carry_over = CarryOver::new(
             hsp.query_range.end,
             hsp.subject_range.end,
             hsp.identities,
             hsp.length,
         );
+        if p.flags.any(Flags::SEMI_GLOBAL) {
+            carry_over.score = hsp.score;
+        }
         let mut target = DpTarget::new(
             reversed_seq,
             hsp.target_seq.len() as i32,
@@ -2902,7 +2925,44 @@ fn reversed_composition_bias(bias: &[i8], query_len: usize) -> Vec<i8> {
     out
 }
 
+/// Semi-global (`--ext global`) targets that upstream's `bin()` puts in a
+/// traceback-free COORDS bin (`SCORE_BINS..`) only because coordinates
+/// without a transcript were requested are moved to the traceback bin of the
+/// same score width. Upstream scores them forward and then reports the
+/// score of the reversed DP that recovers the start coordinates; without a
+/// zero floor that score differs from the forward one, so the same hit got a
+/// different score, e-value and alignment depending on the output fields and
+/// the sensitivity (round 9 decision, UPSTREAM_BUGS.md). The traceback tiers
+/// give the forward score and the traceback coordinates every other request
+/// gets. Targets whose DP exceeds `max_swipe_dp` stay in the memory-light
+/// COORDS bins (as upstream); `recompute_reversed` then keeps their forward
+/// score.
+fn semi_global_traceback_bins(targets: &Targets, p: &Params<'_>) -> Option<Targets> {
+    if !p.flags.any(Flags::SEMI_GLOBAL) || p.flags.any(Flags::FULL_MATRIX) {
+        return None;
+    }
+    let qlen = p.query.len() as i32;
+    let movable = |t: &DpTarget| t.cells(p.flags, qlen) <= p.max_swipe_dp;
+    if !(SCORE_BINS..BINS).any(|bin| targets[bin].as_slice().iter().any(movable)) {
+        return None;
+    }
+    let mut out = self::targets();
+    for bin in 0..BINS {
+        for target in targets[bin].as_slice() {
+            let to = if bin >= SCORE_BINS && movable(target) {
+                bin - SCORE_BINS
+            } else {
+                bin
+            };
+            out[to].push_back(target.clone());
+        }
+    }
+    Some(out)
+}
+
 pub fn swipe(targets: &Targets, p: &mut Params<'_>) -> Vec<Hsp> {
+    let remapped = semi_global_traceback_bins(targets, p);
+    let targets = remapped.as_ref().unwrap_or(targets);
     let mut result: (Vec<Hsp>, TargetVec) = (Vec::new(), TargetVec::default());
     let mut out = Vec::new();
     let mut out_tmp = Vec::new();
@@ -3825,17 +3885,9 @@ mod tests {
             } else {
                 (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
             };
-            assert!(banded_score_pair::<false>(
-                &query,
-                &targets,
-                &matrix,
-                &cbs,
-                true,
-                &mut scratch
-            )
-            .is_none());
-            {
-                let semi_global = false;
+            // Round 9: semi-global lanes hold zero outside their subject and
+            // band in both families, so they agree there too.
+            for semi_global in [false, true] {
                 let (pair, portable) = if wide {
                     let pair = banded_score_pair::<true>(
                         &query,
@@ -3896,8 +3948,236 @@ mod tests {
                 overflowed[wide as usize] += (overflow != 0) as usize;
             }
         }
-        assert!(compared[0] > 1000 && compared[1] > 1000, "{compared:?}");
+        assert!(compared[0] > 2000 && compared[1] > 2000, "{compared:?}");
         assert!(overflowed[0] > 10, "{overflowed:?}");
+    }
+
+    /// Round 9 (SP-3/SP-4/SP-5): in semi-global mode every banded kernel
+    /// family reachable on this host scores a target exactly as if it were
+    /// alone in its batch (late-starting lanes and lanes with a narrower band
+    /// than the batch get a fresh zero boundary), and the score-only,
+    /// COORDS endpoint, adjusted-matrix and traceback families agree.
+    #[test]
+    fn semi_global_kernels_score_targets_as_if_alone_and_agree() {
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x5e31_a10e_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        // (family, wide) -> per-lane (score, overflow); None = not available.
+        type Run = Option<Vec<(i32, bool)>>;
+        fn families(
+            query: &[Letter],
+            targets: &[simd_trace::TraceTarget<'_>],
+            matrix: &ScoreMatrix,
+            cbs: &[i8],
+            wide: bool,
+        ) -> Vec<(&'static str, Run)> {
+            let n = targets.len();
+            let lanes: Vec<simd_score::ScoreTarget<'_>> = targets
+                .iter()
+                .map(|t| simd_score::ScoreTarget {
+                    subject: t.subject,
+                    d_begin: t.d_begin,
+                    d_end: t.d_end,
+                })
+                .collect();
+            let from32 = |scores: &[i32], mask: u32| -> Vec<(i32, bool)> {
+                (0..n).map(|l| (scores[l], mask & (1 << l) != 0)).collect()
+            };
+            let mut out: Vec<(&'static str, Run)> = Vec::new();
+            let mut s8 = simd_score8::Scratch8::default();
+            let mut s16 = simd_score::SimdScoreScratch::default();
+            let mut p8 = simd_score8_portable::PortableScratch8::default();
+            let mut p16 = simd_score_portable::PortableSimdScoreScratch::default();
+            let mut ep = simd_endpoint::EndpointScratch::default();
+            if wide {
+                out.push((
+                    "score16-avx2",
+                    simd_score::score_batch_avx2(query, &lanes, matrix, cbs, true, &mut s16)
+                        .map(|b| from32(&b.scores, b.overflow_mask as u32)),
+                ));
+                out.push((
+                    "score16-pair",
+                    banded_score_pair::<true>(query, &lanes, matrix, cbs, true, &mut ep)
+                        .map(|(s, m)| from32(&s, m)),
+                ));
+                out.push((
+                    "score16-portable",
+                    simd_score_portable::score_batch_portable_i16(query, &lanes, matrix, cbs, true, &mut p16)
+                        .map(|b| from32(&b.scores, b.overflow_mask as u32)),
+                ));
+                out.push((
+                    "endpoint16",
+                    simd_endpoint::endpoint_batch_avx2_i16(query, targets, matrix, cbs, true, &mut ep)
+                        .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
+                ));
+                out.push((
+                    "adjusted16-avx2",
+                    simd_adjusted_narrow::score_batch_avx2_i16(query, targets, matrix, cbs, true)
+                        .map(|b| from32(&b.scores, b.overflow_mask)),
+                ));
+                out.push((
+                    "adjusted16-portable",
+                    simd_trace_narrow_portable::score_batch_i16(query, targets, matrix, cbs, true)
+                        .map(|b| from32(&b.scores, b.overflow_mask)),
+                ));
+                out.push((
+                    "trace16-avx2",
+                    simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 1, true).map(|b| {
+                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                    }),
+                ));
+                out.push((
+                    "trace16-portable",
+                    simd_trace_narrow_portable::trace_batch_i16(query, targets, matrix, cbs, true).map(|b| {
+                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                    }),
+                ));
+            } else {
+                out.push((
+                    "score8-avx2",
+                    simd_score8::score_batch_avx2_i8(query, &lanes, matrix, cbs, true, &mut s8)
+                        .map(|b| from32(&b.scores, b.overflow_mask)),
+                ));
+                out.push((
+                    "score8-pair",
+                    banded_score_pair::<false>(query, &lanes, matrix, cbs, true, &mut ep)
+                        .map(|(s, m)| from32(&s, m)),
+                ));
+                out.push((
+                    "score8-portable",
+                    simd_score8_portable::score_batch_portable_i8(query, &lanes, matrix, cbs, true, &mut p8)
+                        .map(|b| from32(&b.scores, b.overflow_mask)),
+                ));
+                out.push((
+                    "endpoint8",
+                    simd_endpoint::endpoint_batch_avx2_i8(query, targets, matrix, cbs, true, &mut ep)
+                        .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
+                ));
+                out.push((
+                    "adjusted8-avx2",
+                    simd_adjusted_narrow::score_batch_avx2_i8(query, targets, matrix, cbs, true)
+                        .map(|b| from32(&b.scores, b.overflow_mask)),
+                ));
+                out.push((
+                    "adjusted8-portable",
+                    simd_trace_narrow_portable::score_batch_i8(query, targets, matrix, cbs, true)
+                        .map(|b| from32(&b.scores, b.overflow_mask)),
+                ));
+                out.push((
+                    "trace8-avx2",
+                    simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 0, true).map(|b| {
+                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                    }),
+                ));
+                out.push((
+                    "trace8-portable",
+                    simd_trace_narrow_portable::trace_batch_i8(query, targets, matrix, cbs, true).map(|b| {
+                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                    }),
+                ));
+            }
+            out
+        }
+        let mut checked = std::collections::BTreeMap::<&'static str, usize>::new();
+        let mut delayed = 0usize;
+        for iteration in 0..400 {
+            let wide = iteration % 2 == 1;
+            let qlen = 8 + next() as usize % 110;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let cbs: Vec<i8> = if iteration % 3 == 0 {
+                (0..qlen).map(|_| (next() % 5) as i8 - 2).collect()
+            } else {
+                Vec::new()
+            };
+            let count = 2 + next() as usize % if wide { 7 } else { 15 };
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|_| {
+                    if next() % 2 == 0 {
+                        // A near copy of part of the query (positive scores,
+                        // byte saturation now and then).
+                        let start = next() as usize % qlen;
+                        let len = 1 + next() as usize % (qlen - start);
+                        let mut s = query[start..start + len].to_vec();
+                        for letter in s.iter_mut() {
+                            if next() % 7 == 0 {
+                                *letter = (next() % 20) as Letter;
+                            }
+                        }
+                        s
+                    } else {
+                        (0..1 + next() as usize % 120).map(|_| (next() % 20) as Letter).collect()
+                    }
+                })
+                .collect();
+            let targets: Vec<simd_trace::TraceTarget<'_>> = subjects
+                .iter()
+                .map(|subject| {
+                    let d_end = next() as i32 % (qlen as i32 + 20) - 10;
+                    let width = 1 + next() as i32 % 60;
+                    simd_trace::TraceTarget {
+                        subject,
+                        d_begin: d_end - width,
+                        d_end,
+                        matrix: None,
+                        matrix_scale: 1,
+                    }
+                })
+                .collect();
+            let i1 = targets.iter().map(|t| (t.d_end - 1).max(0)).min().unwrap();
+            delayed += targets.iter().filter(|t| i1 - (t.d_end - 1) < 0).count();
+            let batch = families(&query, &targets, &matrix, &cbs, wide);
+            let alone: Vec<_> = targets
+                .iter()
+                .map(|t| families(&query, std::slice::from_ref(t), &matrix, &cbs, wide))
+                .collect();
+            for lane in 0..count {
+                // A traceback lane may only be promoted when its score
+                // overflows the tier: a semi-global path that starts with a
+                // gap out of the band or matrix edge (no opening penalty) must
+                // be walked, not promoted to the local 32-bit tier.
+                let portable = if wide { "score16-portable" } else { "score8-portable" };
+                let fits = batch
+                    .iter()
+                    .find(|(name, _)| *name == portable)
+                    .and_then(|(_, run)| run.as_ref())
+                    .is_some_and(|run| !run[lane].1);
+                for (name, run) in &batch {
+                    if let (true, Some(run)) = (name.starts_with("trace"), run) {
+                        assert!(!fits || !run[lane].1, "{name} it {iteration} lane {lane} promoted");
+                        *checked.entry("trace-walked").or_default() += fits as usize;
+                    }
+                }
+                let mut reference: Option<(&str, i32)> = None;
+                for (k, (name, run)) in batch.iter().enumerate() {
+                    let (Some(run), Some(single)) = (run, &alone[lane][k].1) else {
+                        continue;
+                    };
+                    let (score, overflow) = run[lane];
+                    assert_eq!(
+                        (score, overflow),
+                        if overflow == single[0].1 && overflow { (score, overflow) } else { single[0] },
+                        "{name} it {iteration} lane {lane}: batch vs alone"
+                    );
+                    if overflow {
+                        continue;
+                    }
+                    *checked.entry(name).or_default() += 1;
+                    match reference {
+                        None => reference = Some((name, score)),
+                        Some((first, want)) => {
+                            assert_eq!(score, want, "{name} vs {first} it {iteration} lane {lane}")
+                        }
+                    }
+                }
+            }
+        }
+        assert!(delayed > 300, "{delayed}");
+        for name in ["score8-portable", "score16-portable", "endpoint8", "endpoint16", "trace-walked"] {
+            assert!(checked.get(name).copied().unwrap_or(0) > 300, "{name}: {checked:?}");
+        }
     }
 
     /// The scalar single-target path must reproduce the narrow SIMD tiers,

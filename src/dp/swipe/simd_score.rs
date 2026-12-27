@@ -469,20 +469,40 @@ unsafe fn score_batch_avx2_upstream_impl<const SEMI_GLOBAL: bool, const HAS_CBS:
         };
     }
     let mut best = dp_zero;
+    // Semi-global: all-ones lanes inside their own band in each segment.
+    let mut segment_in_band = [zero; LANES];
+    if SEMI_GLOBAL {
+        for segment in 0..segment_count {
+            let mut lanes = [0i16; LANES];
+            for lane in 0..targets.len() {
+                if segment_begin[segment] >= band_offset[lane] {
+                    lanes[lane] = -1;
+                }
+            }
+            segment_in_band[segment] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
+        }
+    }
 
     for column in 0..columns {
+        // Semi-global mode holds every cell of a lane outside its subject or
+        // its own band at zero, the boundary of a lone target, so a score
+        // does not depend on the other targets of the batch (round 9; see
+        // `simd_endpoint_pair::banded_impl`).
         let mut subject = [0i16; LANES];
         let mut inactive_lanes = [i16::MIN; LANES];
+        let mut started = [0i16; LANES];
         for lane in 0..targets.len() {
             let pos = subject_start[lane] + column as i32;
             if pos >= 0 && pos < targets[lane].subject.len() as i32 {
                 let letter = targets[lane].subject[pos as usize];
                 subject[lane] = (letter & crate::basic::value::LETTER_MASK) as i16;
                 inactive_lanes[lane] = 0;
+                started[lane] = -1;
             }
         }
         let subject = arch::_mm256_loadu_si256(subject.as_ptr().cast());
         let inactive = arch::_mm256_loadu_si256(inactive_lanes.as_ptr().cast());
+        let started = arch::_mm256_loadu_si256(started.as_ptr().cast());
         let mut profile: [MaybeUninit<ArchVector>; AMINO_ACID_COUNT] =
             [const { MaybeUninit::uninit() }; AMINO_ACID_COUNT];
         // Direct port of AVX2 ScoreVector<int16_t>(letter, subject-vector):
@@ -532,7 +552,11 @@ unsafe fn score_batch_avx2_upstream_impl<const SEMI_GLOBAL: bool, const HAS_CBS:
                 continue;
             }
             let target_mask = arch::_mm256_or_si256(segment_masks[segment], inactive);
+            let keep = arch::_mm256_and_si256(segment_in_band[segment], started);
             vertical = arch::_mm256_adds_epi16(vertical, target_mask);
+            if SEMI_GLOBAL {
+                vertical = arch::_mm256_and_si256(vertical, keep);
+            }
             let q_start = (moving_i0 + row_begin as i32) as usize;
             let mut query_ptr = query.as_ptr().add(q_start);
             let mut cbs_ptr = if HAS_CBS {
@@ -560,10 +584,17 @@ unsafe fn score_batch_avx2_upstream_impl<const SEMI_GLOBAL: bool, const HAS_CBS:
                     );
                     let mut score = arch::_mm256_max_epi16(diagonal, horizontal);
                     score = arch::_mm256_max_epi16(score, vertical);
+                    if SEMI_GLOBAL {
+                        score = arch::_mm256_and_si256(score, keep);
+                    }
                     let open = arch::_mm256_subs_epi16(score, go);
-                    let next_horizontal =
+                    let mut next_horizontal =
                         arch::_mm256_max_epi16(arch::_mm256_subs_epi16(horizontal, ge), open);
                     vertical = arch::_mm256_max_epi16(arch::_mm256_subs_epi16(vertical, ge), open);
+                    if SEMI_GLOBAL {
+                        next_horizontal = arch::_mm256_and_si256(next_horizontal, keep);
+                        vertical = arch::_mm256_and_si256(vertical, keep);
+                    }
                     *scratch.prev_h.get_unchecked_mut(row) = score;
                     *scratch.prev_e.get_unchecked_mut(row) = next_horizontal;
                     col_best = arch::_mm256_max_epi16(col_best, score);

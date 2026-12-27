@@ -1091,6 +1091,7 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
             };
             let mut traceback_score = 0;
             let mut operations = Vec::new();
+            let mut boundary_gap = false;
             while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score != end_score) {
                 let trace_index = (column + 1) * band + row;
                 let (state, _, _) = trace.get::<SPARSE_TRACE, PLANES>(trace_index, lane);
@@ -1098,21 +1099,41 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
                     break;
                 }
                 if state == 2 {
+                    let saved = (i, j, row, column);
                     let mut count = 0;
+                    let mut outside = false;
                     loop {
                         count += 1;
                         i -= 1;
                         if row == 0 {
+                            outside = true;
                             break;
                         }
                         row -= 1;
-                        if i == 0
-                            || trace
-                                .get::<SPARSE_TRACE, PLANES>((column + 1) * band + row, lane)
-                                .1
-                        {
+                        if i == 0 {
+                            outside = true;
                             break;
                         }
+                        let (next, open_v, _) =
+                            trace.get::<SPARSE_TRACE, PLANES>((column + 1) * band + row, lane);
+                        if SEMI_GLOBAL && next == 0 {
+                            outside = true;
+                            break;
+                        }
+                        if open_v {
+                            break;
+                        }
+                    }
+                    if super::simd_trace_narrow_portable::semi_global_boundary_gap::<SEMI_GLOBAL>(
+                        if outside { 0 } else { 1 },
+                        count,
+                        matrix.gap_extend() * gap_scale,
+                        traceback_score,
+                        end_score,
+                    ) {
+                        (i, j, row, column) = saved;
+                        boundary_gap = true;
+                        break;
                     }
                     push_operation_run(&mut operations, EditOperation::Insertion, count);
                     result.gap_openings += 1;
@@ -1121,22 +1142,42 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
                     traceback_score -=
                         (matrix.gap_open() + count * matrix.gap_extend()) * gap_scale;
                 } else if state == 3 {
+                    let saved = (i, j, row, column);
                     let mut count = 0;
+                    let mut outside = false;
                     loop {
                         count += 1;
                         j -= 1;
                         if column == 0 || row + 1 >= band {
+                            outside = true;
                             break;
                         }
                         column -= 1;
                         row += 1;
-                        if j == 0
-                            || trace
-                                .get::<SPARSE_TRACE, PLANES>((column + 1) * band + row, lane)
-                                .2
-                        {
+                        if j == 0 {
+                            outside = true;
                             break;
                         }
+                        let (next, _, open_h) =
+                            trace.get::<SPARSE_TRACE, PLANES>((column + 1) * band + row, lane);
+                        if SEMI_GLOBAL && next == 0 {
+                            outside = true;
+                            break;
+                        }
+                        if open_h {
+                            break;
+                        }
+                    }
+                    if super::simd_trace_narrow_portable::semi_global_boundary_gap::<SEMI_GLOBAL>(
+                        if outside { 0 } else { 1 },
+                        count,
+                        matrix.gap_extend() * gap_scale,
+                        traceback_score,
+                        end_score,
+                    ) {
+                        (i, j, row, column) = saved;
+                        boundary_gap = true;
+                        break;
                     }
                     push_operation_run(&mut operations, EditOperation::Deletion, count);
                     result.gap_openings += 1;
@@ -1172,11 +1213,14 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
                     column -= 1;
                 }
             }
-            // Stopping rule and failure handling: see traceback_needs_promotion.
-            if super::simd_trace_narrow_portable::traceback_needs_promotion::<SEMI_GLOBAL>(
-                traceback_score,
-                end_score,
-            ) {
+            // Stopping rule and failure handling: see traceback_needs_promotion
+            // and semi_global_boundary_gap.
+            if !boundary_gap
+                && super::simd_trace_narrow_portable::traceback_needs_promotion::<SEMI_GLOBAL>(
+                    traceback_score,
+                    end_score,
+                )
+            {
                 promote |= 1 << lane;
                 return SwResult::default();
             }
@@ -1236,6 +1280,7 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
             };
             let mut traceback_score = 0;
             let mut operations = Vec::new();
+            let mut boundary_gap = false;
             while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score != end_score) {
                 let trace_index = (column + 1) * band + row;
                 let cell = trace[trace_index];
@@ -1245,17 +1290,40 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
                     break;
                 }
                 if vertical_state && !low_state {
+                    let saved = (i, j, row, column);
                     let mut count = 0;
+                    let mut outside = false;
                     loop {
                         count += 1;
                         i -= 1;
                         if row == 0 {
+                            outside = true;
                             break;
                         }
                         row -= 1;
-                        if i == 0 || trace[(column + 1) * band + row].open & vmask != 0 {
+                        if i == 0 {
+                            outside = true;
                             break;
                         }
+                        let next = trace[(column + 1) * band + row];
+                        if SEMI_GLOBAL && next.gap & (vmask | hmask) == 0 {
+                            outside = true;
+                            break;
+                        }
+                        if next.open & vmask != 0 {
+                            break;
+                        }
+                    }
+                    if super::simd_trace_narrow_portable::semi_global_boundary_gap::<SEMI_GLOBAL>(
+                        if outside { 0 } else { 1 },
+                        count,
+                        matrix.gap_extend() * gap_scale,
+                        traceback_score,
+                        end_score,
+                    ) {
+                        (i, j, row, column) = saved;
+                        boundary_gap = true;
+                        break;
                     }
                     push_operation_run(&mut operations, EditOperation::Insertion, count);
                     result.gap_openings += 1;
@@ -1264,18 +1332,41 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
                     traceback_score -=
                         (matrix.gap_open() + count * matrix.gap_extend()) * gap_scale;
                 } else if vertical_state {
+                    let saved = (i, j, row, column);
                     let mut count = 0;
+                    let mut outside = false;
                     loop {
                         count += 1;
                         j -= 1;
                         if column == 0 || row + 1 >= band {
+                            outside = true;
                             break;
                         }
                         column -= 1;
                         row += 1;
-                        if j == 0 || trace[(column + 1) * band + row].open & hmask != 0 {
+                        if j == 0 {
+                            outside = true;
                             break;
                         }
+                        let next = trace[(column + 1) * band + row];
+                        if SEMI_GLOBAL && next.gap & (vmask | hmask) == 0 {
+                            outside = true;
+                            break;
+                        }
+                        if next.open & hmask != 0 {
+                            break;
+                        }
+                    }
+                    if super::simd_trace_narrow_portable::semi_global_boundary_gap::<SEMI_GLOBAL>(
+                        if outside { 0 } else { 1 },
+                        count,
+                        matrix.gap_extend() * gap_scale,
+                        traceback_score,
+                        end_score,
+                    ) {
+                        (i, j, row, column) = saved;
+                        boundary_gap = true;
+                        break;
                     }
                     push_operation_run(&mut operations, EditOperation::Deletion, count);
                     result.gap_openings += 1;
@@ -1311,11 +1402,14 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
                     column -= 1;
                 }
             }
-            // Stopping rule and failure handling: see traceback_needs_promotion.
-            if super::simd_trace_narrow_portable::traceback_needs_promotion::<SEMI_GLOBAL>(
-                traceback_score,
-                end_score,
-            ) {
+            // Stopping rule and failure handling: see traceback_needs_promotion
+            // and semi_global_boundary_gap.
+            if !boundary_gap
+                && super::simd_trace_narrow_portable::traceback_needs_promotion::<SEMI_GLOBAL>(
+                    traceback_score,
+                    end_score,
+                )
+            {
                 promote |= 1 << lane;
                 return SwResult::default();
             }

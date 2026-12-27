@@ -856,6 +856,20 @@ fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const ST
     part_masks[part_count] = lane_mask(part_begin);
     part_count += 1;
     part_bounds[part_count] = g.band;
+    // Semi-global: lanes inside their own band in each part (all ones),
+    // see `keep` below.
+    let mut part_in_band = [zero; 33];
+    if SEMI_GLOBAL {
+        for part in 0..part_count {
+            let mut lanes = [V::L::ZERO; 32];
+            for lane in 0..targets.len() {
+                if part_bounds[part] >= g.band_offset[lane] {
+                    lanes[lane] = V::L::wrap(-1);
+                }
+            }
+            part_in_band[part] = V::load(&lanes);
+        }
+    }
 
     let score_row = &mut score_row[..g.band];
     let hgap_row = &mut hgap_row[..g.band + 1];
@@ -863,21 +877,31 @@ fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const ST
     let mut best_col = [0usize; 32];
     let mut best_row = [0i32; 32];
     for column in 0..g.columns {
-        // Upstream `TargetIterator` (banded_swipe.h): a lane whose subject
-        // has not started yet (pos < 0) stays active with the SUPER_HARD_MASK
-        // letter, i.e. only its substitution row differs and nothing is added
-        // to the gap terms; a lane whose subject has ended leaves `active`
-        // and no longer updates its best score.  The only mask added to the
-        // cells is the STRICT_BAND part mask (R8-RR-1).
+        // Local mode mirrors upstream `TargetIterator` (banded_swipe.h): a
+        // lane whose subject has not started yet (pos < 0) stays active with
+        // the SUPER_HARD_MASK letter, i.e. only its substitution row differs
+        // and nothing is added to the gap terms; a lane whose subject has
+        // ended leaves `active` and no longer updates its best score.  The
+        // only mask added to the cells is the STRICT_BAND part mask
+        // (R8-RR-1); the zero floor makes this identical to a lone target.
+        //
+        // Semi-global mode has no floor, so upstream's pre-start columns and
+        // the masked rows below a lane's band leak into its cells and its
+        // score depends on the other targets of the batch (UPSTREAM_BUGS.md).
+        // Here every cell of a lane outside its subject or its own band is
+        // held at zero (score, horizontal and vertical gap), which is exactly
+        // the boundary a target alone in the batch sees (round 9 decision).
         let mut subject = [SUPER_HARD_MASK as u8; 32];
         let mut live = [false; 32];
+        let mut started = [V::L::ZERO; 32];
         for lane in 0..targets.len() {
             let pos = g.subject_start[lane] + column as i32;
             if pos < targets[lane].subject.len() as i32 {
                 if pos >= 0 {
                     subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as u8;
+                    started[lane] = V::L::wrap(-1);
                 }
-                live[lane] = true;
+                live[lane] = !SEMI_GLOBAL || pos >= 0;
             }
         }
         let moving_i0 = g.i0 + column as i32;
@@ -900,6 +924,7 @@ fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const ST
         let initial_row = V::L::wrap(delta.widen() + active_begin as i32);
         let mut row_counter = V::splat(initial_row);
         let mut row_max = zero;
+        let started = V::load(&started);
         for part in 0..part_count {
             let row_begin = part_bounds[part].max(active_begin);
             let row_end = part_bounds[part + 1].min(active_end);
@@ -907,7 +932,13 @@ fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const ST
                 continue;
             }
             let cell_add = part_masks[part];
+            // Semi-global: all ones for lanes whose subject is running and
+            // whose own band covers this part; zero (delta) elsewhere.
+            let keep = part_in_band[part].and(started);
             vertical = vertical.adds(cell_add);
+            if SEMI_GLOBAL {
+                vertical = vertical.and(keep);
+            }
             let q = &query[(moving_i0 + row_begin as i32) as usize
                 ..(moving_i0 + row_end as i32) as usize];
             let c: &[i8] = if HAS_CBS {
@@ -926,13 +957,20 @@ fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const ST
                 }
                 let diagonal = scores[k].adds(substitution);
                 let horizontal = hgaps[k + 1].adds(cell_add);
-                let score = diagonal.max(horizontal).max(vertical);
+                let mut score = diagonal.max(horizontal).max(vertical);
+                if SEMI_GLOBAL {
+                    score = score.and(keep);
+                }
                 col_best = col_best.max(score);
                 row_max = V::select_eq(row_max, row_counter, col_best, score);
                 row_counter = row_counter.adds(one);
                 let opened = score.subs(go);
-                let next_horizontal = horizontal.subs(ge).max(opened);
+                let mut next_horizontal = horizontal.subs(ge).max(opened);
                 vertical = vertical.subs(ge).max(opened);
+                if SEMI_GLOBAL {
+                    next_horizontal = next_horizontal.and(keep);
+                    vertical = vertical.and(keep);
+                }
                 scores[k] = score;
                 hgaps[k] = next_horizontal;
             }

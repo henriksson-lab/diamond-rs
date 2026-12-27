@@ -122,7 +122,14 @@ pub fn endpoint_batch_avx2_i8(
         .map(|target| target.d_end - target.d_begin)
         .max()
         .unwrap_or(0);
-    assert!(band <= max_band, "Band size exceeds row counter maximum.");
+    if band > max_band {
+        // Upstream throws "Band size exceeds row counter maximum."
+        // (`banded_swipe.h:208`): `bin()` picks this tier for bands below
+        // the unsigned limit, but a semi-global lane (no score shift) only
+        // counts up to the signed maximum. Promote the batch to the next
+        // score width instead (SP-1; UPSTREAM_BUGS.md).
+        return Some(EndpointBatch::all_overflow(targets.len()));
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -207,7 +214,14 @@ pub fn endpoint_batch_avx2_i16(
         .map(|target| target.d_end - target.d_begin)
         .max()
         .unwrap_or(0);
-    assert!(band <= max_band, "Band size exceeds row counter maximum.");
+    if band > max_band {
+        // Upstream throws "Band size exceeds row counter maximum."
+        // (`banded_swipe.h:208`): `bin()` picks this tier for bands below
+        // the unsigned limit, but a semi-global lane (no score shift) only
+        // counts up to the signed maximum. Promote the batch to the next
+        // score width instead (SP-1; UPSTREAM_BUGS.md).
+        return Some(EndpointBatch::all_overflow(targets.len()));
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -1098,26 +1112,45 @@ unsafe fn endpoint_i8_impl<
     part_masks[part_count] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
     part_count += 1;
     part_bounds[part_count] = g.band;
+    // Semi-global: all-ones lanes inside their own band in each part.
+    let mut part_in_band = [arch::_mm256_setzero_si256(); 33];
+    if SEMI_GLOBAL {
+        for part in 0..part_count {
+            let mut lanes = [0i8; LANES];
+            for lane in 0..targets.len() {
+                if part_bounds[part] >= g.band_offset[lane] {
+                    lanes[lane] = -1;
+                }
+            }
+            part_in_band[part] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
+        }
+    }
 
     let mut best = [delta; LANES];
     let mut best_col = [0usize; LANES];
     let mut best_row = [0i32; LANES];
     for column in 0..g.columns {
-        // Upstream `TargetIterator`: before its subject starts a lane is
-        // active with the SUPER_HARD_MASK letter (substitution row only);
-        // after it ends the lane stops updating its best score. Only the
-        // STRICT_BAND part mask is added to the cells (R8-RR-1).
+        // Local mode: upstream `TargetIterator`: before its subject starts a
+        // lane is active with the SUPER_HARD_MASK letter (substitution row
+        // only); after it ends the lane stops updating its best score. Only
+        // the STRICT_BAND part mask is added to the cells (R8-RR-1).
+        // Semi-global mode holds every cell of a lane outside its subject or
+        // its own band at zero, the boundary of a lone target (round 9; see
+        // `simd_endpoint_pair::banded_impl`).
         let mut subject = [SUPER_HARD_MASK as i8; LANES];
         let mut live = [false; LANES];
+        let mut started = [0i8; LANES];
         for lane in 0..targets.len() {
             let pos = g.subject_start[lane] + column as i32;
             if pos < targets[lane].subject.len() as i32 {
                 if pos >= 0 {
                     subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as i8;
+                    started[lane] = -1;
                 }
-                live[lane] = true;
+                live[lane] = !SEMI_GLOBAL || pos >= 0;
             }
         }
+        let started = arch::_mm256_loadu_si256(started.as_ptr().cast());
         let profile = if STANDARD_ONLY {
             standard_profile_i8(matrix.matrix8_low(), matrix.matrix8_high(), &subject)
         } else {
@@ -1162,7 +1195,11 @@ unsafe fn endpoint_i8_impl<
                 continue;
             }
             let cell_add = part_masks[part];
+            let keep = arch::_mm256_and_si256(part_in_band[part], started);
             vertical = arch::_mm256_adds_epi8(vertical, cell_add);
+            if SEMI_GLOBAL {
+                vertical = arch::_mm256_and_si256(vertical, keep);
+            }
             for row in row_begin..row_end {
                 let qpos = (moving_i0 + row as i32) as usize;
                 let mut substitution = *profile.get_unchecked((query[qpos] & LETTER_MASK) as usize);
@@ -1180,6 +1217,9 @@ unsafe fn endpoint_i8_impl<
                     arch::_mm256_adds_epi8(*scratch.hgap8.get_unchecked(row + 1), cell_add);
                 let mut score = arch::_mm256_max_epi8(diagonal, horizontal);
                 score = arch::_mm256_max_epi8(score, vertical);
+                if SEMI_GLOBAL {
+                    score = arch::_mm256_and_si256(score, keep);
+                }
                 col_best = arch::_mm256_max_epi8(col_best, score);
                 row_max = arch::_mm256_blendv_epi8(
                     row_max,
@@ -1188,9 +1228,13 @@ unsafe fn endpoint_i8_impl<
                 );
                 row_counter = arch::_mm256_adds_epi8(row_counter, arch::_mm256_set1_epi8(1));
                 let opened = arch::_mm256_subs_epi8(score, go);
-                let next_horizontal =
+                let mut next_horizontal =
                     arch::_mm256_max_epi8(arch::_mm256_subs_epi8(horizontal, ge), opened);
                 vertical = arch::_mm256_max_epi8(arch::_mm256_subs_epi8(vertical, ge), opened);
+                if SEMI_GLOBAL {
+                    next_horizontal = arch::_mm256_and_si256(next_horizontal, keep);
+                    vertical = arch::_mm256_and_si256(vertical, keep);
+                }
                 *scratch.score8.get_unchecked_mut(row) = score;
                 *scratch.hgap8.get_unchecked_mut(row) = next_horizontal;
             }
@@ -1306,25 +1350,44 @@ unsafe fn endpoint_i16_impl<
     part_masks[part_count] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
     part_count += 1;
     part_bounds[part_count] = g.band;
+    // Semi-global: all-ones lanes inside their own band in each part.
+    let mut part_in_band = [arch::_mm256_setzero_si256(); 17];
+    if SEMI_GLOBAL {
+        for part in 0..part_count {
+            let mut lanes = [0i16; LANES];
+            for lane in 0..targets.len() {
+                if part_bounds[part] >= g.band_offset[lane] {
+                    lanes[lane] = -1;
+                }
+            }
+            part_in_band[part] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
+        }
+    }
     let mut best = [delta; LANES];
     let mut best_col = [0usize; LANES];
     let mut best_row = [0i32; LANES];
     for column in 0..g.columns {
-        // Upstream `TargetIterator`: before its subject starts a lane is
-        // active with the SUPER_HARD_MASK letter (substitution row only);
-        // after it ends the lane stops updating its best score. Only the
-        // STRICT_BAND part mask is added to the cells (R8-RR-1).
+        // Local mode: upstream `TargetIterator`: before its subject starts a
+        // lane is active with the SUPER_HARD_MASK letter (substitution row
+        // only); after it ends the lane stops updating its best score. Only
+        // the STRICT_BAND part mask is added to the cells (R8-RR-1).
+        // Semi-global mode holds every cell of a lane outside its subject or
+        // its own band at zero, the boundary of a lone target (round 9; see
+        // `simd_endpoint_pair::banded_impl`).
         let mut subject = [SUPER_HARD_MASK as i16; LANES];
         let mut live = [false; LANES];
+        let mut started = [0i16; LANES];
         for lane in 0..targets.len() {
             let pos = g.subject_start[lane] + column as i32;
             if pos < targets[lane].subject.len() as i32 {
                 if pos >= 0 {
                     subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as i16;
+                    started[lane] = -1;
                 }
-                live[lane] = true;
+                live[lane] = !SEMI_GLOBAL || pos >= 0;
             }
         }
+        let started = arch::_mm256_loadu_si256(started.as_ptr().cast());
         let profile = if STANDARD_ONLY {
             standard_profile_i16(
                 matrix.matrix8u_low(),
@@ -1371,7 +1434,11 @@ unsafe fn endpoint_i16_impl<
                 continue;
             }
             let cell_add = part_masks[part];
+            let keep = arch::_mm256_and_si256(part_in_band[part], started);
             vertical = arch::_mm256_adds_epi16(vertical, cell_add);
+            if SEMI_GLOBAL {
+                vertical = arch::_mm256_and_si256(vertical, keep);
+            }
             for row in row_begin..row_end {
                 let qpos = (moving_i0 + row as i32) as usize;
                 let mut substitution = *profile.get_unchecked((query[qpos] & LETTER_MASK) as usize);
@@ -1389,6 +1456,9 @@ unsafe fn endpoint_i16_impl<
                     arch::_mm256_adds_epi16(*scratch.hgap16.get_unchecked(row + 1), cell_add);
                 let mut score = arch::_mm256_max_epi16(diagonal, horizontal);
                 score = arch::_mm256_max_epi16(score, vertical);
+                if SEMI_GLOBAL {
+                    score = arch::_mm256_and_si256(score, keep);
+                }
                 col_best = arch::_mm256_max_epi16(col_best, score);
                 row_max = arch::_mm256_blendv_epi8(
                     row_max,
@@ -1397,9 +1467,13 @@ unsafe fn endpoint_i16_impl<
                 );
                 row_counter = arch::_mm256_adds_epi16(row_counter, arch::_mm256_set1_epi16(1));
                 let opened = arch::_mm256_subs_epi16(score, go);
-                let next_horizontal =
+                let mut next_horizontal =
                     arch::_mm256_max_epi16(arch::_mm256_subs_epi16(horizontal, ge), opened);
                 vertical = arch::_mm256_max_epi16(arch::_mm256_subs_epi16(vertical, ge), opened);
+                if SEMI_GLOBAL {
+                    next_horizontal = arch::_mm256_and_si256(next_horizontal, keep);
+                    vertical = arch::_mm256_and_si256(vertical, keep);
+                }
                 *scratch.score16.get_unchecked_mut(row) = score;
                 *scratch.hgap16.get_unchecked_mut(row) = next_horizontal;
             }
@@ -2438,6 +2512,11 @@ mod tests {
     /// the SUPER_HARD_MASK letter and gets no extra gap penalty; after its
     /// subject ends it no longer updates its best score; the part mask is
     /// added to vgap (once per part), hgap and the substitution.
+    ///
+    /// Semi-global (round 9): every cell of a lane outside its subject or
+    /// below its own band is held at zero (score and both gaps), and only
+    /// columns inside its subject update its best score, so the lane scores
+    /// as if it were alone in the batch.
     fn banded_model(
         query: &[Letter],
         targets: &[TraceTarget<'_>],
@@ -2480,7 +2559,8 @@ mod tests {
                 let (mut best, mut best_col, mut best_row) = (delta, 0usize, 0i32);
                 for column in 0..g.columns {
                     let pos = g.subject_start[lane] + column as i32;
-                    let active = pos < target.subject.len() as i32;
+                    let active = pos < target.subject.len() as i32 && (!semi_global || pos >= 0);
+                    let started = pos >= 0 && pos < target.subject.len() as i32;
                     let letter = if pos >= 0 && active {
                         (target.subject[pos as usize] & LETTER_MASK) as usize
                     } else {
@@ -2505,7 +2585,11 @@ mod tests {
                             continue;
                         }
                         let mask = if part_begin >= g.band_offset[lane] { 0 } else { low };
+                        let hold_zero = semi_global && (!started || mask != 0);
                         vertical = sat(vertical + mask);
+                        if hold_zero {
+                            vertical = 0;
+                        }
                         for row in row_begin..row_end {
                             let q = (moving_i0 + row as i32) as usize;
                             let ql = (query[q] & LETTER_MASK) as usize;
@@ -2521,7 +2605,10 @@ mod tests {
                             }
                             let diagonal = sat(score_row[row] + substitution);
                             let horizontal = sat(hgap_row[row + 1] + mask);
-                            let score = diagonal.max(horizontal).max(vertical);
+                            let mut score = diagonal.max(horizontal).max(vertical);
+                            if hold_zero {
+                                score = 0;
+                            }
                             col_best = col_best.max(score);
                             if col_best == score {
                                 row_max = row_counter;
@@ -2530,6 +2617,10 @@ mod tests {
                             let opened = sat(score - go);
                             hgap_row[row] = sat(horizontal - ge).max(opened);
                             vertical = sat(vertical - ge).max(opened);
+                            if hold_zero {
+                                hgap_row[row] = 0;
+                                vertical = 0;
+                            }
                             score_row[row] = score;
                         }
                     }
@@ -2689,10 +2780,11 @@ mod tests {
     /// with targets whose diagonals end earlier (its lane then runs columns
     /// before its subject starts), for every kernel.  The target's best
     /// alignment starts at its first subject letter on the lowest diagonal
-    /// of its band, a start the pre-start columns must leave open (upstream
-    /// keeps the band's bottom cells at zero there; the regression put them
-    /// at the lane minimum).  Without CBS the pre-start cells are never
-    /// positive, so the batch cannot score higher either.
+    /// of its band, a start the pre-start columns must leave open (the
+    /// regression put the band's bottom cells at the lane minimum there).
+    /// Since round 9 every cell before the subject start is held at zero
+    /// (see `semi_global_kernels_score_targets_as_if_alone_and_agree` in
+    /// swipe.rs for the general alone-vs-batch property).
     #[test]
     fn semi_global_target_scores_the_same_alone_and_in_a_batch() {
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();

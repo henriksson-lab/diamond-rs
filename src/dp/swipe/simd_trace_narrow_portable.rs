@@ -1151,6 +1151,31 @@ pub(crate) fn traceback_needs_promotion<const SEMI_GLOBAL: bool>(
     panic!("Traceback error.");
 }
 
+/// Semi-global leading gap (round 9). The DP gives the cells on the edges of
+/// the computed region a zero gap boundary: the first row of every column
+/// and the first row of a lane's own band start with a zero vertical gap,
+/// the top row of the band and the first column with a zero horizontal gap.
+/// A path can therefore begin with a gap that runs out of the region without
+/// ever being opened: its `n` letters cost `(n - 1) * gap_extend` and no
+/// opening. The traceback walk recognises it when the gap reaches a cell
+/// outside the region (`flags_after == 0`: matrix edge, outside the band,
+/// below the lane's band or before its subject) and the score walked so far
+/// matches that cost; the alignment then starts after the gap (it is not
+/// part of the transcript) and the end score is kept. Upstream counts the
+/// gap as opened and stops with "Traceback error."; before round 9 the port
+/// promoted such lanes to the 32-bit tier, which is always local and so
+/// reported a local alignment with a different score.
+#[inline]
+pub(crate) fn semi_global_boundary_gap<const SEMI_GLOBAL: bool>(
+    flags_after: u8,
+    n: i32,
+    gap_extend: i32,
+    traceback_score: i32,
+    end_score: i32,
+) -> bool {
+    SEMI_GLOBAL && flags_after == 0 && traceback_score == end_score + (n - 1) * gap_extend
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     query: &[Letter],
@@ -1186,6 +1211,7 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
             let gap_open = matrix.gap_open() * scale;
             let gap_extend = matrix.gap_extend() * scale;
             let mut traceback_score = 0i32;
+            let mut boundary_gap = false;
             while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score != scores[lane]) {
                 let flags = at(i, j);
                 if !SEMI_GLOBAL && flags & ACTIVE == 0 {
@@ -1196,9 +1222,23 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
                     loop {
                         n += 1;
                         i -= 1;
-                        if i == 0 || at(i, j) & OPEN_V != 0 {
+                        if i == 0
+                            || at(i, j) & OPEN_V != 0
+                            || (SEMI_GLOBAL && at(i, j) == 0)
+                        {
                             break;
                         }
+                    }
+                    if semi_global_boundary_gap::<SEMI_GLOBAL>(
+                        at(i, j),
+                        n,
+                        gap_extend,
+                        traceback_score,
+                        scores[lane],
+                    ) {
+                        i += n as usize;
+                        boundary_gap = true;
+                        break;
                     }
                     operations.push((EditOperation::Insertion, n));
                     out.gap_openings += 1;
@@ -1210,9 +1250,23 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
                     loop {
                         n += 1;
                         j -= 1;
-                        if j == 0 || at(i, j) & OPEN_H != 0 {
+                        if j == 0
+                            || at(i, j) & OPEN_H != 0
+                            || (SEMI_GLOBAL && at(i, j) == 0)
+                        {
                             break;
                         }
+                    }
+                    if semi_global_boundary_gap::<SEMI_GLOBAL>(
+                        at(i, j),
+                        n,
+                        gap_extend,
+                        traceback_score,
+                        scores[lane],
+                    ) {
+                        j += n as usize;
+                        boundary_gap = true;
+                        break;
                     }
                     operations.push((EditOperation::Deletion, n));
                     out.gap_openings += 1;
@@ -1244,7 +1298,9 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
                     j -= 1;
                 }
             }
-            if traceback_needs_promotion::<SEMI_GLOBAL>(traceback_score, scores[lane]) {
+            if !boundary_gap
+                && traceback_needs_promotion::<SEMI_GLOBAL>(traceback_score, scores[lane])
+            {
                 promote |= 1 << lane;
                 return SwResult::default();
             }
