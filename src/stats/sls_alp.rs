@@ -1415,7 +1415,9 @@ impl alp {
         while self.d_nalp < target_nalp {
             let k = self.d_seqi_len.min(self.d_seqj_len);
             while self.d_seqi_len.min(self.d_seqj_len) != k + 1 {
-                let mut rng = std::iter::from_fn(|| Some(crate::stats::pvalues::pvalues::ran3()));
+                // C++ draws every step from `alp_data::ran2` (the NJN
+                // generator), including the letters (`random_AA1/2`).
+                let mut rng = std::iter::from_fn(|| Some(alp_data::ran2_global()));
                 let success = self.one_step_of_importance_sampling_without_weight_calculation(
                     self.d_alp_data.d_dim1_tmp,
                     self.d_alp_data.d_dim2_tmp,

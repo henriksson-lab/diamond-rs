@@ -1362,48 +1362,28 @@ impl alp_sim {
         let b = is.d_lambda * 2.0;
         let n_partition = 30;
         let eps = 1e-10;
-        let h = (b - a) / n_partition as f64;
         let mut res = Vec::new();
-        let mut x2 = 0.0;
-        let mut intervals = Vec::new();
-        for i in 0..n_partition {
-            let x1 = if i == 0 {
-                let x1 = Self::function_for_lambda_calculation(a + i as f64 * h, &mut tmp_struct)?;
-                if x1.abs() < eps {
-                    res.push(a + i as f64 * h);
+        // C++ `alp_reg::find_tetta_general` (an inlined bisection with a
+        // different stopping rule and tie test moved the root by up to `eps`
+        // and with it the realization counts). The C++ function throws out of
+        // the search; the first error is propagated after it.
+        {
+            let state = std::cell::RefCell::new((&mut tmp_struct, None::<Error>));
+            let func = |x: f64| {
+                let mut guard = state.borrow_mut();
+                let (data, error) = &mut *guard;
+                match Self::function_for_lambda_calculation(x, data) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        f64::NAN
+                    }
                 }
-                x1
-            } else {
-                x2
             };
-            x2 = Self::function_for_lambda_calculation(a + (i + 1) as f64 * h, &mut tmp_struct)?;
-            if x2.abs() < eps {
-                res.push(a + (i + 1) as f64 * h);
+            alp_reg::find_tetta_general(func, a, b, n_partition, eps, &mut res)?;
+            if let Some(e) = state.into_inner().1 {
+                return Err(e);
             }
-            if x1 * x2 < 0.0 && x1.abs() >= eps && x2.abs() >= eps {
-                intervals.push(i);
-            }
-        }
-        for interval in intervals {
-            let mut left = a + interval as f64 * h;
-            let mut right = a + (interval + 1) as f64 * h;
-            let mut f_left = Self::function_for_lambda_calculation(left, &mut tmp_struct)?;
-            while (right - left).abs() > eps {
-                let mid = (left + right) / 2.0;
-                let f_mid = Self::function_for_lambda_calculation(mid, &mut tmp_struct)?;
-                if f_mid.abs() < eps {
-                    left = mid;
-                    right = mid;
-                    break;
-                }
-                if f_left * f_mid <= 0.0 {
-                    right = mid;
-                } else {
-                    left = mid;
-                    f_left = f_mid;
-                }
-            }
-            res.push((left + right) / 2.0);
         }
 
         *inside_simulation_flag_ = true;

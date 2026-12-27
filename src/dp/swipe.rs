@@ -65,6 +65,9 @@ mod simd_trace_narrow_portable;
 #[path = "swipe/simd_trace_portable.rs"]
 pub mod simd_trace_portable;
 
+#[path = "swipe/stat_full.rs"]
+mod stat_full;
+
 pub use swipe_wrapper::{
     DispatchCell, DispatchConfig, IdMaskKind, RowCounterKind, SwipeRuntimeConfig,
 };
@@ -1068,6 +1071,8 @@ struct DispatchScratch {
     score8_portable: simd_score8_portable::PortableScratch8,
     score16: simd_score::SimdScoreScratch,
     score16_portable: simd_score_portable::PortableSimdScoreScratch,
+    stat: stat_full::StatScratch,
+    stat_lanes: stat_full::LaneScratch,
 }
 
 thread_local! {
@@ -1924,6 +1929,10 @@ fn dispatch_swipe_with_scratch(
         return out;
     }
 
+    if let Some(out) = full_matrix_stat_swipe(subject_begin, overflow, p, bias, scratch) {
+        return out;
+    }
+
     if p.v != HspValues::NONE {
         let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2647,6 +2656,165 @@ pub fn swipe_set(subjects: &SequenceSet, p: &mut Params<'_>) -> Vec<Hsp> {
         out.extend(swipe(&targets, p));
     }
     out
+}
+
+/// Upstream's traceback-free full-matrix configurations (`SwipeConfig<false,
+/// VectorRowCounter, Cell, IdMask>` in `swipe_wrapper.cpp:dispatch_swipe`):
+/// bins `SCORE_BINS..BINS` of a FULL_MATRIX swipe whose HSP values need no
+/// transcript. Round 0 carries identities/length (`ForwardCell`) if those are
+/// requested, the reversed round 1 mismatches/gap openings (`BackwardCell`).
+/// Memory is O(query length) instead of a trace byte per cell and lane.
+///
+/// Returns `None` (caller keeps the traceback kernels) where the scalar
+/// recurrence is not known to reproduce the vector tier of this host
+/// (`scalar_lane_plan`), and for semi-global alignment.
+fn full_matrix_stat_swipe(
+    subject_begin: &[DpTarget],
+    overflow: &mut TargetVec,
+    p: &Params<'_>,
+    bias: &[i8],
+    scratch: &mut DispatchScratch,
+) -> Option<Vec<Hsp>> {
+    if p.v == HspValues::NONE
+        || p.swipe_bin < SCORE_BINS as i32
+        || !p.flags.any(Flags::FULL_MATRIX)
+        || p.flags.any(Flags::SEMI_GLOBAL)
+        || !p.v.only(NO_TRACEBACK)
+    {
+        return None;
+    }
+    let score_bin = p.swipe_bin as usize % SCORE_BINS;
+    let kind = if p.reverse_targets {
+        if p.v.any(HspValues::MISMATCHES | HspValues::GAP_OPENINGS) {
+            stat_full::StatKind::Backward
+        } else {
+            stat_full::StatKind::None
+        }
+    } else if p.v.any(HspValues::IDENT | HspValues::LENGTH) {
+        stat_full::StatKind::Forward
+    } else {
+        stat_full::StatKind::None
+    };
+    let mut plans = Vec::with_capacity(subject_begin.len());
+    for target in subject_begin {
+        if target.blank() || target.seq.is_empty() {
+            plans.push(None);
+            continue;
+        }
+        let trace_target = simd_trace::TraceTarget {
+            subject: target.seq.as_ref(),
+            d_begin: -(target.seq.len() as i32 - 1),
+            d_end: p.query.len() as i32,
+            matrix: target.matrix.as_deref(),
+            matrix_scale: target.matrix_scale(),
+        };
+        plans.push(Some(scalar_lane_plan(
+            p.query,
+            &trace_target,
+            p.score_matrix,
+            bias,
+            score_bin,
+            false,
+        )?));
+    }
+    let byte_table: [i32; 32 * 32] =
+        std::array::from_fn(|k| i32::from(p.score_matrix.matrix8()[k]));
+    // Saturation limits of the vector tier (local: offset by the type minimum).
+    let limit = [255, 65535, i32::MAX][score_bin];
+    let go = p.score_matrix.gap_open() + p.score_matrix.gap_extend();
+    let ge = p.score_matrix.gap_extend();
+    fn oriented(target: &DpTarget, reverse: bool) -> std::borrow::Cow<'_, [Letter]> {
+        if reverse {
+            std::borrow::Cow::Owned(target.seq.iter().rev().copied().collect())
+        } else {
+            std::borrow::Cow::Borrowed(target.seq.as_ref())
+        }
+    }
+    // Ordinary lanes share one table and run in the lane kernel; targets with
+    // their own (composition-adjusted) matrix run one at a time.
+    let mut results: Vec<Option<stat_full::StatResult>> = vec![None; subject_begin.len()];
+    let mut lane_jobs = Vec::new();
+    let mut lane_seqs = Vec::new();
+    let mut shared_table: Option<&[i32; 32 * 32]> = None;
+    for (index, (target, plan)) in subject_begin.iter().zip(&plans).enumerate() {
+        let table = match plan {
+            None | Some(ScalarLane::Overflow) => continue,
+            Some(ScalarLane::Run(ScalarTable::Byte)) => &byte_table,
+            Some(ScalarLane::Run(ScalarTable::Word)) => p.score_matrix.matrix32(),
+        };
+        if target.matrix.is_some() {
+            let scale = target.matrix_scale();
+            results[index] = Some(stat_full::stat_full_sw(
+                p.query,
+                &oriented(target, p.reverse_targets),
+                table,
+                go * scale,
+                ge * scale,
+                bias,
+                target.matrix.as_deref(),
+                kind,
+                &mut scratch.stat,
+            ));
+        } else {
+            debug_assert!(shared_table.is_none_or(|t| std::ptr::eq(t, table)));
+            shared_table = Some(table);
+            lane_jobs.push(index);
+            lane_seqs.push(oriented(target, p.reverse_targets));
+        }
+    }
+    if let Some(table) = shared_table {
+        let subjects: Vec<&[Letter]> = lane_seqs.iter().map(|s| s.as_ref()).collect();
+        let lane_results = stat_full::stat_full_sw_lanes(
+            p.query,
+            &subjects,
+            table,
+            go,
+            ge,
+            bias,
+            kind,
+            &mut scratch.stat_lanes,
+        );
+        for (index, r) in lane_jobs.into_iter().zip(lane_results) {
+            results[index] = Some(r);
+        }
+    }
+    let mut out = Vec::new();
+    for ((target, plan), r) in subject_begin.iter().zip(plans).zip(results) {
+        if matches!(plan, Some(ScalarLane::Overflow)) {
+            overflow.push_back(target.clone());
+            continue;
+        }
+        let Some(r) = r else { continue };
+        let stats_overflow = kind != stat_full::StatKind::None && (r.a >= limit || r.b >= limit);
+        if score_bin < 2 && (r.score >= limit || stats_overflow) {
+            overflow.push_back(target.clone());
+            continue;
+        }
+        let sw = SwResult {
+            score: r.score,
+            query_end: r.max_i + 1,
+            subject_end: r.max_j + 1,
+            ..Default::default()
+        };
+        let d_begin = -(target.seq.len() as i32 - 1);
+        let d_end = p.query.len() as i32;
+        if let Some(mut hsp) = endpoint_hsp(target, d_begin, d_end, sw, p) {
+            match kind {
+                stat_full::StatKind::None => {}
+                stat_full::StatKind::Forward => {
+                    hsp.identities = r.a;
+                    hsp.length = r.b;
+                }
+                stat_full::StatKind::Backward => {
+                    hsp.mismatches = r.a;
+                    hsp.gap_openings = r.b;
+                    hsp.gaps = hsp.length - hsp.identities - hsp.mismatches;
+                }
+            }
+            out.push(hsp);
+        }
+    }
+    Some(out)
 }
 
 /// Substitution table of a scalar single-target traceback.

@@ -735,6 +735,8 @@ impl alp_data {
             self.d_rand_flag = false;
         }
         self.d_random_seed = rand_;
+        // C++ seeds the NJN generator here; `ran2` draws from it.
+        crate::stats::alp_random::seed(rand_);
         self.d_number_of_AA_smatr = self.d_number_of_AA;
         self.d_sentinels_flag = false;
         self.d_memory_size_in_MB = 0.0;
@@ -1145,8 +1147,15 @@ impl alp_data {
         Ok(Tmin(tmp, dim_ - 1))
     }
 
+    /// C++ `alp_data::ran2`: `Njn::Uniform::variate<double>(0, 1)`, i.e. the
+    /// NJN generator seeded in `init_main_class_members`, not C `rand()`.
     pub fn ran2(&self) -> f64 {
-        crate::stats::pvalues::pvalues::ran3()
+        Self::ran2_global()
+    }
+
+    /// `ran2` without an `alp_data` borrow (the generator is global in C++).
+    pub fn ran2_global() -> f64 {
+        crate::stats::alp_uniform::variate::<f64>(0.0, 1.0)
     }
 
     pub fn random_long_element<T: Copy>(

@@ -143,7 +143,15 @@ pub struct TaxonomyNode<N = String> {
 pub struct TaxonomyTree {
     nodes: Vec<TaxonomyNode<Vec<u8>>>,
     parent_map: Vec<TaxId>, // index by taxid, value is parent taxid
+    // Index by taxid: position in `nodes` of the first node with that taxid
+    // (`NO_NODE` if none), and of the first such node with a non-empty name.
+    // Upstream keeps rank/name vectors indexed by taxid; a linear scan of
+    // `nodes` per lookup made the taxonomy output fields O(rows x taxa).
+    node_index: Vec<u32>,
+    named_index: Vec<u32>,
 }
+
+const NO_NODE: u32 = u32::MAX;
 
 impl TaxonomyTree {
     pub fn new() -> Self {
@@ -165,6 +173,17 @@ impl TaxonomyTree {
             self.parent_map.resize(taxid + 1, 0);
         }
         self.parent_map[taxid] = node.parent;
+        if taxid >= self.node_index.len() {
+            self.node_index.resize(taxid + 1, NO_NODE);
+            self.named_index.resize(taxid + 1, NO_NODE);
+        }
+        let pos = u32::try_from(self.nodes.len()).expect("too many taxonomy nodes");
+        if self.node_index[taxid] == NO_NODE {
+            self.node_index[taxid] = pos;
+        }
+        if self.named_index[taxid] == NO_NODE && !node.name.is_empty() {
+            self.named_index[taxid] = pos;
+        }
         self.nodes.push(node);
     }
 
@@ -252,18 +271,18 @@ impl TaxonomyTree {
         String::from_utf8(self.taxon_scientific_name_bytes(taxid))
     }
     pub fn taxon_scientific_name_bytes(&self, taxid: TaxId) -> Vec<u8> {
-        self.nodes
-            .iter()
-            .find(|node| node.taxid == taxid && !node.name.is_empty())
-            .map(|node| node.name.clone())
+        Self::lookup(&self.named_index, taxid)
+            .map(|pos| self.nodes[pos].name.clone())
             .unwrap_or_else(|| taxid.to_string().into_bytes())
     }
 
     pub fn rank(&self, taxid: TaxId) -> Option<&str> {
-        self.nodes
-            .iter()
-            .find(|node| node.taxid == taxid)
-            .map(|node| node.rank.as_str())
+        Self::lookup(&self.node_index, taxid).map(|pos| self.nodes[pos].rank.as_str())
+    }
+
+    fn lookup(index: &[u32], taxid: TaxId) -> Option<usize> {
+        let slot = *index.get(usize::try_from(taxid).ok()?)?;
+        (slot != NO_NODE).then_some(slot as usize)
     }
 
     /// Matches C++ `SequenceFile::rank_taxid(taxid, rank)`.

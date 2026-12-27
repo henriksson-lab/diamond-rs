@@ -150,6 +150,8 @@ accepts go behind the opt-in `validateinput` cargo feature.
   *Revisit:* restore the error for strict parity?
 - **ALP Lambda/K for custom matrices** differ slightly from upstream (likely
   FMA contraction in the upstream arm64 build); deterministic. Not changed.
+  *Round 4:* the 1% difference was a port bug (wrong random generator and
+  root finder, FZ-5); only ULP-level FMA differences remain.
 - **Asymmetric custom matrices:** Rust uses M[query][subject] everywhere;
   upstream SWIPE uses M[subject][query] but its ungapped stage M[query][subject]
   (self-inconsistent). Kept Rust's consistent orientation.
@@ -369,7 +371,81 @@ accepts go behind the opt-in `validateinput` cargo feature.
   so it is detected as a .dmnd and clustered; upstream (like the port
   before) always reads `-` as FASTA. Not compared further.
 
+### Fixed (performance pass)
+- **Taxonomy output fields were O(rows x taxa) (P2-3).** `TaxonomyTree::rank`
+  and `taxon_scientific_name_bytes` scanned every loaded node per lookup, and
+  lineage/rank fields call them once per lineage step and row. The tree now
+  keeps two `Vec<u32>` indexes by taxid next to `parent_map` (first node with
+  the taxid; first with a non-empty name), as upstream indexes its rank/name
+  vectors by taxid, so the lookups are O(1) with the same results. Memory:
+  8 bytes per taxid up to the largest loaded taxid (about 24 MB for the full
+  NCBI range; peak RSS on the test database unchanged at 190 MB). parity2/tax2
+  (77,341 rows, about 160k loaded taxa), `-p 2`: rank/lineage fields
+  36.2 s -> 1.06 s (upstream 0.63 s); `sscinames` 11.4 s -> 0.75 s (0.62 s);
+  blocked `-b 0.001 -c 1` 12.1 s -> 0.66 s (0.39 s). Output identical to the
+  previous build and to upstream, also for `-f 102`.
+- **`--max-hsps != 1` / `--swipe` memory and time (R4-2).** Root cause:
+  upstream aligns a full-matrix target whose DP exceeds `max_swipe_dp` (1e6
+  cells) and whose HSP values need no transcript (bins `SCORE_BINS..BINS`)
+  without a traceback matrix: the forward pass carries identities/length in
+  `ForwardCell`s, the reversed pass mismatches/gap openings in `BackwardCell`s
+  (`stat_cell.h`, `full_swipe.h` with `Matrix<Cell>`). The port ran its
+  traceback kernels there, which store one byte per cell and lane: 1.5 GB at
+  `--max-hsps 1`, 2-3 GB at 0/3 for a 6 kb query against a 15 kb subject.
+  On a memory-limited machine that alone explains the reported 1029 s.
+  The port now has those configurations (`dp/swipe/stat_full.rs`): the
+  scalar recurrence and a 4-lane NEON kernel (arrays elsewhere) with
+  upstream's asynchronous lane refill, O(query length) memory. The narrow
+  tiers are emulated in i32 with upstream's promotions: a target is promoted
+  when its score reaches 255/65535 or when the statistics of its best cell
+  reach the tier maximum (`overflow_stats`; the traceback path never promoted
+  on statistics). Targets whose narrow-tier rules are only known for the portable
+  kernel (`scalar_lane_plan` returns None: AVX2 hosts, semi-global mode) keep
+  the traceback kernels. Unit tests check the lane kernel against the scalar
+  one and hand-computed statistics.
+  Numbers (round3-review qrest vs e1, `--swipe --matrix PAM30 --evalue 1000
+  -p 2`; old -> new, patched upstream in brackets): `--max-hsps 1` 6.2 s /
+  1.57 GB -> 4.7 s / 57 MB [2.1 s / 43 MB]; `--max-hsps 3` 18.8 s / 2.05 GB
+  -> 11.5 s / 71 MB [8.2 s / 44 MB]; `--max-hsps 0` 252 s / 2.89 GB ->
+  204 s / 67 MB [195 s / 45 MB]. Unpatched upstream takes 3-4 s at 3/0 only
+  because its alt_hsp bug drops HSPs (976/986 lines instead of 1276/2744).
+  Output is byte-identical to patched upstream (1, 3, 0) and to the previous
+  build there. Comparison suite (35 runs: blastp/blastx, `--swipe`, `--ext
+  full`, alt-HSP rounds at `--max-hsps` 0/2/3, BLOSUM62/PAM30/BLOSUM45,
+  comp-based-stats 0-4, coverage/identity filters, -f 0/6 with
+  IDENT/LENGTH/MISMATCHES/GAPS fields): all 32 runs where patched upstream
+  succeeds are byte-identical to it; 34 are identical to the previous build.
+  The exception, `--swipe --subject-cover 30 --max-hsps 2`, now has 3 more
+  rows, the same as upstream (the previous build's traceback path dropped
+  them; the cause was not traced further). (cbs 2-4 with `--max-hsps 3`: upstream fails "Traceback with
+  adjusted matrix not supported", unchanged.) SIGTERM: the port has no
+  SIGTERM handler or signal mask; `timeout 10` ends both the old and new
+  build after 10.0 s (rc 124), so the 1029 s run was not ignoring the signal
+  (most likely the machine was swapping the 2-3 GB process).
+- **ALP (custom matrix Lambda/K) followed a different random stream (FZ-5).**
+  Two port bugs, found by tracing the port against upstream's ALP built as a
+  harness: (1) `alp_data::ran2` returned C `rand()` (pvalues `ran3`) and the
+  NJN generator was never seeded; upstream's `ran2` is
+  `Njn::Uniform::variate<double>(0,1)`, seeded with the ALP seed in
+  `init_main_class_members`, and `simulate_next_alp` also drew its
+  importance-sampling steps from `ran3`. (2) `calculate_lambda` inlined a
+  bisection with a different stopping rule (`width > eps` instead of
+  `half-width > eps`) and tie test instead of calling
+  `alp_reg::find_tetta_general`, moving the root by up to 1e-10, which feeds
+  the realization-count decisions. With a different stream the simulation
+  took a much longer branch for the one-cell-off BLOSUM62 matrix (2.4 GB,
+  14 s). Both now follow upstream, and the final parameters
+  are equal to upstream's built without FMA contraction (lambda bit-identical;
+  K and a/alpha/sigma within a few ULP of the FMA-contracted upstream binary,
+  e.g. K 0.0477969337287748805 vs 0.047796933728774887). asym.txt:
+  2445 MB / 14.0 s -> 115 MB / 0.4 s (upstream 90 MB); printed Lambda/K and
+  the search output equal upstream for seeds/mat.txt, asym, sym_EF, asym_AR
+  and asym_WW at `--comp-based-stats 0` and 1 (Lambda/K were off by up to 1%
+  before, so custom-matrix e-values change toward upstream). Upstream's ALP
+  also decides some realization counts from wall-clock time; on a much slower
+  machine both can take another branch.
+
 ### Open
-- P2-3 (taxonomy output fields O(rows x taxa)), R4-2 (`--max-hsps != 1`
-  cost) and FZ-5 (ALP memory with near-BLOSUM62 custom matrices) are
-  performance findings handled separately.
+- R4-2 on x86_64 AVX2 hosts: the narrow full-matrix tiers there still use
+  the traceback kernels (memory O(cells)) because the scalar emulation of the
+  AVX2 narrow-tier rules is not verified; the i32 tier uses the new path.
