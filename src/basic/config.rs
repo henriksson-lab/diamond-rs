@@ -286,9 +286,8 @@ impl Config {
         Ok(())
     }
     pub fn single_query_file<'a>(&self, i: &'a ConfigInput) -> &'a str {
-        self.single_query_path(i)
-            .to_str()
-            .expect("Non-UTF-8 query path; use single_query_path")
+        // Legacy UTF-8 view only (EP-7): file operations use single_query_path.
+        self.single_query_path(i).to_str().unwrap_or_default()
     }
     pub fn single_query_path<'a>(&self, i: &'a ConfigInput) -> &'a Path {
         i.query_file

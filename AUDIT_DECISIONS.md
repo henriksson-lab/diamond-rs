@@ -76,7 +76,8 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - **External clustering volume lists** must be contiguous from OID 0 with
   ranges matching record counts.
 - Hit-buffer spill files: `create_new` + nonce in the name; still deleted only
-  on drop (not unlinked-while-open like the source). *Revisit.*
+  on drop (not unlinked-while-open like the source). *Resolved in round 8
+  (EP-1):* they are now unlinked at creation, as upstream.
 
 ### validateinput feature (opt-in)
 - FASTQ quality length must equal sequence length (source never checks).
@@ -930,8 +931,123 @@ accepts go behind the opt-in `validateinput` cargo feature.
   identical output. They run through the scalar path on both
   architectures. Upstream x86 segfaults on these inputs. Not investigated
   further here.
-- **Upstream prints nothing for the x10 custom matrix** (`--gapopen 110
-  --gapextend 10`) with `--ext full` or `--global-ranking` (both upstream
-  arm64 and x86; rc 0, 0 rows). The port prints 299 rows, identical on
-  both architectures. Not yet investigated or documented in
+- ~~**Upstream prints nothing for the x10 custom matrix**~~ (`--gapopen 110
+  --gapextend 10`) with `--ext full` or `--global-ranking`. *Closed in
+  round 8:* the port is right. This is the documented upstream bug
+  "Stage-2 ungapped filter: saturated byte scores can never pass a cutoff
+  >= 255" (UPSTREAM_BUGS.md, audit round 2 list). It is not specific to
+  `--ext full`/`--global-ranking`: upstream prints 0 rows in default mode
+  too. With `--ungapped-evalue 1e8 --short-query-ungapped-bitscore 8`
+  (cutoffs < 255) upstream and the port are byte-identical (299 rows).
+
+## Round 8 (2026-12-27)
+
+### Fixed
+- **R8-RR-1 (High, port regression): `--ext global` score-only scores
+  depended on the batch.** The banded score-only kernels (AVX2
+  `endpoint_i8/i16_impl`, the NEON/SSE4.1 `simd_endpoint_pair.rs` kernel)
+  added a "live" gap mask to the gap terms of a lane whose subject had not
+  started yet in the current column. Upstream's TargetIterator
+  (`banded_swipe.h`) keeps such a lane active with the SUPER_HARD_MASK
+  letter, so it gets only that letter's substitution, and the
+  STRICT_BAND part masks; nothing else. In local mode the extra penalty
+  was absorbed by the zero floor, so only semi-global mode (no floor)
+  changed: a target whose band starts later than the others in its batch
+  lost points (repro t0_3: 701 in a batch, 707 alone/traceback/upstream).
+  Fix: the pre-start columns now look up SUPER_HARD_MASK (letter 25) and
+  only the part masks are added, exactly as upstream; ended lanes still
+  stop updating their best score. The 32-bit tier is always local
+  (floor 0) and was already right.
+  - A portable (non-SIMD) instance of the pair kernel (`P8`/`P16`) is now
+    the fallback when neither AVX2 nor the pair SIMD backend is available,
+    instead of the scalar per-target model (which had no batch semantics).
+  - Tests: `simd_endpoint.rs`
+    `banded_kernels_match_batched_upstream_model_with_delayed_lanes` (all
+    kernels vs a scalar model of upstream's batched semantics, local and
+    semi-global, with/without cbs, >500 delayed lanes) and
+    `semi_global_target_scores_the_same_alone_and_in_a_batch` (fails with
+    the old code); CLI `tests/native_round8_cli.rs`
+    (score-only == traceback, alone == batch, t0_3 = 707, t0_5 = 460).
+  - Verification: Rust arm64/x86 and upstream arm64/x86 give 707/460 on
+    the repro. On round6 `q.faa` vs `db.dmnd --ext global` Rust vs upstream
+    went from 56 differing rows to 3 (see the decision below); local modes
+    (default, `--swipe`, `--ext full`, `--global-ranking`, sensitive,
+    `--comp-based-stats 4`) stay byte-identical to upstream.
+- **EP-1: named temp files were left behind on SIGINT/SIGTERM/SIGPIPE or
+  any `process::exit` path.** Upstream unlinks every TempFile right after
+  mkstemp. New `util/io/scratch_file.rs` (`ScratchFile`: mkstemp, unlink,
+  positional reads through the descriptor). Converted: the hit-buffer bins
+  (`search/hit_buffer.rs`, loader threads get `try_clone`d handles), the
+  `cluster -M` spill files (`cluster_cmd.rs`), the join intermediate files
+  (`search_blocks.rs` `IntermediateFile`), and the FASTA reference cache
+  (only for compressed/stream input now, see EP-2). `--no-unlink` keeps the
+  names as before. The one file that must be reopened by name, the stream
+  copy of `-d -` for cluster/linclust/deepclust/realign/recluster/reassign
+  (the database layer reopens it), is registered in a small async-signal-
+  safe registry: an `atexit` hook and SIGINT/SIGTERM/SIGHUP/SIGPIPE
+  handlers unlink the registered paths and re-raise the signal. The C-ABI
+  handlers live in the binary's reviewed `source_signals.rs` (the library
+  installs nothing; `main.rs` passes the installer), are installed lazily
+  on the first registration, and only where the inherited disposition is
+  SIG_DFL (an ignored SIGPIPE stays ignored). Verified with the auditor's
+  `i/n/o/h/j/r` scripts: Rust leaves nothing, as upstream; normal runs
+  (`c.sh`) leave nothing and give the same outputs as before.
+- **EP-2: a FASTA `-d` was copied in full into the tmp dir.** For a
+  regular, uncompressed FASTA/FASTQ file the reference now keeps record
+  byte ranges into the original file (counted by a `BufRead` adapter
+  during the one scan) and re-parses one record from its range on access
+  (`data/fasta.rs` `for_each_prepared_sequence_reader_bytes_with_ranges`,
+  `parse_sequence_record_bytes`; `commands/fasta_reference.rs` `Store::
+  Direct`). Compressed and stream inputs still use the (now unlinked)
+  cache. No tmp file during the run; max RSS 44 MB vs upstream 56 MB on
+  big.faa; outputs byte-identical to upstream for plain, multi-block
+  (`-b 0.1 -c 1`), CRLF/blank-line, gz FASTA databases and full_sseq/
+  stitle fields; the auditor's `ulimit -f 300` case now succeeds.
+- **EP-3: `-o` equal to an input was truncated before it was read.** The
+  dispatcher now refuses, before anything is opened, an `-o` that is the
+  same existing file (device + inode, so hard links and `./x` count) as
+  `-d` (also `-d` + `.dmnd`) for blastp/blastx/getseq and the clustering
+  workflows (cluster, linclust, deepclust, realign, recluster, reassign,
+  greedy-vertex-cover; also `--clusters`), or as `--daa` for view: "The
+  output file X is the same file as the input file Y." `-q` is not
+  checked: queries are read before the output is opened, and both
+  upstream and the port handle `-q x -o x`. makedb writes `<d>.dmnd`, so it
+  is not affected.
+  - *Decision:* upstream completes `cluster -d x -o x` because its single
+    superblock path happens to load the input before `open_out_tsv`; with
+    several superblocks or a re-read it would destroy the input as well, and
+    for blastp `-d` and view `--daa` upstream fails after truncating. The
+    port refuses in all these cases rather than depending on load order.
+- **EP-7: non-UTF-8 paths could reach `expect("Non-UTF8 OS path")`.** The
+  legacy `file_name()` accessors (`file_source`, `file_sink`,
+  `output_file`, `input_file`, `serializer`, `util/io/file.rs`,
+  `tsv/file.rs`, `blastdb`, `config::single_query_file`, cluster
+  `database_name`) no longer panic: borrowed views return `""` and owned
+  ones are lossy. All file operations already use `file_path()`. The
+  production caller named in the finding (`search_blocks.rs` `query_owner`)
+  already passed a `Path` (`dmnd::DatabaseFile::file_name` returns
+  `&Path`), so it never panicked; the remaining `to_str().unwrap()` sites
+  are in tests.
+- **`--target-indexed` without `<db>.seed_idx`** now says "Error opening
+  file <db>.dmnd.seed_idx" instead of a bare "No such file or directory"
+  (upstream hangs).
+
+### Decisions
+- **Semi-global score-only stays batch-dependent exactly like upstream.**
+  After R8-RR-1 the kernels mirror upstream, including its quirks: the cbs
+  bonus is added to SUPER_HARD_MASK substitutions in a late lane's
+  pre-start columns, and its left-edge boundary values come from the
+  shared column scan instead of a fresh start. So the score can depend on
+  which targets share the batch and on the lane count (upstream: q1_0/t1_4
+  678 alone vs 675 in a batch of two). The port keeps the AVX2 lane counts
+  (32/16) on every host (C-2), so the remaining 3 of 299 rows vs upstream
+  arm64 (NEON 16/8 lanes) are this effect: with 16/8 lanes the port was
+  byte-identical, and with `--comp-based-stats 0`/`4` there is no
+  difference. Rust x86 equals Rust arm64. *Revisit:* making semi-global
+  scores batch-independent would change about 10% of `--ext global` rows vs
+  upstream. Recorded in UPSTREAM_BUGS.md.
+- **Low, not changed:** `Target hits (stage 2)` in `--log` counts seed hits
+  (`align/target.rs`), where upstream counts targets (29489 vs 5000 on the
+  self search). Log text only; pre-existing.
+- EP-4/EP-5/EP-6 are upstream-only bugs (the port is correct); see
   UPSTREAM_BUGS.md.

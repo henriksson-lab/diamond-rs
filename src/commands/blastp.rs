@@ -706,7 +706,7 @@ impl AdaptiveHitStore {
         // searches multiplies the live decoded-hit footprint by about four.
         let query_end = self.query_count.max(1).min(u32::MAX as usize) as u32;
         let key_partition = self.key_partition.clone();
-        let mut disk = HitBuffer::with_limits(
+        let mut disk = HitBuffer::with_limits_and_unlink(
             key_partition,
             &self.tmpdir,
             self.max_subject > u32::MAX as u64,
@@ -714,10 +714,10 @@ impl AdaptiveHitStore {
             query_end,
             self.max_subject.max(1),
             HitBufferMode::Disk,
+            self.no_unlink,
         )
         .map_err(io::Error::other)?;
 
-        disk.set_no_unlink(self.no_unlink);
         disk.set_load_threads(self.load_threads, rayon::current_num_threads().max(1));
         let mut memory = self.memory.take().expect("memory hit store missing");
         let migrated_hits = memory.total_hits();

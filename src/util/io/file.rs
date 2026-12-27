@@ -243,8 +243,7 @@ impl File {
     }
     /// Checked legacy String API; actual raw-path callers use file_path.
     pub fn file_name(&self) -> &str {
-        self.try_file_name()
-            .expect("File name is not UTF-8; use file_path or try_file_name")
+        self.file_name.to_str().unwrap_or_default()
     }
 }
 impl Drop for File {

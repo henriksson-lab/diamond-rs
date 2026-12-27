@@ -199,9 +199,8 @@ impl StreamEntity for FileSink {
         &self.file_name
     }
     fn file_name(&self) -> &str {
-        self.file_name
-            .to_str()
-            .expect("Non-UTF8 OS path; use file_path")
+        // Legacy UTF-8 view only (EP-7): file operations use file_path.
+        self.file_name.to_str().unwrap_or_default()
     }
     fn file(&mut self) -> IoResult<&mut StdFile> {
         self.file.with(|file| file.prepare_legacy())?;
@@ -427,9 +426,7 @@ mod fallback {
             &self.file_name
         }
         fn file_name(&self) -> &str {
-            self.file_name
-                .to_str()
-                .expect("Non-UTF8 OS path; use file_path")
+            self.file_name.to_str().unwrap_or_default()
         }
 
         fn file(&mut self) -> IoResult<&mut StdFile> {

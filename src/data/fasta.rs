@@ -270,6 +270,95 @@ pub(crate) fn for_each_prepared_sequence_reader_bytes<
     }
 }
 
+fn source_encoding(seq_type: SequenceType) -> CharRepresentation {
+    match seq_type {
+        SequenceType::AminoAcid => CharRepresentation::new(AMINO_ACID_ALPHABET, MASK_LETTER, b"UO-"),
+        SequenceType::Nucleotide => CharRepresentation::new(NUCLEOTIDE_ALPHABET, 4, b"MRWSYKVHDBX"),
+    }
+}
+
+/// `BufRead` adapter counting the bytes the parser has consumed.
+struct ConsumedBytes<R> {
+    inner: R,
+    consumed: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: BufRead> Read for ConsumedBytes<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.consumed.set(self.consumed.get() + n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for ConsumedBytes<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+    fn consume(&mut self, amount: usize) {
+        self.inner.consume(amount);
+        self.consumed.set(self.consumed.get() + amount as u64);
+    }
+}
+
+/// [`for_each_prepared_sequence_reader_bytes`] that also reports each
+/// record's byte range `[start, end)` in the decoded stream. Records are
+/// contiguous, so [`parse_sequence_record_bytes`] on exactly those bytes
+/// yields the same record (used to read an uncompressed FASTA/FASTQ
+/// reference in place instead of copying it, EP-2).
+pub(crate) fn for_each_prepared_sequence_reader_bytes_with_ranges<
+    R: Read,
+    F: FnMut(u64, u64, ByteFastaRecord) -> io::Result<()>,
+>(
+    reader: R,
+    seq_type: SequenceType,
+    buffer_size: usize,
+    mut f: F,
+) -> io::Result<()> {
+    let encoding = source_encoding(seq_type);
+    let consumed = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let mut reader = ConsumedBytes {
+        inner: BufReader::with_capacity(outer_window(buffer_size), reader),
+        consumed: consumed.clone(),
+    };
+    let mut start = 0u64;
+    let emit = |record: ByteFastaRecord| {
+        let end = consumed.get();
+        let result = f(start, end, record);
+        start = end;
+        result
+    };
+    if reader.fill_buf()?.first() == Some(&b'@') {
+        for_each_source_fastq(&mut reader, &encoding, emit)
+    } else {
+        for_each_source_fasta(&mut reader, &encoding, emit)
+    }
+}
+
+/// Parse the single record stored in `bytes` (one range reported by
+/// [`for_each_prepared_sequence_reader_bytes_with_ranges`]).
+pub(crate) fn parse_sequence_record_bytes(
+    bytes: &[u8],
+    seq_type: SequenceType,
+) -> io::Result<ByteFastaRecord> {
+    let encoding = source_encoding(seq_type);
+    let mut record = None;
+    let mut reader = bytes;
+    let emit = |parsed: ByteFastaRecord| {
+        if record.is_some() {
+            return Err(io::Error::other("FASTA reference record range holds several records"));
+        }
+        record = Some(parsed);
+        Ok(())
+    };
+    if bytes.first() == Some(&b'@') {
+        for_each_source_fastq(&mut reader, &encoding, emit)?;
+    } else {
+        for_each_source_fasta(&mut reader, &encoding, emit)?;
+    }
+    record.ok_or_else(|| io::Error::other("FASTA reference record range is empty"))
+}
+
 fn for_each_source_fasta<R: BufRead, F: FnMut(ByteFastaRecord) -> io::Result<()>>(
     reader: &mut R,
     encoding: &CharRepresentation,
@@ -962,5 +1051,51 @@ mod tests {
         let mut buf = Vec::new();
         write_fasta(&mut buf, &records, AMINO_ACID_ALPHABET, 80).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), ">seq1\nARND\n");
+    }
+
+    /// EP-2: the byte ranges reported by the scan re-parse to the very same
+    /// records (FASTA with CRLF, blank and wrapped lines; FASTQ).
+    #[test]
+    fn record_ranges_reparse_to_the_streamed_records() {
+        let inputs: [&[u8]; 3] = [
+            b">a desc\r\nARN\r\nDC\r\n\r\n>b\nQE\n\n\n>c\nG",
+            b">x\nAAAA\n>y\nCCCC\n",
+            b"@r1\nACGT\n+\nIIII\n@r2 two\r\nACGT\r\n+r2\r\nIIJI\r\n@r3\nA\n+\nI",
+        ];
+        for input in inputs {
+            let mut streamed = Vec::new();
+            for_each_prepared_sequence_reader_bytes(input, SequenceType::AminoAcid, 7, |record| {
+                streamed.push(record);
+                Ok(())
+            })
+            .unwrap();
+            let mut ranged = Vec::new();
+            let mut previous_end = 0;
+            for_each_prepared_sequence_reader_bytes_with_ranges(
+                input,
+                SequenceType::AminoAcid,
+                7,
+                |start, end, record| {
+                    assert_eq!(start, previous_end);
+                    previous_end = end;
+                    let reparsed = parse_sequence_record_bytes(
+                        &input[start as usize..end as usize],
+                        SequenceType::AminoAcid,
+                    )
+                    .unwrap();
+                    assert_eq!(reparsed.id, record.id);
+                    assert_eq!(reparsed.sequence, record.sequence);
+                    assert_eq!(reparsed.quality, record.quality);
+                    ranged.push(record);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(previous_end, input.len() as u64);
+            assert_eq!(ranged.len(), streamed.len());
+            for (a, b) in ranged.iter().zip(&streamed) {
+                assert_eq!((&a.id, &a.sequence, &a.quality), (&b.id, &b.sequence, &b.quality));
+            }
+        }
     }
 }

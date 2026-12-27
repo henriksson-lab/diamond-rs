@@ -1058,8 +1058,7 @@ impl BlastDB {
             .ok_or_else(|| std::io::Error::other("BLAST database name is not UTF-8; use file_path"))
     }
     pub fn file_name(&self) -> String {
-        self.try_file_name()
-            .expect("BLAST database name is not UTF-8; use file_path or try_file_name")
+        self.file_name.to_string_lossy().into_owned()
     }
     pub fn source_io<T>(
         &mut self,

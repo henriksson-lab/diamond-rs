@@ -708,3 +708,24 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 
 ### `blastx -F` prints the masked target in `full_sseq` (XP-2)
 - In frameshift mode the legacy pipeline prints `full_sseq` from the hard-masked target block: `align/legacy/query_mapper.cpp:275-285` passes `metadata.target->seqs()[subject_id]` to `HspContext`, while the normal path (`align/output.cpp:96`) uses `unmasked_seqs()` when present. Frameshift mode disables lazy masking (`run/double_indexed.cpp:297`), so the whole target block is tantan-masked in place (:124-127) after the unmasked copy is taken (:121-122); only the legacy printer ignores that copy. Repro `work/x86-parity/fsseq.sh` (`blastx -F 15 -f 6 qseqid sseqid sstart send full_sseq`): 1 of 47 rows differs, upstream `...ISHTXXXXXXLVSN...`, port `...ISHTVRKLYILVSN...`. Upstream arm64 and x86 print the same X's; without `-F`, or with `--masking 0`, upstream prints the unmasked letters too. The port prints the unmasked subject (`full_sseq` is the subject sequence; the non-frameshift path, DAA and `view` give the unmasked letters).
+
+## Additional upstream bugs found in audit round 8
+
+### Upstream crashes on write errors on stdout (EP-4)
+- Upstream location: `util/io/file_sink.cpp:100-108`. The writer throws `FileWriteException` (after `perror`), and the process then crashes while the stdout owner is torn down or flushed a second time.
+- Reproduction: `( trap '' XFSZ; ulimit -f 64; diamond blastp -q q.faa -d db -f 0 -p 2 > out )` gives SIGSEGV (rc 139) after "File too large / Error: Error writing file". With SIGPIPE ignored and `| head -1`, blastp `-f 0` (dmnd db, FASTA db, multi-block) gives rc 139, and `view -f 0` and `cluster` give SIGABRT (rc 134, "Broken pipe" printed twice).
+- The port exits with rc 1 and "Error: Error writing file" in every case and leaves no temp files.
+
+### `view` aborts on a worker exception and prints the message on stdout (EP-5)
+- Upstream location: `output/daa/view.cpp:132-135` (`catch (std::exception &e) { printf("%s\n", e.what()); std::terminate(); }`).
+- Reproduction: `head -c $((SIZE-10)) out.daa > t.daa; diamond view -a t.daa -o x -p 2` gives rc 134 (SIGABRT). The message goes to stdout, so without `-o` it is mixed into the result stream.
+- The port exits with rc 1 and "Error: Unexpected end of input." on stderr.
+
+### cluster reports a temp-file write error as a read error (EP-6)
+- Reproduction: `( trap '' XFSZ; ulimit -f 20; diamond cluster -d db.faa -o cl.tsv -t T -M 1M )`, and the same for deepclust: upstream exits with "Error: Error reading file T/diamond-tmp-XXXX". The failed write is not detected; only the later read fails. No wrong data is used.
+- The port reports "Error writing file ..." at the real failure point.
+
+### Semi-global score-only SWIPE scores depend on the batch and the SIMD width
+- Upstream location: `dp/swipe/banded_swipe.h`. A lane whose subject starts after column 0 of the shared band scan stays active with the SUPER_HARD_MASK letter, so in semi-global mode (no zero floor) it inherits the decayed boundary values of the shared scan instead of a fresh start, and with composition-based statistics the cbs bonus is added to those SUPER_HARD_MASK substitutions.
+- Observed: `--ext global` score-only scores depend on which targets share a batch and on the lane count (NEON/SSE 16/8 vs AVX2 32/16 lanes): q1_0/t1_4 scores 678 alone and 675 in a batch of two (round6 data), and arm64 and AVX2 builds can differ by a point. Local modes are unaffected (the zero floor absorbs it).
+- The port mirrors these semantics exactly with AVX2 lane counts on every host (decision in AUDIT_DECISIONS.md round 8), so 3 of 299 `--ext global` rows differ from upstream arm64 by 1; it is not fixed, because a batch-independent semi-global score would change about 10% of `--ext global` rows vs upstream.

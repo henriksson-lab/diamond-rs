@@ -53,3 +53,43 @@ pub(crate) fn restore() {
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
 }
+
+// Crash cleanup of named temporary files (EP-1). Installed lazily by the
+// library the first time such a file is registered, and only where the
+// inherited disposition is SIG_DFL (an ignored or handled signal keeps
+// its policy).
+extern "C" fn unlink_temporaries_at_exit() {
+    diamond::util::io::scratch_file::unlink_registered_temporaries();
+}
+
+extern "C" fn unlink_temporaries_on_signal(signal: libc::c_int) {
+    diamond::util::io::scratch_file::unlink_registered_temporaries();
+    // SAFETY: signal(2) and raise(3) are async-signal-safe. The signal stays
+    // blocked until this handler returns and is then delivered with its
+    // default (terminating) action.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+pub(crate) fn install_temporary_cleanup() {
+    // SAFETY: plain libc registration calls with valid function pointers.
+    unsafe {
+        libc::atexit(unlink_temporaries_at_exit);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE] {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut current) != 0
+                || current.sa_sigaction != libc::SIG_DFL
+            {
+                continue;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction =
+                unlink_temporaries_on_signal as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}

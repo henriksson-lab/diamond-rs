@@ -925,8 +925,7 @@ impl File {
     }
 
     pub fn file_name(&self) -> String {
-        self.try_file_name()
-            .expect("Non-UTF-8 TSV path; use file_path")
+        self.file_name.to_string_lossy().into_owned()
     }
 
     /// The explicit in-memory representation. Source owners are read through

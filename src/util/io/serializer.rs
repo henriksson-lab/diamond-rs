@@ -153,10 +153,7 @@ impl<S: StreamEntity> Serializer<S> {
         self.buffer.file_path()
     }
     pub fn file_name(&self) -> String {
-        self.file_path()
-            .to_str()
-            .expect("Non-UTF8 OS path; use file_path")
-            .to_owned()
+        self.file_path().to_string_lossy().into_owned()
     }
 
     /// Matches C++ `file()` without an implicit serializer flush.

@@ -7,13 +7,11 @@
 use super::hit::Hit;
 use crate::basic::seed::SeedOffset;
 use crate::basic::value::BlockId;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::thread::{self, JoinHandle};
 
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const DISK_BUFFER_SIZE: usize = 65_535;
 const MEMORY_BUFFER_SIZE: usize = 8_192;
 
@@ -54,14 +52,15 @@ pub struct HitBuffer {
     pending: bool,
     writing_finished: bool,
     total_disk_size: u64,
-    temp_files: Vec<PathBuf>,
+    /// One spill file per bin, unlinked at creation (upstream `TempFile`)
+    /// and read back through its descriptor (EP-1).
+    temp_files: Vec<crate::util::io::ScratchFile>,
     temp_writers: Vec<Option<BufWriter<File>>>,
     stream_text_buffers: Vec<Vec<u8>>,
     stream_buf_count: Vec<u32>,
     stream_last_key: Vec<Option<(u32, SeedOffset)>>,
     error: Option<String>,
     allocated: bool,
-    no_unlink: bool,
     loader_workers: usize,
 }
 
@@ -73,11 +72,6 @@ impl HitBuffer {
             1
         };
     }
-    /// Preserve real spill files for Source's --no-unlink debugging mode.
-    pub(crate) fn set_no_unlink(&mut self, no_unlink: bool) {
-        self.no_unlink = no_unlink;
-    }
-
     /// Compatibility constructor for the historical in-memory Rust API.
     pub fn new(num_bins: usize) -> Self {
         Self::with_key_partition((1..=num_bins as u32).collect())
@@ -113,6 +107,31 @@ impl HitBuffer {
         max_target: u64,
         mode: HitBufferMode,
     ) -> Result<Self, String> {
+        Self::with_limits_and_unlink(
+            key_partition,
+            tmpdir,
+            long_subject_offsets,
+            query_contexts,
+            max_query,
+            max_target,
+            mode,
+            false,
+        )
+    }
+
+    /// [`Self::with_limits`] with Source's `--no-unlink` (keep the spill
+    /// files' names for debugging).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_limits_and_unlink(
+        key_partition: Vec<u32>,
+        tmpdir: impl AsRef<Path>,
+        long_subject_offsets: bool,
+        query_contexts: u32,
+        max_query: u32,
+        max_target: u64,
+        mode: HitBufferMode,
+        no_unlink: bool,
+    ) -> Result<Self, String> {
         if key_partition.is_empty() {
             return Err("HitBuffer requires at least one key partition".to_string());
         }
@@ -129,35 +148,14 @@ impl HitBuffer {
         if mode == HitBufferMode::Disk {
             // Source TempFile uses the configured directory directly. Empty
             // means cwd; it does not consult TMPDIR or create a missing path.
-            let dir = tmpdir.as_ref().to_path_buf();
-            let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            // A per-run nonce keeps names unique even if a stale file from an
-            // earlier process with the same PID is still present.
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
+            // mkstemp never follows a planted symlink or clobbers a file;
+            // already-created bins are closed (and named ones removed) on
+            // failure when `temp_files` drops.
             for bin in 0..n {
-                let path = dir.join(format!(
-                    "diamond-rs-hit-buffer-{}-{nonce:08x}-{id}-{bin}.tmp",
-                    std::process::id()
-                ));
-                // create_new: never follow a planted symlink or clobber an
-                // existing file; remove already-created bins on failure.
-                let file = match std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                {
-                    Ok(file) => file,
-                    Err(error) => {
-                        for created in &temp_files {
-                            let _ = std::fs::remove_file(created);
-                        }
-                        return Err(error.to_string());
-                    }
-                };
-                temp_files.push(path);
+                let scratch = crate::util::io::ScratchFile::create(tmpdir.as_ref(), no_unlink)
+                    .map_err(|error| error.to_string())?;
+                let file = scratch.file().try_clone().map_err(|error| error.to_string())?;
+                temp_files.push(scratch);
                 temp_writers[bin] = Some(BufWriter::with_capacity(DISK_BUFFER_SIZE, file));
             }
         }
@@ -189,7 +187,6 @@ impl HitBuffer {
             stream_last_key: vec![None; n],
             error: None,
             allocated: false,
-            no_unlink: false,
             loader_workers: std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .saturating_sub(1)
@@ -378,7 +375,13 @@ impl HitBuffer {
             HitBufferMode::Memory => {}
             HitBufferMode::SwipeAll => {}
             HitBufferMode::Disk => {
-                let path = self.temp_files[bin].clone();
+                let file = match self.temp_files[bin].file().try_clone() {
+                    Ok(file) => file,
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        return false;
+                    }
+                };
                 let expected_count = self.count[bin];
                 let long_subject_offsets = self.long_subject_offsets;
                 let max_query = self.max_query;
@@ -394,7 +397,7 @@ impl HitBuffer {
                     .name("diamond-rs-hit-loader".to_string())
                     .spawn(move || {
                         Self::load_bin_from(
-                            path,
+                            file,
                             expected_count,
                             long_subject_offsets,
                             max_query,
@@ -444,7 +447,13 @@ impl HitBuffer {
         let begin = self.begin(bin);
         let end = self.end(bin);
         self.input_range_next = (begin, end);
-        let path = self.temp_files[bin].clone();
+        let file = match self.temp_files[bin].file().try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return false;
+            }
+        };
         let expected_count = self.count[bin];
         let long_subject_offsets = self.long_subject_offsets;
         let max_query = self.max_query;
@@ -455,7 +464,7 @@ impl HitBuffer {
             .name("diamond-rs-grouped-hit-loader".to_string())
             .spawn(move || {
                 Self::load_grouped_bin_from(
-                    path,
+                    file,
                     expected_count,
                     long_subject_offsets,
                     max_query,
@@ -624,8 +633,14 @@ impl HitBuffer {
         self.stream_last_key.fill(None);
         self.error = load_error.or(grouped_load_error);
         if self.mode == HitBufferMode::Disk {
-            for (bin, path) in self.temp_files.iter().enumerate() {
-                match File::create(path) {
+            for (bin, scratch) in self.temp_files.iter().enumerate() {
+                // Truncate through the descriptor (the file has no name).
+                let reset = scratch.file().set_len(0).and_then(|_| {
+                    let mut file = scratch.file().try_clone()?;
+                    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+                    Ok(file)
+                });
+                match reset {
                     Ok(file) => {
                         self.temp_writers[bin] =
                             Some(BufWriter::with_capacity(DISK_BUFFER_SIZE, file));
@@ -688,7 +703,7 @@ impl HitBuffer {
     }
 
     fn load_bin_from(
-        path: PathBuf,
+        file: File,
         expected_count: usize,
         long_subject_offsets: bool,
         max_query: u32,
@@ -699,7 +714,7 @@ impl HitBuffer {
         hits.clear();
         hits.reserve(expected_count.saturating_sub(hits.capacity()));
         let disk_size = Self::decode_file_packets(
-            &path,
+            &file,
             expected_count,
             long_subject_offsets,
             max_query,
@@ -717,7 +732,7 @@ impl HitBuffer {
     }
 
     fn decode_file_packets<E>(
-        path: &Path,
+        file: &File,
         expected_count: usize,
         long_subject_offsets: bool,
         max_query: u32,
@@ -728,12 +743,12 @@ impl HitBuffer {
     where
         E: FnMut(Vec<Hit>) -> Result<(), String> + Send,
     {
-        let disk_size = fs::metadata(path).map_err(|error| error.to_string())?.len();
+        let disk_size = file.metadata().map_err(|error| error.to_string())?.len();
         if expected_count == 0 {
             return Ok(disk_size);
         }
-        let mut file = File::open(path).map_err(|error| error.to_string())?;
-        let file_len = file.metadata().map_err(|error| error.to_string())?.len();
+        let file_len = disk_size;
+        let mut file = crate::util::io::PositionalReader::new(file, 0);
         crate::util::parallel::ordered_pipeline::run(
             workers,
             || {
@@ -823,7 +838,7 @@ impl HitBuffer {
 
     #[allow(clippy::too_many_arguments)]
     fn load_grouped_bin_from(
-        path: PathBuf,
+        file: File,
         expected_count: usize,
         long_subject_offsets: bool,
         max_query: u32,
@@ -841,7 +856,7 @@ impl HitBuffer {
         }
         let mut decoded = 0usize;
         let disk_size = Self::decode_file_packets(
-            &path,
+            &file,
             expected_count,
             long_subject_offsets,
             max_query,
@@ -876,11 +891,6 @@ impl Drop for HitBuffer {
     fn drop(&mut self) {
         let _ = self.finish_load_worker();
         let _ = self.finish_grouped_load_worker();
-        if !self.no_unlink {
-            for path in &self.temp_files {
-                let _ = fs::remove_file(path);
-            }
-        }
     }
 }
 
@@ -1029,7 +1039,7 @@ impl Drop for Writer<'_> {
     }
 }
 
-fn read_u32_from(file: &mut File) -> Result<u32, String> {
+fn read_u32_from(file: &mut impl Read) -> Result<u32, String> {
     let mut bytes = [0; 4];
     file.read_exact(&mut bytes)
         .map_err(|_| "HitBuffer::load_bin(): truncated packet count".to_string())?;
@@ -1070,7 +1080,7 @@ fn take<'a>(input: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], Stri
 mod tests {
     use super::*;
 
-    fn temp_dir() -> PathBuf {
+    fn temp_dir() -> std::path::PathBuf {
         std::env::temp_dir()
     }
 

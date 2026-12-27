@@ -566,45 +566,31 @@ impl Drop for TemporaryDatabase {
     }
 }
 
-struct IntermediateFile(std::path::PathBuf, usize, bool);
+/// Intermediate join file: unlinked at creation (as upstream `TempFile`)
+/// and read back through its descriptor (EP-1).
+struct IntermediateFile(crate::util::io::ScratchFile, usize);
 impl IntermediateFile {
     fn new(config: &BlastpConfig) -> io::Result<(Self, std::io::BufWriter<std::fs::File>)> {
         let directory = crate::util::io::temp_file::source_temp_directory_path(
             &config.tmpdir,
             config.output.as_deref().unwrap_or(std::path::Path::new("")),
         );
-        let reserved = crate::util::io::TempFileData::init_in(false, directory, false)
-            .map_err(io::Error::other)?;
-        let path = std::path::PathBuf::from(&reserved.name);
-        drop(reserved);
-        let owner = Self(
-            path.clone(),
-            config.file_buffer_size,
-            config.tuning.no_unlink,
-        );
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(cfg!(windows))
-            .open(source_c_path(&path).as_ref())
-            .map_err(|error| crate::util::io::FileOpenError::into_io(&path, error))?;
+        let scratch = crate::util::io::ScratchFile::create(directory, config.tuning.no_unlink)?;
+        let file = scratch
+            .file()
+            .try_clone()
+            .map_err(|error| crate::util::io::FileOpenError::into_io(scratch.path(), error))?;
         Ok((
-            owner,
+            Self(scratch, config.file_buffer_size),
             std::io::BufWriter::with_capacity(config.file_buffer_size, file),
         ))
     }
+    /// One reader at a time per file (the join opens each once, after the
+    /// writer has been flushed and dropped).
     fn reader(&self) -> io::Result<std::io::BufReader<std::fs::File>> {
-        Ok(std::io::BufReader::with_capacity(
-            self.1,
-            std::fs::File::open(source_c_path(&self.0).as_ref())?,
-        ))
-    }
-}
-impl Drop for IntermediateFile {
-    fn drop(&mut self) {
-        if !self.2 {
-            let _ = std::fs::remove_file(source_c_path(&self.0).as_ref());
-        }
+        let mut file = self.0.file().try_clone()?;
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+        Ok(std::io::BufReader::with_capacity(self.1, file))
     }
 }
 

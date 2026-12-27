@@ -82,6 +82,8 @@ pub mod cstdio_file;
 ))]
 mod posix_stdio_bindings;
 pub mod temp_file;
+pub mod scratch_file;
+pub use scratch_file::{register_named_temp, NamedTempRegistration, PositionalReader, ScratchFile};
 #[cfg(windows)]
 mod windows_crt_bindings;
 #[cfg(windows)]

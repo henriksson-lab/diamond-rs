@@ -328,7 +328,10 @@ impl HashedSeedSet {
         index_file: P,
         shapes: &ShapeConfig,
     ) -> Result<Self, String> {
-        let bytes = std::fs::read(index_file).map_err(|e| e.to_string())?;
+        let path = index_file.as_ref();
+        // Name the missing/unreadable index file (upstream hangs here).
+        let bytes = std::fs::read(crate::util::io::source_c_path(path).as_ref())
+            .map_err(|e| crate::util::io::FileOpenError::into_io(path, e).to_string())?;
         Self::from_index_bytes(&bytes, shapes)
     }
 

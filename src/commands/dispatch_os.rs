@@ -849,6 +849,7 @@ pub(super) fn prepare(
     }
 
     validate_option_ranges(&options)?;
+    refuse_output_overwriting_input(&options)?;
 
     #[cfg(feature = "extra")]
     if let Some(extra) = super::super::extra::prepare_os(args, original_args, startup.clone())? {
@@ -1035,6 +1036,70 @@ pub(super) fn prepare(
         _ => return Err(NativeDispatchError::Untranslated),
     };
     super::native_main::ready_os(command, kind, args, startup)
+}
+
+/// Whether two existing paths name the same file (device and inode on
+/// POSIX; canonical paths elsewhere).
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    let (Ok(left), Ok(right)) = (
+        std::fs::metadata(crate::util::io::source_c_path(a).as_ref()),
+        std::fs::metadata(crate::util::io::source_c_path(b).as_ref()),
+    ) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+    }
+}
+
+/// EP-3: opening `-o` truncates it. When it is the same file as an input
+/// that is read after the output is opened (the database of a search, the
+/// DAA file of `view`, the input and clusters file of the clustering
+/// workflows), the input would be destroyed and the run would fail or
+/// produce garbage, so refuse before anything is opened. `-q` is not
+/// checked: queries are read before the output is opened, which upstream
+/// (and the port) handle.
+fn refuse_output_overwriting_input(options: &Options) -> io::Result<()> {
+    let Some(output) = options.path("out") else {
+        return Ok(());
+    };
+    if output.as_os_str().is_empty() || output == Path::new("-") {
+        return Ok(());
+    }
+    let database = || {
+        options.path("db").into_iter().flat_map(|db| {
+            let mut with_extension = db.clone().into_os_string();
+            with_extension.push(".dmnd");
+            [db, PathBuf::from(with_extension)]
+        })
+    };
+    let inputs: Vec<PathBuf> = match options.command.as_str() {
+        "blastp" | "blastx" | "getseq" => database().collect(),
+        "view" => options.path("daa").into_iter().collect(),
+        "cluster" | "linclust" | "deepclust" | "realign" | "recluster" | "reassign"
+        | "greedy-vertex-cover" => database().chain(options.path("clusters")).collect(),
+        _ => Vec::new(),
+    };
+    for input in inputs {
+        if !input.as_os_str().is_empty() && same_existing_file(&output, &input) {
+            return Err(io::Error::other(format!(
+                "The output file {} is the same file as the input file {}.",
+                output.display(),
+                input.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "mcl")]

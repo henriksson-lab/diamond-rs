@@ -24,9 +24,13 @@ use std::sync::Arc;
 /// be adopted only once. Upstream reads such an input once; the port copies it
 /// to a temporary file in that single read and reopens the copy afterwards.
 /// The copy is removed when the owner is dropped (unless `--no-unlink`).
+/// The path-based readers reopen the copy by name, so it cannot be unlinked
+/// at creation; it is registered for removal on `exit()` and terminating
+/// signals instead (EP-1).
 pub(crate) struct StreamInputCopy {
     pub(crate) path: PathBuf,
     no_unlink: bool,
+    _registration: Option<crate::util::io::NamedTempRegistration>,
 }
 
 impl Drop for StreamInputCopy {
@@ -76,8 +80,10 @@ pub(crate) fn copy_stream_input(
 ) -> std::io::Result<StreamInputCopy> {
     let data = crate::util::io::TempFileData::init_in(false, tmpdir, true)
         .map_err(std::io::Error::other)?;
+    let copy_path = PathBuf::from(&data.name);
     let copy = StreamInputCopy {
-        path: PathBuf::from(&data.name),
+        _registration: (!no_unlink).then(|| crate::util::io::register_named_temp(&copy_path)),
+        path: copy_path,
         no_unlink,
     };
     drop(data);

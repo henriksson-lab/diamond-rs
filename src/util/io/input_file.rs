@@ -94,9 +94,8 @@ impl StreamEntity for InputFileStream {
         dispatch_stream!(self, stream => stream.file_path())
     }
     fn file_name(&self) -> &str {
-        self.file_path()
-            .to_str()
-            .expect("Non-UTF8 OS path; use file_path")
+        // Legacy UTF-8 view only (EP-7): file operations use file_path.
+        self.file_path().to_str().unwrap_or_default()
     }
 
     fn file(&mut self) -> IoResult<&mut StdFile> {

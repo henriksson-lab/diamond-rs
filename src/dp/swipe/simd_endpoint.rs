@@ -7,9 +7,8 @@
 
 use super::simd_trace::TraceTarget;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use crate::basic::value::AMINO_ACID_COUNT;
+use crate::basic::value::{AMINO_ACID_COUNT, SUPER_HARD_MASK};
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "simd_endpoint_pair.rs"]
 mod pair;
 use crate::basic::value::{Letter, LETTER_MASK};
@@ -69,6 +68,10 @@ pub struct EndpointScratch {
     pair_score16: Vec<pair::V16>,
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     pair_hgap16: Vec<pair::V16>,
+    portable_score8: Vec<pair::P8>,
+    portable_hgap8: Vec<pair::P8>,
+    portable_score16: Vec<pair::P16>,
+    portable_hgap16: Vec<pair::P16>,
     i32_score: Vec<i32>,
     i32_hgap: Vec<i32>,
 }
@@ -103,7 +106,7 @@ pub fn endpoint_batch_avx2_i8(
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
             if !pair::available() {
-                return None;
+                return Some(pair::banded_portable_i8(query, targets, matrix, cbs, semi_global, scratch));
             }
             // SAFETY: SSE4.1 was detected (AVX2 hosts keep the 256-bit
             // kernels below).
@@ -145,15 +148,16 @@ pub fn endpoint_batch_avx2_i8(
     #[cfg(target_arch = "aarch64")]
     {
         if !pair::available() {
-            return None;
+            return Some(pair::banded_portable_i8(query, targets, matrix, cbs, semi_global, scratch));
         }
         // SAFETY: NEON was detected.
         Some(unsafe { pair::banded_i8(query, targets, matrix, cbs, semi_global, scratch) })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (query, targets, matrix, cbs, semi_global, scratch);
-        None
+        // No 128-bit kernels: the same recurrence on portable lanes (the
+        // scalar fallback in swipe.rs is a local-only model).
+        Some(pair::banded_portable_i8(query, targets, matrix, cbs, semi_global, scratch))
     }
 }
 
@@ -187,7 +191,7 @@ pub fn endpoint_batch_avx2_i16(
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
             if !pair::available() {
-                return None;
+                return Some(pair::banded_portable_i16(query, targets, matrix, cbs, semi_global, scratch));
             }
             // SAFETY: SSE4.1 was detected (AVX2 hosts keep the 256-bit
             // kernels below).
@@ -228,15 +232,16 @@ pub fn endpoint_batch_avx2_i16(
     #[cfg(target_arch = "aarch64")]
     {
         if !pair::available() {
-            return None;
+            return Some(pair::banded_portable_i16(query, targets, matrix, cbs, semi_global, scratch));
         }
         // SAFETY: NEON was detected.
         Some(unsafe { pair::banded_i16(query, targets, matrix, cbs, semi_global, scratch) })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (query, targets, matrix, cbs, semi_global, scratch);
-        None
+        // No 128-bit kernels: the same recurrence on portable lanes (the
+        // scalar fallback in swipe.rs is a local-only model).
+        Some(pair::banded_portable_i16(query, targets, matrix, cbs, semi_global, scratch))
     }
 }
 
@@ -630,7 +635,6 @@ pub(super) fn endpoint_full_many(
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Clone, Copy)]
 struct Geometry<const LANES: usize> {
     band: usize,
@@ -641,7 +645,6 @@ struct Geometry<const LANES: usize> {
     columns: usize,
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 fn geometry<const LANES: usize>(query_len: usize, targets: &[TraceTarget<'_>]) -> Geometry<LANES> {
     let band = targets
         .iter()
@@ -1079,18 +1082,21 @@ unsafe fn endpoint_i8_impl<
     let mut best_col = [0usize; LANES];
     let mut best_row = [0i32; LANES];
     for column in 0..g.columns {
-        let mut subject = [0i8; LANES];
-        let mut live_add = [i8::MIN; LANES];
+        // Upstream `TargetIterator`: before its subject starts a lane is
+        // active with the SUPER_HARD_MASK letter (substitution row only);
+        // after it ends the lane stops updating its best score. Only the
+        // STRICT_BAND part mask is added to the cells (R8-RR-1).
+        let mut subject = [SUPER_HARD_MASK as i8; LANES];
         let mut live = [false; LANES];
         for lane in 0..targets.len() {
             let pos = g.subject_start[lane] + column as i32;
-            if pos >= 0 && pos < targets[lane].subject.len() as i32 {
-                subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as i8;
-                live_add[lane] = 0;
+            if pos < targets[lane].subject.len() as i32 {
+                if pos >= 0 {
+                    subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as i8;
+                }
                 live[lane] = true;
             }
         }
-        let live_mask = arch::_mm256_loadu_si256(live_add.as_ptr().cast());
         let profile = if STANDARD_ONLY {
             standard_profile_i8(matrix.matrix8_low(), matrix.matrix8_high(), &subject)
         } else {
@@ -1134,7 +1140,7 @@ unsafe fn endpoint_i8_impl<
             if row_begin >= row_end {
                 continue;
             }
-            let cell_add = arch::_mm256_adds_epi8(part_masks[part], live_mask);
+            let cell_add = part_masks[part];
             vertical = arch::_mm256_adds_epi8(vertical, cell_add);
             for row in row_begin..row_end {
                 let qpos = (moving_i0 + row as i32) as usize;
@@ -1283,18 +1289,21 @@ unsafe fn endpoint_i16_impl<
     let mut best_col = [0usize; LANES];
     let mut best_row = [0i32; LANES];
     for column in 0..g.columns {
-        let mut subject = [0i16; LANES];
-        let mut live_add = [i16::MIN; LANES];
+        // Upstream `TargetIterator`: before its subject starts a lane is
+        // active with the SUPER_HARD_MASK letter (substitution row only);
+        // after it ends the lane stops updating its best score. Only the
+        // STRICT_BAND part mask is added to the cells (R8-RR-1).
+        let mut subject = [SUPER_HARD_MASK as i16; LANES];
         let mut live = [false; LANES];
         for lane in 0..targets.len() {
             let pos = g.subject_start[lane] + column as i32;
-            if pos >= 0 && pos < targets[lane].subject.len() as i32 {
-                subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as i16;
-                live_add[lane] = 0;
+            if pos < targets[lane].subject.len() as i32 {
+                if pos >= 0 {
+                    subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as i16;
+                }
                 live[lane] = true;
             }
         }
-        let live_mask = arch::_mm256_loadu_si256(live_add.as_ptr().cast());
         let profile = if STANDARD_ONLY {
             standard_profile_i16(
                 matrix.matrix8u_low(),
@@ -1340,7 +1349,7 @@ unsafe fn endpoint_i16_impl<
             if row_begin >= row_end {
                 continue;
             }
-            let cell_add = arch::_mm256_adds_epi16(part_masks[part], live_mask);
+            let cell_add = part_masks[part];
             vertical = arch::_mm256_adds_epi16(vertical, cell_add);
             for row in row_begin..row_end {
                 let qpos = (moving_i0 + row as i32) as usize;
@@ -2398,6 +2407,318 @@ mod tests {
             for (index, &target) in targets.iter().enumerate() {
                 let (want, saturated) = full_model(&query, target, &matrix, &[], false, true);
                 assert_eq!(many[index], (want, saturated));
+            }
+        }
+    }
+
+    /// Scalar per-lane model of upstream's batched banded score-only SWIPE
+    /// (`banded_swipe.h` + `TargetIterator` + STRICT_BAND `RangePartition`):
+    /// shared band geometry; a lane before its subject start is active with
+    /// the SUPER_HARD_MASK letter and gets no extra gap penalty; after its
+    /// subject ends it no longer updates its best score; the part mask is
+    /// added to vgap (once per part), hgap and the substitution.
+    fn banded_model(
+        query: &[Letter],
+        targets: &[TraceTarget<'_>],
+        matrix: &ScoreMatrix,
+        cbs: &[i8],
+        semi_global: bool,
+        wide: bool,
+    ) -> Vec<(Endpoint, bool)> {
+        let g = geometry::<32>(query.len(), targets);
+        let (low, high) = if wide {
+            (i16::MIN as i32, i16::MAX as i32)
+        } else {
+            (i8::MIN as i32, i8::MAX as i32)
+        };
+        let sat = |v: i32| v.clamp(low, high);
+        let wrap = |v: i32| if wide { v as i16 as i32 } else { v as i8 as i32 };
+        let delta = if semi_global { 0 } else { low };
+        let mut offsets: Vec<usize> = g.band_offset[..targets.len()].to_vec();
+        offsets.sort_unstable();
+        let mut part_begins = vec![0usize];
+        for offset in offsets {
+            let offset = offset.min(g.band);
+            if offset > *part_begins.last().unwrap() && offset != g.band {
+                part_begins.push(offset);
+            }
+        }
+        let mut part_ends: Vec<usize> = part_begins[1..].to_vec();
+        part_ends.push(g.band);
+        targets
+            .iter()
+            .enumerate()
+            .map(|(lane, target)| {
+                let scale = if target.matrix.is_some() { target.matrix_scale.max(1) } else { 1 };
+                let go_raw = (matrix.gap_open() + matrix.gap_extend()) * scale;
+                let ge_raw = matrix.gap_extend() * scale;
+                let mut overflow = !(0..=high).contains(&go_raw) || !(0..=high).contains(&ge_raw);
+                let (go, ge) = (go_raw.clamp(0, high), ge_raw.clamp(0, high));
+                let mut score_row = vec![delta; g.band];
+                let mut hgap_row = vec![delta; g.band + 1];
+                let (mut best, mut best_col, mut best_row) = (delta, 0usize, 0i32);
+                for column in 0..g.columns {
+                    let pos = g.subject_start[lane] + column as i32;
+                    let active = pos < target.subject.len() as i32;
+                    let letter = if pos >= 0 && active {
+                        (target.subject[pos as usize] & LETTER_MASK) as usize
+                    } else {
+                        SUPER_HARD_MASK_LETTER
+                    };
+                    let moving_i0 = g.i0 + column as i32;
+                    let query_begin = moving_i0.max(0);
+                    let query_end = (g.i1 + column as i32).min(query.len() as i32 - 1) + 1;
+                    if query_begin >= query_end {
+                        continue;
+                    }
+                    let active_begin = (query_begin - moving_i0) as usize;
+                    let active_end = (query_end - moving_i0) as usize;
+                    let mut vertical = delta;
+                    let mut col_best = delta;
+                    let mut row_counter = wrap(delta + active_begin as i32);
+                    let mut row_max = delta;
+                    for (&part_begin, &part_end) in part_begins.iter().zip(&part_ends) {
+                        let row_begin = part_begin.max(active_begin);
+                        let row_end = part_end.min(active_end);
+                        if row_begin >= row_end {
+                            continue;
+                        }
+                        let mask = if part_begin >= g.band_offset[lane] { 0 } else { low };
+                        vertical = sat(vertical + mask);
+                        for row in row_begin..row_end {
+                            let q = (moving_i0 + row as i32) as usize;
+                            let ql = (query[q] & LETTER_MASK) as usize;
+                            let profile = match target.matrix {
+                                Some(adjusted) if active => adjusted.scores[letter * 32 + ql] as i32,
+                                Some(_) => 0,
+                                None if wide => matrix.matrix16()[ql * 32 + letter] as i32,
+                                None => matrix.matrix8()[ql * 32 + letter] as i32,
+                            };
+                            let mut substitution = sat(profile + mask);
+                            if target.matrix.is_none() && !cbs.is_empty() {
+                                substitution = sat(substitution + cbs[q] as i32);
+                            }
+                            let diagonal = sat(score_row[row] + substitution);
+                            let horizontal = sat(hgap_row[row + 1] + mask);
+                            let score = diagonal.max(horizontal).max(vertical);
+                            col_best = col_best.max(score);
+                            if col_best == score {
+                                row_max = row_counter;
+                            }
+                            row_counter = sat(row_counter + 1);
+                            let opened = sat(score - go);
+                            hgap_row[row] = sat(horizontal - ge).max(opened);
+                            vertical = sat(vertical - ge).max(opened);
+                            score_row[row] = score;
+                        }
+                    }
+                    if active && col_best > best {
+                        best = col_best;
+                        best_col = column;
+                        best_row = row_max - delta;
+                    }
+                }
+                overflow |= best == high;
+                (
+                    Endpoint {
+                        score: best - delta,
+                        query_end: g.i0 + best_col as i32 + best_row + 1,
+                        subject_end: g.subject_start[lane] + best_col as i32 + 1,
+                    },
+                    overflow,
+                )
+            })
+            .collect()
+    }
+
+    const SUPER_HARD_MASK_LETTER: usize = crate::basic::value::SUPER_HARD_MASK as usize;
+
+    /// Every banded score-only implementation available on this host:
+    /// the dispatcher (AVX2 kernels on AVX2 hosts), the 128-bit pair kernels
+    /// (NEON / SSE4.1) called directly, and the portable-lane kernels.
+    fn banded_kernels(
+        query: &[Letter],
+        targets: &[TraceTarget<'_>],
+        matrix: &ScoreMatrix,
+        cbs: &[i8],
+        semi_global: bool,
+        wide: bool,
+        scratch: &mut EndpointScratch,
+    ) -> Vec<(&'static str, EndpointBatch)> {
+        let mut out = Vec::new();
+        let dispatched = if wide {
+            endpoint_batch_avx2_i16(query, targets, matrix, cbs, semi_global, scratch)
+        } else {
+            endpoint_batch_avx2_i8(query, targets, matrix, cbs, semi_global, scratch)
+        };
+        out.push(("dispatch", dispatched.expect("banded dispatcher declined")));
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        if pair::available() {
+            // SAFETY: `pair::available()` was checked.
+            let batch = unsafe {
+                if wide {
+                    pair::banded_i16(query, targets, matrix, cbs, semi_global, scratch)
+                } else {
+                    pair::banded_i8(query, targets, matrix, cbs, semi_global, scratch)
+                }
+            };
+            out.push(("pair", batch));
+        }
+        let portable = if wide {
+            pair::banded_portable_i16(query, targets, matrix, cbs, semi_global, scratch)
+        } else {
+            pair::banded_portable_i8(query, targets, matrix, cbs, semi_global, scratch)
+        };
+        out.push(("portable", portable));
+        out
+    }
+
+    /// R8-RR-1: lanes that start later than others in the batch (and lanes
+    /// that end earlier) follow upstream's `TargetIterator` semantics in
+    /// every kernel, local and semi-global, with and without CBS and
+    /// adjusted matrices.
+    #[test]
+    fn banded_kernels_match_batched_upstream_model_with_delayed_lanes() {
+        let matrices = [
+            ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap(),
+            ScoreMatrix::new("PAM30", 9, 1, 0, 1, 10_000).unwrap(),
+        ];
+        let adjusted = TargetMatrix::new(
+            (0..1024).map(|i| if i / 32 == i % 32 { 7 } else { -3 + (i % 5) as i8 }).collect(),
+            -3,
+            7,
+        );
+        let mut state = 0xbadd_e1a7_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut scratch = EndpointScratch::default();
+        let mut checked_delayed = 0usize;
+        for iteration in 0..160 {
+            let matrix = &matrices[iteration % 2];
+            let semi_global = iteration % 3 != 0;
+            let wide = iteration % 4 >= 2;
+            let qlen = 5 + next() as usize % 110;
+            let query = random_letters(&mut next, qlen, 25);
+            let cbs: Vec<i8> = if iteration % 5 < 2 {
+                (0..qlen).map(|_| (next() % 7) as i8 - 3).collect()
+            } else {
+                Vec::new()
+            };
+            let count = 1 + next() as usize % if wide { 16 } else { 32 };
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|lane| {
+                    if lane % 6 == 2 {
+                        // A related subject so that scores reach the tier
+                        // limits and alignments start at different columns.
+                        let start = next() as usize % qlen;
+                        let mut s = query[start..].to_vec();
+                        for letter in s.iter_mut() {
+                            if next() % 6 == 0 {
+                                *letter = (next() % 25) as Letter;
+                            }
+                        }
+                        if s.is_empty() {
+                            s.push(0);
+                        }
+                        s
+                    } else {
+                        let len = 1 + next() as usize % 150;
+                        random_letters(&mut next, len, 25)
+                    }
+                })
+                .collect();
+            let targets: Vec<_> = subjects
+                .iter()
+                .enumerate()
+                .map(|(lane, subject)| {
+                    let d_end = 1 + next() as i32 % (qlen as i32 + 20) - 10;
+                    let width = 1 + next() as i32 % 60;
+                    TraceTarget {
+                        subject,
+                        d_begin: d_end - width,
+                        d_end,
+                        matrix: if iteration % 7 == 3 && lane % 4 == 1 { Some(&adjusted) } else { None },
+                        matrix_scale: 1,
+                    }
+                })
+                .collect();
+            let g = geometry::<32>(qlen, &targets);
+            checked_delayed += g.subject_start[..count].iter().filter(|&&s| s < 0).count();
+            let expected = banded_model(&query, &targets, matrix, &cbs, semi_global, wide);
+            for (name, batch) in banded_kernels(&query, &targets, matrix, &cbs, semi_global, wide, &mut scratch) {
+                for (lane, &(want, overflow)) in expected.iter().enumerate() {
+                    assert_eq!(
+                        batch.overflow_mask & (1 << lane) != 0,
+                        overflow,
+                        "{name} it {iteration} lane {lane} semi {semi_global} wide {wide}"
+                    );
+                    assert_eq!(
+                        batch.endpoints[lane], want,
+                        "{name} it {iteration} lane {lane} semi {semi_global} wide {wide}"
+                    );
+                }
+            }
+        }
+        assert!(checked_delayed > 500, "{checked_delayed}");
+    }
+
+    /// R8-RR-1: a semi-global target scores the same alone and in a batch
+    /// with targets whose diagonals end earlier (its lane then runs columns
+    /// before its subject starts), for every kernel.  The target's best
+    /// alignment starts at its first subject letter on the lowest diagonal
+    /// of its band, a start the pre-start columns must leave open (upstream
+    /// keeps the band's bottom cells at zero there; the regression put them
+    /// at the lane minimum).  Without CBS the pre-start cells are never
+    /// positive, so the batch cannot score higher either.
+    #[test]
+    fn semi_global_target_scores_the_same_alone_and_in_a_batch() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let mut state = 0x0a1e_7e57_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut scratch = EndpointScratch::default();
+        for iteration in 0..40 {
+            let wide = iteration % 2 == 1;
+            let qlen = 70 + next() as usize % 60;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let d_end = 12 + (next() % 10) as i32;
+            // The target under test: a near copy of the query from position
+            // `d_end - 1` (short enough to stay inside the byte tier).
+            let len = if wide { 30 + next() as usize % 10 } else { 8 + next() as usize % 6 };
+            let start = d_end as usize - 1;
+            let mut subject = query[start..start + len].to_vec();
+            subject[len / 2] = (subject[len / 2] + 1) % 20;
+            let others: Vec<Vec<Letter>> = (0..if wide { 15 } else { 31 })
+                .map(|_| (0..20 + next() as usize % 80).map(|_| (next() % 20) as Letter).collect())
+                .collect();
+            let tested = TraceTarget {
+                subject: &subject,
+                d_begin: -3 - (next() % 5) as i32,
+                d_end,
+                matrix: None,
+                matrix_scale: 1,
+            };
+            let mut batch = vec![tested];
+            for other in &others {
+                // Smaller d_end: these lanes start first, so the tested lane
+                // runs `tested.d_end - d_end` columns before its subject.
+                let d_end = -((next() % 15) as i32);
+                batch.push(ordinary(other, d_end - 1 - (next() % 30) as i32, d_end));
+            }
+            let alone = banded_kernels(&query, &[tested], &matrix, &[], true, wide, &mut scratch);
+            let together = banded_kernels(&query, &batch, &matrix, &[], true, wide, &mut scratch);
+            let g = geometry::<32>(qlen, &batch);
+            assert!(g.subject_start[0] < 0);
+            for ((name, a), (_, b)) in alone.iter().zip(&together) {
+                assert_eq!(a.overflow_mask & 1, b.overflow_mask & 1, "{name} it {iteration}");
+                if a.overflow_mask & 1 == 0 {
+                    assert_eq!(a.endpoints[0], b.endpoints[0], "{name} it {iteration} wide {wide}");
+                    assert!(a.endpoints[0].score > 0);
+                }
             }
         }
     }

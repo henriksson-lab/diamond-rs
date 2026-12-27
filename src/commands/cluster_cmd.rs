@@ -7,7 +7,7 @@
 
 use crate::util::io::source_c_path;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,17 +187,11 @@ enum NativeBlockSource {
     Spill(Arc<SpillFile>),
 }
 
+/// Length-sort spill file: unlinked at creation (as upstream `TempFile`)
+/// and read back through its descriptor, so an interrupted run leaves
+/// nothing behind (EP-1).
 struct SpillFile {
-    path: PathBuf,
-    no_unlink: bool,
-}
-
-impl Drop for SpillFile {
-    fn drop(&mut self) {
-        if !self.no_unlink {
-            let _ = std::fs::remove_file(source_c_path(&self.path).as_ref());
-        }
-    }
+    scratch: crate::util::io::ScratchFile,
 }
 
 /// Apply `Block::length_sorted` at the same linear self-search boundary as
@@ -285,7 +279,7 @@ impl NativeBlock {
                 (records, original_oids)
             }
             NativeBlockSource::Spill(file) => {
-                read_spill_records(&file.path, self.options.file_buffer_size)?
+                read_spill_records(&file.scratch, self.options.file_buffer_size)?
             }
         };
         if records.len() != self.sequence_count as usize {
@@ -418,19 +412,13 @@ fn create_spill_file(
     options: &NativeOptions,
     no_unlink: bool,
 ) -> io::Result<(Arc<SpillFile>, BufWriter<File>)> {
-    let directory = options.tmpdir.clone();
-    let data =
-        crate::util::io::TempFileData::init_in(false, directory, true).map_err(io::Error::other)?;
-    let path = PathBuf::from(&data.name);
-    drop(data);
-    let file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .create(cfg!(windows))
-        .open(source_c_path(&path).as_ref())
-        .map_err(|error| crate::util::io::FileOpenError::into_io(&path, error))?;
+    let scratch = crate::util::io::ScratchFile::create(&options.tmpdir, no_unlink)?;
+    let file = scratch
+        .file()
+        .try_clone()
+        .map_err(|error| crate::util::io::FileOpenError::into_io(scratch.path(), error))?;
     Ok((
-        Arc::new(SpillFile { path, no_unlink }),
+        Arc::new(SpillFile { scratch }),
         BufWriter::with_capacity(options.file_buffer_size, file),
     ))
 }
@@ -449,13 +437,10 @@ fn write_spill_record(out: &mut BufWriter<File>, oid: OId, record: &FastaRecord)
 }
 
 fn read_spill_records(
-    path: &Path,
+    scratch: &crate::util::io::ScratchFile,
     buffer_size: usize,
 ) -> Result<(Vec<FastaRecord>, Vec<OId>), String> {
-    let mut input = BufReader::with_capacity(
-        buffer_size,
-        File::open(source_c_path(&(path)).as_ref()).map_err(|error| error.to_string())?,
-    );
+    let mut input = BufReader::with_capacity(buffer_size, scratch.reader_at(0));
     let mut records = Vec::new();
     let mut original_oids = Vec::new();
     loop {
@@ -1008,11 +993,7 @@ impl CascadedWrapperBackend for NativeBackend {
     }
 
     fn database_name(&self, database: &Self::Database) -> String {
-        database
-            .path
-            .to_str()
-            .expect("Non-UTF8 OS path; use native owner path")
-            .to_owned()
+        database.path.to_string_lossy().into_owned()
     }
 
     fn database_is_blast(&self, _database: &Self::Database) -> bool {
@@ -1904,14 +1885,17 @@ mod tests {
             assert_eq!(item.block.original_oids, item.super_block_id_to_oid);
         }
 
+        // EP-1: the spill files are unlinked at creation and read back
+        // through their descriptors.
         let spill_paths = blocks
             .iter()
             .map(|item| match item.block.source.as_ref().unwrap() {
-                NativeBlockSource::Spill(file) => file.path.clone(),
+                NativeBlockSource::Spill(file) => file.scratch.path().to_path_buf(),
                 NativeBlockSource::Input(_) => panic!("expected spill-backed super-block"),
             })
             .collect::<Vec<_>>();
-        assert!(spill_paths.iter().all(|path| path.exists()));
+        #[cfg(unix)]
+        assert!(spill_paths.iter().all(|path| !path.exists()));
         drop(blocks);
         assert!(spill_paths.iter().all(|path| !path.exists()));
         let _ = std::fs::remove_file(input);

@@ -13,6 +13,12 @@ fn main() {
     // before main, so the executable captures and restores the original value.
     #[cfg(unix)]
     source_signals::restore();
+    // Named temporary files that must stay reachable by path (stream input
+    // copies) are unlinked on exit() and on terminating signals (EP-1).
+    #[cfg(unix)]
+    diamond::util::io::scratch_file::enable_process_cleanup(
+        source_signals::install_temporary_cleanup,
+    );
     // A panic on any thread is a bug; report it like other fatal errors and
     // exit instead of leaving sibling threads waiting on a lost result.
     diamond::util::panic_guard::install_process_hook();
