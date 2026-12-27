@@ -1,0 +1,6 @@
+translated_query	single_domain	1	234	2.88e-59	176
+translated_query	reordered	1	234	1.83e-55	176
+translated_query	sp|P00001.1|mixed	1	234	1.83e-55	176
+reverse_query	single_domain	1137	904	2.88e-59	176
+reverse_query	reordered	1137	904	1.83e-55	176
+reverse_query	sp|P00001.1|mixed	1137	904	1.83e-55	176

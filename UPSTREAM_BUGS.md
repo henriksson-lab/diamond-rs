@@ -238,6 +238,7 @@ cmp mat5.tsv mat261.tsv && echo identical
 - Upstream location: `src/masking/masking.cpp:141-149`. `cbrc::LambdaCalculator` fails for PAM250 and returns `lambda_ = -1` (`src/lib/tantan/LambdaCalculator.cc:191`). The result is used unchecked in `exp(lambda * score)`, which inverts the likelihood ratios, so tantan masks almost every residue.
 - Reproduction (common setup): `diamond blastp -q q.faa -d db -o out.tsv --matrix PAM250`, then the same with `--masking 0`
 - Observed (upstream 2.1.24): "0 queries aligned." With `--masking 0`: 20 queries aligned. The other built-in matrices (e.g. PAM70) are unaffected.
+- The same happens with an asymmetric `--custom-matrix` (a BLOSUM62 variant with an asymmetric entry, gap 11/1): upstream indexes 7 of 24,252 query seeds and reports 0 hits; with `--masking 0` it reports 618 hits, the same as the port with default masking (audit round 6).
 - Expected: masking similar to other matrices.
 - Suggested fix: if `lc.lambda() <= 0` (calculation failed), fall back to the matrix's ungapped Karlin lambda, or warn and disable tantan.
 
@@ -682,3 +683,20 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 
 ### recluster fails with "Error: Block::ids()"
 - `diamond recluster -d db.faa --clusters <upstream cluster output> -p 2` stops with "Computing alignments... Error: Block::ids()" on a 2,902-protein set: `Block::ids()` (`data/block/block.h:54-62`) throws when the block was loaded without titles. The call site was not traced. The port completes (2,902 rows, identical across `-p` and repeats).
+
+## Additional upstream bugs found in audit round 6
+
+### `--swipe --iterate` reports every hit once per round (OD-2)
+- `run/double_indexed.cpp:261-262` passes the iteration's already-aligned query mask (`query_skip`) only to seed enumeration (`search/stage0.cpp:142` and the seed-set builders). `--swipe` has no seed stage, so each iteration round aligns and writes every query again: on parity-sweep/d1, `--swipe --iterate` gives 617 rows (155 distinct; `--swipe` alone 156 rows) and `--swipe --iterate fast` exactly 2x. The later copies also carry the wrong subject label (the `--iterate` labeling bug above). The port applies the mask in the full-matrix path as well, so `--swipe --iterate` equals `--swipe` (deliberate divergence).
+
+### `--iterate` with more than one round crashes with `-f 102` and fails with `-f 100` (OD-3)
+- `blastp --iterate -f 102` ends with SIGBUS (rc 138) and no output (a single-round `--iterate faster -f 102` works); `blastp --iterate -f 100 -o x.daa` (also `--iterate faster`) fails with "Error: Unexpected end of file." and leaves an empty DAA. The iterated join (`run/double_indexed.cpp:491` onward, `output/join_blocks.cpp`) was not traced further. The port writes the `-f 102` output (200 rows on parity2/tax1) and a valid DAA whose `view` equals its `--iterate` tabular output.
+
+### Blocked or iterated blastp with `full_sseq` exits with an empty message (OD-3)
+- `blastp -b 0.00002 -c 1 -f 6 qseqid sseqid full_sseq` (or with `--iterate`) exits 1 with `Error: ` and no text, as for blastx -F above. The port's output equals the unblocked run.
+
+### `-g` of 2^61 or more wraps the ranking table size and segfaults (R6-3)
+- `run/double_indexed.cpp:314` allocates `new RankingTable(query_seqs.size() * config.global_ranking_targets / align_mode.query_contexts)`; the size_t product wraps (120 x 2^61 = 0 mod 2^64), a too-small table is allocated and written out of bounds: SIGSEGV (rc 139). 2^60 and 2^63-1 give "Error: vector". The port caps the width at the database size and rejects only widths above 2^60-1 ("cannot create std::vector larger than max_size()").
+
+### realign/recluster/reassign hang on a FIFO `-d` (R6-4)
+- With `-d` a named pipe, the database is opened, read in a metadata pass and then rewound/reopened; the pipe has no writer left, so the reopen or read blocks forever (killed by `timeout 20` for all three commands). The port reads a stream input once into a temporary copy, and its output equals the run from the file.

@@ -2680,6 +2680,11 @@ pub(crate) fn requested_search_taxonomy_flags(config: &BlastpConfig) -> Sequence
     if config.taxon_k != 0 || !config.taxonlist.is_empty() || !config.taxon_exclude.is_empty() {
         flags |= SequenceFileFlags::TAXON_MAPPING | SequenceFileFlags::TAXON_NODES;
     }
+    // C++ run/double_indexed.cpp:794: taxon culling needs the rank table to
+    // map targets to species (TargetCulling counts per species taxon).
+    if config.taxon_k != 0 {
+        flags |= SequenceFileFlags::TAXON_RANKS;
+    }
     if config.include_lineage
         && config
             .outfmt
@@ -5949,6 +5954,11 @@ fn run_impl(
     } else {
         Flags::NONE
     };
+    let swipe_round_skips = |query_idx: usize| {
+        config.swipe_all
+            && round_skip
+                .is_some_and(|skip| query_idx < skip.size() as usize && skip.get(query_idx))
+    };
     let process_query = |(query_idx, query_rec, query_hits): (
         usize,
         &fasta::ByteFastaRecord,
@@ -5956,6 +5966,13 @@ fn run_impl(
     )|
      -> io::Result<QueryOutput> {
         if !config.swipe_all && query_hits.is_empty() {
+            return Ok(QueryOutput::Skip);
+        }
+        // Deliberate divergence (UPSTREAM_BUGS.md, "--swipe --iterate"): C++
+        // applies the iteration's already-aligned mask only to seed
+        // enumeration, so full-matrix rounds re-align and re-report every
+        // query. Apply the same mask to the SWIPE path.
+        if swipe_round_skips(query_idx) {
             return Ok(QueryOutput::Skip);
         }
         let query = &query_rec.sequence;
@@ -6321,6 +6338,9 @@ fn run_impl(
          -> io::Result<QueryOutput> {
             if config.frame_shift == 0 && !config.swipe_all && query_hits.iter().all(Vec::is_empty)
             {
+                return Ok(QueryOutput::Skip);
+            }
+            if swipe_round_skips(query_idx) {
                 return Ok(QueryOutput::Skip);
             }
             debug_assert_eq!(query_hits.len(), 6);

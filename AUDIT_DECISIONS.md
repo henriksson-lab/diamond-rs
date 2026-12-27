@@ -584,3 +584,88 @@ accepts go behind the opt-in `validateinput` cargo feature.
   the result.
 - deepclust b.faa `-p 1` (needs both D5-1 and `current_ref_block` fixed in
   upstream) not verified.
+
+## Round 6 (2026-12-27)
+
+### Fixed
+- **`--taxon-k` kept one target per query in blocked and `--iterate` runs
+  (OD-1, High).** `requested_search_taxonomy_flags` (`commands/blastp.rs`)
+  added `TAXON_MAPPING | TAXON_NODES` for `--taxon-k` but not `TAXON_RANKS`,
+  which upstream adds for taxon culling (`run/double_indexed.cpp:794`).
+  Without the rank table `species_rank_ids` found no species, and
+  `TargetCulling::cull_records` (`taxons_exceeded 0 == taxon_ids.len() 0`)
+  rejected every target after the first. Hidden when an output field needs
+  ranks (`sphylums`, ...). The same function feeds every search path
+  (unblocked, blocked join, multiprocessing, blastx); clustering never sets
+  `taxon_k`, and `run/double_indexed.rs` already had the upstream rule.
+  `work/options-diff/taxk.sh` (blocked `-b 0.00002 -c 1`, `-b 0.001`,
+  `--taxon-k 2 -k 50`, `--top 20`, `--iterate`, `-f 0`, `-f 102`, `-f 100`
+  viewed) is now byte-identical to upstream in all 12 cases (was 200/5000
+  rows etc.). Regression test `blocked_taxon_k_without_rank_fields_matches_upstream`
+  (`tests/native_block_taxonomy.rs`, upstream-generated expected files,
+  blastp and blastx, `--taxon-k 1/2`).
+- **`--swipe --iterate` repeated every hit once per round (OD-2).** Deliberate
+  divergence (UPSTREAM_BUGS.md): upstream applies the already-aligned mask
+  only to seed enumeration, so the full-matrix path re-aligned every query in
+  every round. The port now skips queries in the round's `round_query_skip`
+  mask in the SWIPE path too (`process_query` and `process_translated_query`
+  in `commands/blastp.rs`). `--swipe --iterate` and `--swipe --iterate fast`
+  are byte-identical to `--swipe` (156 rows on parity-sweep/d1, was 617/312);
+  on a set with equal-score hits only the order of tied rows differs (the
+  iterated run goes through the join, as without `--swipe`). Test `swipe_iterate_reports_each_hit_once` (`tests/native_round6_cli.rs`).
+- **Stream detection treated every `/dev/` path as a stream (R6-2).**
+  `is_stream_input` (`commands/cluster_database.rs`, used by
+  realign/recluster/reassign and cluster/linclust/deepclust) returned true
+  for any path under `/dev/`, so a regular file on a RAM disk such as
+  `/dev/shm/db.faa` was copied byte for byte into the temporary directory
+  first (double disk use; a read-only or small tmpdir failed). Now only `-`,
+  `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N` count by name (they may
+  share the file offset with an inherited descriptor); every other path is
+  classified by metadata (FIFO, character device, socket = stream; regular
+  file or directory = opened directly). Unit test `stream_input_classifier`
+  (aliases, nonexistent `/dev/shm/...`, `/dev/null`, a regular file, a
+  directory, a FIFO).
+- **ALP kept a deep copy of the `alp_data` tables per realization (R6-1).**
+  Each `alp` object owns a clone of `alp_data` (C++ holds an `alp_data*`);
+  the clone copied `d_smatr`, the `d_RR*` vectors and sums, `d_is`
+  (importance sampling tables, `d_exp_s`) and `d_r_i_dot`/`d_r_dot_j`, about
+  19 KB per object and ~20,500 live objects for the asymmetric matrix at
+  11/1. These read-only tables are now `Arc`-shared (`stats/sls_alp_data.rs`;
+  built once, `Arc::make_mut` only while the sole owner sets them up), so a
+  clone copies only scalars and the small randomization record. The
+  `MemoryCounter` accounting is untouched (it charges C++ `sizeof` constants,
+  not Rust sizes). Max RSS, before -> after (upstream): asymr 11/1
+  954 -> 448 MB (351), diag 11/1 437 -> 283 (251), diag 15/2 134 -> 52 (47),
+  dbl 30/5 111 -> 48 (46), trip 45/2 140 -> 53 (46); the memory-limited
+  dbl 15000/1500 and trip 18000/1800 cases use the same RSS as upstream
+  (1674/1675 MB, 1431/1435 MB). Lambda/K and output are unchanged and equal
+  upstream for all of these (asymr differs from upstream only through the
+  tantan bug) and for the fix7 matcmp set (5 matrices x cbs 0/1). The
+  remaining ~100 MB in the asymr case are per-object states and allocator
+  overhead, which C++ has too in a different layout.
+- **`--masking` is matched exactly, as upstream.** Rust accepted `SEG`,
+  `NONE`, `Tantan` (case-insensitive); upstream's
+  `EnumTraits<MaskingMode>::from_string` is an exact-case map and rejects
+  them. Decision: reject like upstream (no reason to accept more), and list
+  the permitted values in upstream's order ("none, seg, tantan"; `0`/`1`
+  are accepted but unlisted, as upstream). Applies to search, cluster and
+  view (`dispatch_os.rs`, `view.rs`, `MaskingMode::parse`).
+
+### Decisions
+- **Upstream-only bugs recorded, port unaffected:** `--iterate` with more
+  than one round and `-f 102` (SIGBUS) or `-f 100` ("Unexpected end of
+  file.", empty DAA); blocked/iterated blastp `full_sseq` (empty `Error: `);
+  `-g` >= 2^61 (size_t wrap, SIGSEGV; R6-3); realign/recluster/reassign hang
+  on a FIFO `-d` (R6-4); the PAM250 tantan entry now also covers asymmetric
+  custom matrices. All in UPSTREAM_BUGS.md.
+- **Kept as is (low severity, options-diff):**
+  - `getseq --seq 0` fails "Invalid sequence number: 0" (upstream prints
+    nothing; `atoi - 1` wraps): strict-parsing policy.
+  - The `-o` file is not created/truncated when option validation fails
+    (upstream truncates it before failing): no valid run is affected and
+    keeping the old file is safer.
+  - gzip header OS byte 0x03 vs upstream 0x13: the decompressed content is
+    identical; the byte is informational.
+  - Multiprocessing work-file names (`align_todo_0` vs `align_todo_000000`):
+    the worker formats cannot be mixed between the builds anyway, and the
+    upstream macOS build hangs (U2).

@@ -3,6 +3,7 @@
 use std::fs;
 use std::ops::AddAssign;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::stats::sls_alp_regression::alp_reg;
 use crate::stats::sls_basic::{random_seed_from_time, round, Error, Tmax, Tmax4, Tmin};
@@ -99,19 +100,23 @@ pub struct alp_data {
     pub d_smatr_symmetric_flag: bool,
     pub d_number_of_AA: i64,
     pub d_number_of_AA_smatr: i64,
-    pub d_smatr: Vec<Vec<i64>>,
-    pub d_RR1: Vec<f64>,
-    pub d_RR1_sum: Vec<f64>,
-    pub d_RR1_sum_elements: Vec<i64>,
-    pub d_RR2: Vec<f64>,
-    pub d_RR2_sum: Vec<f64>,
-    pub d_RR2_sum_elements: Vec<i64>,
+    // The tables below are read-only once the data is set up. C++ `alp`
+    // objects hold an `alp_data*`; the port's `alp` objects hold clones of
+    // `alp_data`, so the tables are shared through `Arc` instead of being
+    // deep-copied into every realization object (audit R6-1).
+    pub d_smatr: Arc<Vec<Vec<i64>>>,
+    pub d_RR1: Arc<Vec<f64>>,
+    pub d_RR1_sum: Arc<Vec<f64>>,
+    pub d_RR1_sum_elements: Arc<Vec<i64>>,
+    pub d_RR2: Arc<Vec<f64>>,
+    pub d_RR2_sum: Arc<Vec<f64>>,
+    pub d_RR2_sum_elements: Arc<Vec<i64>>,
     pub d_random_seed: i64,
     pub d_randout: String,
     pub d_memory_size_in_MB: MemoryCounter,
-    pub d_is: Option<Box<importance_sampling>>,
-    pub d_r_i_dot: Vec<f64>,
-    pub d_r_dot_j: Vec<f64>,
+    pub d_is: Option<Arc<importance_sampling>>,
+    pub d_r_i_dot: Arc<Vec<f64>>,
+    pub d_r_dot_j: Arc<Vec<f64>>,
     pub d_minimum_realizations_number: i64,
     pub d_sentinels_flag: bool,
     pub d_dim1_tmp: i64,
@@ -701,9 +706,9 @@ impl alp_data {
         let mut data = Self {
             d_rand_flag: false,
             d_number_of_AA: alphabetSize_,
-            d_smatr: substitutionScoreMatrix_.to_vec(),
-            d_RR1: letterFreqs1_.to_vec(),
-            d_RR2: letterFreqs2_.to_vec(),
+            d_smatr: Arc::new(substitutionScoreMatrix_.to_vec()),
+            d_RR1: Arc::new(letterFreqs1_.to_vec()),
+            d_RR2: Arc::new(letterFreqs2_.to_vec()),
             d_rand_all: Some(Box::new(struct_for_randomization::default())),
             ..Self::default()
         };
@@ -740,12 +745,14 @@ impl alp_data {
             } else {
                 1e99
             };
-        let (rr1_sum, rr1_sum_elements) = Self::calculate_RR_sum(&mut data.d_RR1, alphabetSize_)?;
-        data.d_RR1_sum = rr1_sum;
-        data.d_RR1_sum_elements = rr1_sum_elements;
-        let (rr2_sum, rr2_sum_elements) = Self::calculate_RR_sum(&mut data.d_RR2, alphabetSize_)?;
-        data.d_RR2_sum = rr2_sum;
-        data.d_RR2_sum_elements = rr2_sum_elements;
+        let (rr1_sum, rr1_sum_elements) =
+            Self::calculate_RR_sum(Arc::make_mut(&mut data.d_RR1).as_mut_slice(), alphabetSize_)?;
+        data.d_RR1_sum = Arc::new(rr1_sum);
+        data.d_RR1_sum_elements = Arc::new(rr1_sum_elements);
+        let (rr2_sum, rr2_sum_elements) =
+            Self::calculate_RR_sum(Arc::make_mut(&mut data.d_RR2).as_mut_slice(), alphabetSize_)?;
+        data.d_RR2_sum = Arc::new(rr2_sum);
+        data.d_RR2_sum_elements = Arc::new(rr2_sum_elements);
         Ok(data)
     }
 
@@ -758,20 +765,20 @@ impl alp_data {
         mut rand_: i64,
     ) -> Result<(), Error> {
         let (smatr, number_of_AA_smatr) = Self::read_smatr(smatr_file_name_)?;
-        self.d_smatr = smatr;
+        self.d_smatr = Arc::new(smatr);
         self.d_number_of_AA_smatr = number_of_AA_smatr;
 
         let (rr1, rr1_sum, rr1_sum_elements, number_of_AA_RR1) =
             Self::read_RR_with_sum(RR1_file_name_)?;
-        self.d_RR1 = rr1;
-        self.d_RR1_sum = rr1_sum;
-        self.d_RR1_sum_elements = rr1_sum_elements;
+        self.d_RR1 = Arc::new(rr1);
+        self.d_RR1_sum = Arc::new(rr1_sum);
+        self.d_RR1_sum_elements = Arc::new(rr1_sum_elements);
 
         let (rr2, rr2_sum, rr2_sum_elements, number_of_AA_RR2) =
             Self::read_RR_with_sum(RR2_file_name_)?;
-        self.d_RR2 = rr2;
-        self.d_RR2_sum = rr2_sum;
-        self.d_RR2_sum_elements = rr2_sum_elements;
+        self.d_RR2 = Arc::new(rr2);
+        self.d_RR2_sum = Arc::new(rr2_sum);
+        self.d_RR2_sum_elements = Arc::new(rr2_sum_elements);
 
         if number_of_AA_RR1 == number_of_AA_smatr {
             self.d_number_of_AA = number_of_AA_smatr;
@@ -933,7 +940,7 @@ impl alp_data {
             &self.d_RR1,
             &self.d_RR2,
         )?;
-        self.d_is = Some(Box::new(is));
+        self.d_is = Some(Arc::new(is));
         // C++: importance_sampling's constructor counts its two tables, then
         // alp_data adds sizeof(d_is) (a pointer).
         self.d_memory_size_in_MB += (std::mem::size_of::<f64>() + 16) as f64
@@ -941,29 +948,31 @@ impl alp_data {
             / mb_bytes;
         self.d_memory_size_in_MB += 8.0 / mb_bytes;
 
-        self.d_r_i_dot = vec![0.0; self.d_number_of_AA as usize];
-        self.d_r_dot_j = vec![0.0; self.d_number_of_AA as usize];
+        let mut r_i_dot = vec![0.0; self.d_number_of_AA as usize];
+        let mut r_dot_j = vec![0.0; self.d_number_of_AA as usize];
         let is_ref = self.d_is.as_ref().unwrap();
         for k in 0..self.d_number_of_AA as usize {
-            self.d_r_i_dot[k] = 0.0;
+            r_i_dot[k] = 0.0;
             if self.d_RR1[k] != 0.0 {
                 for i in 0..self.d_number_of_AA as usize {
                     if self.d_RR2[i] != 0.0 {
-                        self.d_r_i_dot[k] += is_ref.d_exp_s[k][i] * self.d_RR2[i];
+                        r_i_dot[k] += is_ref.d_exp_s[k][i] * self.d_RR2[i];
                     }
                 }
             }
         }
         for k in 0..self.d_number_of_AA as usize {
-            self.d_r_dot_j[k] = 0.0;
+            r_dot_j[k] = 0.0;
             if self.d_RR2[k] != 0.0 {
                 for i in 0..self.d_number_of_AA as usize {
                     if self.d_RR1[i] != 0.0 {
-                        self.d_r_dot_j[k] += is_ref.d_exp_s[i][k] * self.d_RR1[i];
+                        r_dot_j[k] += is_ref.d_exp_s[i][k] * self.d_RR1[i];
                     }
                 }
             }
         }
+        self.d_r_i_dot = Arc::new(r_i_dot);
+        self.d_r_dot_j = Arc::new(r_dot_j);
 
         self.d_memory_size_in_MB +=
             (std::mem::size_of::<f64>() as f64 * self.d_number_of_AA as f64 * 2.0) / mb_bytes;
@@ -981,16 +990,17 @@ impl alp_data {
     }
 
     pub fn release_memory(&mut self) {
-        self.d_RR1.clear();
-        self.d_RR1_sum.clear();
-        self.d_RR1_sum_elements.clear();
-        self.d_RR2.clear();
-        self.d_RR2_sum.clear();
-        self.d_RR2_sum_elements.clear();
-        self.d_smatr.clear();
+        // Drops this owner's share of the tables (other clones keep theirs).
+        self.d_RR1 = Arc::default();
+        self.d_RR1_sum = Arc::default();
+        self.d_RR1_sum_elements = Arc::default();
+        self.d_RR2 = Arc::default();
+        self.d_RR2_sum = Arc::default();
+        self.d_RR2_sum_elements = Arc::default();
+        self.d_smatr = Arc::default();
         self.d_is = None;
-        self.d_r_i_dot.clear();
-        self.d_r_dot_j.clear();
+        self.d_r_i_dot = Arc::default();
+        self.d_r_dot_j = Arc::default();
         self.d_rand_all = None;
         self.d_memory_size_in_MB.set(0.0);
     }
@@ -1610,8 +1620,8 @@ mod tests {
         assert_eq!(data.d_epen2, 3);
         assert!(data.d_insertions_after_deletions);
         assert_eq!(data.d_minimum_realizations_number, 40);
-        assert_eq!(data.d_RR1_sum, vec![0.5, 1.0]);
-        assert_eq!(data.d_RR2_sum_elements, vec![0, 1]);
+        assert_eq!(*data.d_RR1_sum, vec![0.5, 1.0]);
+        assert_eq!(*data.d_RR2_sum_elements, vec![0, 1]);
         assert!(data.d_is.is_some());
         assert_eq!(data.d_r_i_dot.len(), 2);
         assert_eq!(data.d_r_dot_j.len(), 2);

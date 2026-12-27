@@ -18,7 +18,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Temporary copy of a stream input (`-`, a pipe or a /dev path). The
+/// Temporary copy of a stream input (`-`, a pipe, a descriptor alias or a device). The
 /// clustering workflows read their database several times (metadata pass,
 /// rewind, block loading), but a stream can be read only once and stdin can
 /// be adopted only once. Upstream reads such an input once; the port copies it
@@ -37,15 +37,33 @@ impl Drop for StreamInputCopy {
     }
 }
 
-/// True for `-`, paths under /dev/ and any existing non-regular, non-directory
-/// file (FIFO, character device, socket).
+/// True for `-`, the descriptor aliases `/dev/stdin`, `/dev/fd/*` and
+/// `/proc/self/fd/*` (on macOS these share the file offset with the
+/// inherited descriptor, so they are read once even when they name a regular
+/// file), and any existing non-regular, non-directory file (FIFO, character
+/// device, socket). Every other path, including regular files under /dev
+/// (e.g. /dev/shm on Linux), is opened directly.
 pub(crate) fn is_stream_input(path: &Path) -> bool {
-    if path == Path::new("-") || path.starts_with("/dev/") {
-        return true;
-    }
-    std::fs::metadata(source_c_path(path).as_ref())
-        .map(|metadata| !metadata.is_file() && !metadata.is_dir())
-        .unwrap_or(false)
+    is_stream_alias(path)
+        || std::fs::metadata(source_c_path(path).as_ref())
+            .map(|metadata| is_stream_file_type(&metadata.file_type()))
+            .unwrap_or(false)
+}
+
+fn is_stream_alias(path: &Path) -> bool {
+    path == Path::new("-")
+        || path == Path::new("/dev/stdin")
+        || stream_alias_child(path, "/dev/fd")
+        || stream_alias_child(path, "/proc/self/fd")
+}
+
+/// A direct child of `dir` (`/dev/fd/0`, not `/dev/fd` or `/dev/fd/0/x`).
+fn stream_alias_child(path: &Path, dir: &str) -> bool {
+    path.parent() == Some(Path::new(dir)) && path.file_name().is_some()
+}
+
+fn is_stream_file_type(file_type: &std::fs::FileType) -> bool {
+    !file_type.is_file() && !file_type.is_dir()
 }
 
 /// Copy a stream input byte for byte (compressed input stays compressed, so
@@ -552,6 +570,54 @@ impl ClusterRealignDatabase for NativeDatabase {
 #[cfg(test)]
 mod byte_tests {
     use super::*;
+    #[test]
+    fn stream_input_classifier() {
+        for path in [
+            "-",
+            "/dev/stdin",
+            "/dev/fd/0",
+            "/dev/fd/7",
+            "/proc/self/fd/3",
+        ] {
+            assert!(is_stream_input(Path::new(path)), "{path}");
+        }
+        // Not descriptor aliases; nonexistent, so no metadata either.
+        for path in [
+            "/dev/shm/diamond-no-such-db.faa",
+            "/dev/diamond-no-such-file",
+            "/dev/fd/0/x",
+            "./-",
+            "dev/stdin",
+        ] {
+            assert!(!is_stream_input(Path::new(path)), "{path}");
+        }
+        // Character device by metadata.
+        assert!(is_stream_input(Path::new("/dev/null")));
+        // Regular files and directories are opened directly.
+        let dir = std::env::temp_dir().join(format!(
+            "diamond-stream-classify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("db.faa");
+        std::fs::write(&file, b">a\nACGT\n").unwrap();
+        assert!(!is_stream_input(&file));
+        assert!(!is_stream_input(&dir));
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(is_stream_input(&fifo));
+            std::fs::remove_file(&fifo).unwrap();
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
     #[test]
     fn raw_cluster_mapping_uses_byte_labels_and_actual_text_reader() {
         let database = NativeDatabase::from_records(vec![FastaRecord {

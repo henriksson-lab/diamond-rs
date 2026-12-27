@@ -3331,7 +3331,7 @@ mod tests {
     #[test]
     fn test_symmetric_parameters_for_asymmetric_scheme_keeps_values() {
         let mut data = test_data();
-        data.d_RR2 = vec![0.25, 0.75];
+        data.d_RR2 = vec![0.25, 0.75].into();
         let mut sim = alp_sim::new_empty(data).unwrap();
         sim.m_AI = 2.0;
         sim.m_AJ = 4.0;

@@ -64,12 +64,13 @@ impl MaskingMode {
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s.to_lowercase().as_str() {
+        // C++ `EnumTraits<MaskingMode>::from_string`: exact case.
+        match s {
             "0" | "none" => Ok(MaskingMode::None),
             "1" | "tantan" => Ok(MaskingMode::Tantan),
             "seg" => Ok(MaskingMode::BlastSeg),
             _ => Err(format!(
-                "Invalid value for string field: {}. Permitted values: none, tantan, seg",
+                "Invalid value for string field: {}. Permitted values: none, seg, tantan",
                 s
             )),
         }
@@ -560,8 +561,10 @@ mod tests {
         assert_eq!(MaskingMode::BlastSeg.to_string(), "seg");
         assert_eq!(
             MaskingMode::parse("x").unwrap_err(),
-            "Invalid value for string field: x. Permitted values: none, tantan, seg"
+            "Invalid value for string field: x. Permitted values: none, seg, tantan"
         );
+        assert!(MaskingMode::parse("SEG").is_err());
+        assert!(MaskingMode::parse("Tantan").is_err());
     }
 
     #[test]

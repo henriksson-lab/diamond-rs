@@ -131,7 +131,7 @@ fn prepare_source_output(
     input.frame_shift = runtime.frame_shift;
     input.global_ranking_targets = runtime.global_ranking;
     input.multiprocessing = runtime.multiprocessing;
-    input.masking = match runtime.masking.to_ascii_lowercase().as_slice() {
+    input.masking = match runtime.masking.as_slice() {
         b"" | b"1" | b"tantan" => crate::masking::MaskingMode::Tantan,
         b"0" | b"none" => crate::masking::MaskingMode::None,
         b"seg" => crate::masking::MaskingMode::BlastSeg,
@@ -139,7 +139,7 @@ fn prepare_source_output(
             return Err(raw_error(
                 b"Invalid value for string field: ",
                 &runtime.masking,
-                b". Permitted values: none, tantan, seg",
+                b". Permitted values: none, seg, tantan",
             ))
         }
     };

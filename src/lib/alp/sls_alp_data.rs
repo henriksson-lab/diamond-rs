@@ -55,8 +55,8 @@ mod tests {
         let mut data = small_data();
         assert_eq!(MB_BYTES, 1_048_576.0);
         assert_eq!(data.d_number_of_AA, 2);
-        assert_eq!(data.d_smatr, [[-2, 1], [1, -2]]);
-        assert_eq!(data.d_RR1_sum, [0.5, 1.0]);
+        assert_eq!(*data.d_smatr, [[-2, 1], [1, -2]]);
+        assert_eq!(*data.d_RR1_sum, [0.5, 1.0]);
         assert!(data.d_is.is_some());
         data.release_memory();
         assert!(data.d_smatr.is_empty());

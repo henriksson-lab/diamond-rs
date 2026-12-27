@@ -410,16 +410,16 @@ fn masking(options: &Options) -> io::Result<crate::masking::MaskingMode> {
     let value = options
         .raw("masking")?
         .unwrap_or_else(|| b"tantan".to_vec());
-    let mut lower = value.clone();
-    lower.make_ascii_lowercase();
-    match lower.as_slice() {
+    // C++ `EnumTraits<MaskingMode>::from_string` (masking.cpp:42) is an
+    // exact-case map; "0"/"1" are accepted but not listed.
+    match value.as_slice() {
         b"0" | b"none" => Ok(crate::masking::MaskingMode::None),
         b"1" | b"tantan" => Ok(crate::masking::MaskingMode::Tantan),
         b"seg" => Ok(crate::masking::MaskingMode::BlastSeg),
         _ => Err(raw_error(
             b"Invalid value for string field: ",
             &value,
-            b". Permitted values: none, tantan, seg",
+            b". Permitted values: none, seg, tantan",
         )),
     }
 }
@@ -1111,9 +1111,7 @@ pub(super) fn cluster_config(options: &Options, args: &[OsString]) -> io::Result
     let masking = if external {
         crate::masking::MaskingMode::None
     } else {
-        let mut lower = mask_value.clone();
-        lower.make_ascii_lowercase();
-        match lower.as_slice() {
+        match mask_value.as_slice() {
             b"0" | b"none" => crate::masking::MaskingMode::None,
             b"1" | b"tantan" => crate::masking::MaskingMode::Tantan,
             b"seg" => crate::masking::MaskingMode::BlastSeg,
@@ -1121,7 +1119,7 @@ pub(super) fn cluster_config(options: &Options, args: &[OsString]) -> io::Result
                 return Err(raw_error(
                     b"Invalid value for string field: ",
                     &mask_value,
-                    b". Permitted values: none, tantan, seg",
+                    b". Permitted values: none, seg, tantan",
                 ))
             }
         }
