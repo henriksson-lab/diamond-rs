@@ -20,6 +20,12 @@ pub unsafe fn enable_process_stdin_ownership() {
     PROCESS_STDIN.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Set once fd 0 has been adopted by a Rust owner. Adopting it a second time
+/// would create two owners of one descriptor, and after the first owner
+/// closed it fd 0 could already name an unrelated file (e.g. a spill file).
+#[cfg(unix)]
+static STDIN_CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(any(unix, windows))]
 fn owns_process_stdin() -> bool {
     PROCESS_STDIN.load(std::sync::atomic::Ordering::Acquire)
@@ -84,7 +90,19 @@ impl FileSource {
             {
                 use std::os::fd::{AsFd, FromRawFd};
                 let file = if owns_process_stdin() {
-                    // Standalone startup grants ownership of actual fd0.
+                    if STDIN_CLAIMED
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        return Err(IoError::path_message(b"Error opening file ", file_name));
+                    }
+                    // SAFETY: standalone startup grants ownership of actual
+                    // fd0 and the atomic claim makes this its only adoption.
                     unsafe { StdFile::from_raw_fd(libc::STDIN_FILENO) }
                 } else {
                     std::io::stdin()

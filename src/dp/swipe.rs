@@ -2690,6 +2690,14 @@ fn scalar_lane_plan(
     if score_bin >= 2 {
         return Some(ScalarLane::Run(ScalarTable::Word));
     }
+    // The narrow-tier rules below (gap limits, bias overflow, saturation at
+    // 255/65535) are those of the portable SSE4.1/NEON kernel. On AVX2 hosts
+    // the narrow tiers run the upstream AVX2 port instead, which saturates the
+    // bias add and has its own promotion rules; a lone target must then use
+    // that kernel too, or the result would depend on batch composition.
+    if !portable_narrow_kernel_selected() {
+        return None;
+    }
     let full = target.d_begin + target.subject.len() as i32 - 1 <= 0
         && target.d_end >= query.len() as i32;
     if semi_global || !full || (!cbs.is_empty() && cbs.len() < query.len()) {
@@ -2728,6 +2736,31 @@ fn scalar_lane_plan(
         }
     }
     Some(ScalarLane::Run(ScalarTable::Byte))
+}
+
+/// Whether the narrow SWIPE traceback tiers dispatch to the portable
+/// SSE4.1/NEON kernel (`simd_trace_narrow_portable`) on this host, i.e. the
+/// AVX2 kernel (`simd_trace_narrow`, x86_64 only) is not taken first.
+fn portable_narrow_kernel_selected() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        !std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
 }
 
 fn banded_sw_cbs_range(
@@ -3236,6 +3269,23 @@ mod tests {
     #[test]
     fn scalar_single_target_matches_narrow_tiers() {
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        if !portable_narrow_kernel_selected() {
+            // Round 4 R4-3: on AVX2 hosts the narrow tiers run the AVX2 port,
+            // whose bias saturation and promotion rules differ; a lone target
+            // must take that kernel, not the scalar replacement.
+            let query: Vec<Letter> = vec![0, 1, 2, 3];
+            let target = simd_trace::TraceTarget {
+                subject: &query,
+                d_begin: -3,
+                d_end: 4,
+                matrix: None,
+                matrix_scale: 1,
+            };
+            for bin in 0..2 {
+                assert!(scalar_lane_plan(&query, &target, &matrix, &[], bin, false).is_none());
+            }
+            return;
+        }
         let byte_table: [i32; 32 * 32] = std::array::from_fn(|k| i32::from(matrix.matrix8()[k]));
         let mut state = 0x5ca1_ab1e_u64;
         let mut next = || {

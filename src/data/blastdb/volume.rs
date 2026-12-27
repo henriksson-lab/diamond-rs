@@ -439,7 +439,19 @@ mod tests {
         // Descending header offsets are rejected when the index is loaded.
         write_volume_files(&prefix, 4, 1, &[3, 2], &[0, 1], b"abc", &[0]);
         assert!(BlastVolume::new(prefix.to_str().unwrap(), 0, 0, 1, true).is_err());
+        // Round 4 FZ-4: offsets past the end of the .phr/.psq file are
+        // rejected when the index is loaded (they size the read buffers).
         write_volume_files(&prefix, 4, 1, &[0, 9], &[0, 1], b"abc", &[0]);
+        assert_eq!(
+            BlastVolume::new(prefix.to_str().unwrap(), 0, 0, 1, true).unwrap_err(),
+            "Invalid BLAST database index file."
+        );
+        write_volume_files(&prefix, 4, 1, &[0, 3], &[0, 0xff00_0000], b"abc", &[0]);
+        assert_eq!(
+            BlastVolume::new(prefix.to_str().unwrap(), 0, 0, 1, true).unwrap_err(),
+            "Invalid BLAST database index file."
+        );
+        write_volume_files(&prefix, 4, 1, &[0, 3], &[0, 1], b"abc", &[0]);
         let mut volume = BlastVolume::new(prefix.to_str().unwrap(), 0, 0, 1, true).unwrap();
         assert_eq!(
             volume.deflines(1, true, true, true).unwrap_err(),

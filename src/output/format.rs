@@ -2341,7 +2341,10 @@ pub fn write_tabular_context_row_bytes<W: Write, T: AsRef<[u8]>>(
                 };
                 let begin = range.begin.max(0) as usize;
                 let end = range.end.max(range.begin).min(q.len() as i32) as usize;
-                for &letter in &q[begin..end] {
+                let letters = q.get(begin..end).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "query range out of bounds")
+                })?;
+                for &letter in letters {
                     write!(
                         writer,
                         "{}",
@@ -2356,11 +2359,19 @@ pub fn write_tabular_context_row_bytes<W: Write, T: AsRef<[u8]>>(
             FieldId::SSeq => {
                 let mut it = r.begin();
                 while it.good() {
-                    if it.op() != EditOperation::Insertion {
+                    // Frameshift ops consume no subject letter. Upstream also
+                    // printed one there (the query letter at that position, or
+                    // the byte past the frame), see UPSTREAM_BUGS.md.
+                    if !matches!(
+                        it.op(),
+                        EditOperation::Insertion
+                            | EditOperation::FrameshiftForward
+                            | EditOperation::FrameshiftReverse
+                    ) {
                         write!(
                             writer,
                             "{}",
-                            r.alphabet()[(it.subject() & LETTER_MASK) as usize] as char
+                            r.alphabet()[(it.try_subject()? & LETTER_MASK) as usize] as char
                         )?;
                     }
                     it.advance();

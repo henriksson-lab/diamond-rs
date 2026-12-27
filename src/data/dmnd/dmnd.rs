@@ -28,6 +28,34 @@ pub const MIN_BUILD_VERSION: u32 = 74;
 /// in diamond/src/basic/const.h.
 pub const BUILD_VERSION: u32 = 178;
 
+/// Error for a stored residue code outside the sequence alphabet.
+pub(crate) fn invalid_stored_letter_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Invalid sequence letter in database file.",
+    )
+}
+
+/// Decode stored .dmnd residues. A stored byte is a letter code, optionally
+/// carrying makedb's seg bit mask (0x80). Upstream does not check the codes and
+/// later indexes its alphabet with them (out-of-bounds reads / SIGSEGV); a
+/// code outside the alphabet would also alias the frameshift encodings of the
+/// packed transcript, so every reader rejects it here, during the per-letter
+/// conversion pass it already performs.
+#[inline]
+pub(crate) fn decode_stored_letters(bytes: &[u8], alphabet_size: usize) -> io::Result<Vec<Letter>> {
+    check_stored_letters(bytes, alphabet_size)?;
+    Ok(bytes.iter().map(|&byte| byte as Letter).collect())
+}
+
+#[inline]
+pub(crate) fn check_stored_letters(bytes: &[u8], alphabet_size: usize) -> io::Result<()> {
+    if bytes.iter().any(|&byte| usize::from(byte & 0x7f) >= alphabet_size) {
+        return Err(invalid_stored_letter_error());
+    }
+    Ok(())
+}
+
 /// DIAMOND database file header (first 40 bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReferenceHeader {
@@ -527,10 +555,7 @@ impl SourceDatabaseFile {
             return Err(unexpected_eof());
         }
         Ok((
-            sequence
-                .into_iter()
-                .map(|letter| letter as Letter)
-                .collect(),
+            decode_stored_letters(&sequence, crate::basic::value::AMINO_ACID_COUNT)?,
             title,
         ))
     }
@@ -569,6 +594,10 @@ impl SourceDatabaseFile {
                 .map_err(source_stream_read_error)?;
             // Source read_seq_data reads delimiter-framed bytes but replaces
             // the perimeter instead of validating the stored marker values.
+            check_stored_letters(
+                &sequence[1..sequence.len() - 1],
+                crate::basic::value::AMINO_ACID_COUNT,
+            )?;
             let letters = unsafe {
                 std::slice::from_raw_parts(
                     sequence[1..sequence.len() - 1].as_ptr().cast::<Letter>(),
@@ -1130,10 +1159,7 @@ impl DatabaseFile {
             id.push(byte[0]);
         }
         Ok((
-            framed[1..framed.len() - 1]
-                .iter()
-                .map(|&letter| letter as Letter)
-                .collect(),
+            decode_stored_letters(&framed[1..framed.len() - 1], self.stored_alphabet_size())?,
             id,
         ))
     }
@@ -1256,6 +1282,14 @@ impl DatabaseFile {
 
     pub fn sequence_count(&self) -> OId {
         self.ref_header.sequences
+    }
+
+    /// Alphabet size bounding the stored residue codes of this database.
+    fn stored_alphabet_size(&self) -> usize {
+        match self.header2.sequence_type() {
+            Ok(SequenceType::Nucleotide) => crate::basic::value::NUCLEOTIDE_ALPHABET.len(),
+            _ => crate::basic::value::AMINO_ACID_COUNT,
+        }
     }
 
     /// Low-level counterpart of C++ `read_seq_data`. The returned allocation
@@ -1576,6 +1610,23 @@ impl SeqLengthIterator {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Round 4 FZ-1: stored residue codes outside the alphabet are rejected
+    /// when a sequence is read; makedb's seg bit mask (0x80) is accepted.
+    #[test]
+    fn stored_letters_are_validated() {
+        let amino = crate::basic::value::AMINO_ACID_COUNT;
+        assert_eq!(
+            decode_stored_letters(&[0, 25, 0x80, 0x80 | 25], amino).unwrap(),
+            vec![0, 25, -128, -128 | 25]
+        );
+        for bad in [26u8, 31, 127, 0x80 | 26, 200, 0xfe] {
+            let error = decode_stored_letters(&[0, bad, 1], amino).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid sequence letter in database file.");
+        }
+        assert!(check_stored_letters(&[4], crate::basic::value::NUCLEOTIDE_ALPHABET.len()).is_ok());
+        assert!(check_stored_letters(&[5], crate::basic::value::NUCLEOTIDE_ALPHABET.len()).is_err());
+    }
 
     fn fixture_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

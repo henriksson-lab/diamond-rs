@@ -93,7 +93,10 @@ pub fn read_dmnd_bytes(path: &Path) -> io::Result<(ReferenceHeader, Vec<ByteFast
         }
         let id = seq_data[id_start..id_end].to_vec();
         // Bytes are already in Letter encoding; just bit-cast u8→i8.
-        let sequence: Vec<Letter> = seq_bytes.iter().map(|&b| b as Letter).collect();
+        let sequence: Vec<Letter> = crate::data::dmnd::decode_stored_letters(
+            seq_bytes,
+            crate::basic::value::AMINO_ACID_COUNT,
+        )?;
         records.push(FastaRecord {
             quality: None,
             id,

@@ -804,19 +804,20 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
         .iter()
         .map(|&x| i32::from(x) - i32::from(delta))
         .collect();
-    NarrowTraceBatch {
-        results: finish_results::<SEMI_GLOBAL, LANES>(
-            query,
-            targets,
-            matrix,
-            cbs,
-            &trace,
-            &scores,
-            &best_i,
-            &best_j,
-            overflow_mask,
-        ),
+    let (results, promote) = finish_results::<SEMI_GLOBAL, LANES>(
+        query,
+        targets,
+        matrix,
+        cbs,
+        &trace,
+        &scores,
+        &best_i,
+        &best_j,
         overflow_mask,
+    );
+    NarrowTraceBatch {
+        results,
+        overflow_mask: overflow_mask | promote,
     }
 }
 
@@ -1011,19 +1012,20 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
         .iter()
         .map(|&x| i32::from(x) - i32::from(delta))
         .collect();
-    NarrowTraceBatch {
-        results: finish_results::<SEMI_GLOBAL, LANES>(
-            query,
-            targets,
-            matrix,
-            cbs,
-            &trace,
-            &scores,
-            &best_i,
-            &best_j,
-            overflow_mask,
-        ),
+    let (results, promote) = finish_results::<SEMI_GLOBAL, LANES>(
+        query,
+        targets,
+        matrix,
+        cbs,
+        &trace,
+        &scores,
+        &best_i,
+        &best_j,
         overflow_mask,
+    );
+    NarrowTraceBatch {
+        results,
+        overflow_mask: overflow_mask | promote,
     }
 }
 
@@ -1060,6 +1062,37 @@ pub(crate) fn clear_rows<T: Copy>(h: &mut [T], e: &mut [T], lo: usize, hi: usize
     }
 }
 
+/// Traceback stopping rule and its failure handling, shared by the narrow
+/// SWIPE traceback kernels (portable and AVX2).
+///
+/// Upstream walks back while `score < end_score` and throws "Traceback
+/// error." when it stops at any other score. That rule is only exact for local
+/// alignment. Semi-global (`--ext global`) cells are not clamped at 0:
+/// - the path can have a prefix with a negative total, so the suffix sum
+///   overshoots the end score before the path origin. The walks here stop at
+///   the first point where the sum equals the end score instead, which is the
+///   same point whenever upstream succeeds, and otherwise continue towards the
+///   origin;
+/// - the narrow tiers saturate at their minimum, so a path through very
+///   negative cells is scored too high and no point of the walk reproduces the
+///   end score. Such a lane is promoted to the next score width (like a lane
+///   that saturates at the maximum) instead of failing the whole run.
+///
+/// Returns whether the lane must be promoted. For local alignment a mismatch
+/// is an internal inconsistency and is reported as upstream reports it.
+pub(crate) fn traceback_needs_promotion<const SEMI_GLOBAL: bool>(
+    traceback_score: i32,
+    end_score: i32,
+) -> bool {
+    if traceback_score == end_score {
+        return false;
+    }
+    if SEMI_GLOBAL {
+        return true;
+    }
+    panic!("Traceback error.");
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     query: &[Letter],
@@ -1071,8 +1104,9 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     best_i: &[usize; LANES],
     best_j: &[usize; LANES],
     overflow_mask: u32,
-) -> Vec<SwResult> {
-    targets
+) -> (Vec<SwResult>, u32) {
+    let mut promote = 0u32;
+    let results = targets
         .iter()
         .enumerate()
         .map(|(lane, target)| {
@@ -1094,7 +1128,7 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
             let gap_open = matrix.gap_open() * scale;
             let gap_extend = matrix.gap_extend() * scale;
             let mut traceback_score = 0i32;
-            while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score < scores[lane]) {
+            while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score != scores[lane]) {
                 let flags = at(i, j);
                 if !SEMI_GLOBAL && flags & ACTIVE == 0 {
                     break;
@@ -1152,17 +1186,18 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
                     j -= 1;
                 }
             }
-            assert_eq!(
-                traceback_score, scores[lane],
-                "traceback score does not reproduce the selected SWIPE maximum"
-            );
+            if traceback_needs_promotion::<SEMI_GLOBAL>(traceback_score, scores[lane]) {
+                promote |= 1 << lane;
+                return SwResult::default();
+            }
             out.query_begin = i as i32;
             out.subject_begin = j as i32;
             operations.reverse();
             out.operations = operations;
             out
         })
-        .collect()
+        .collect();
+    (results, promote)
 }
 
 // The small wrappers below keep the recurrence shared while letting each

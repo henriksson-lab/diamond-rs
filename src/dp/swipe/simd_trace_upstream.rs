@@ -651,22 +651,20 @@ unsafe fn trace_i8_impl<const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STAN
         .iter()
         .map(|&score| i32::from(score) - i32::from(delta))
         .collect();
-    (
-        finish_i8::<SEMI_GLOBAL>(
-            query,
-            targets,
-            matrix,
-            query_cbs,
-            &trace,
-            band,
-            i0,
-            &subject_start,
-            &scores,
-            &best_col,
-            &best_row,
-        ),
-        overflow_mask,
-    )
+    let (results, promote) = finish_i8::<SEMI_GLOBAL>(
+        query,
+        targets,
+        matrix,
+        query_cbs,
+        &trace,
+        band,
+        i0,
+        &subject_start,
+        &scores,
+        &best_col,
+        &best_row,
+    );
+    (results, overflow_mask | promote)
 }
 
 #[target_feature(enable = "avx2")]
@@ -1032,22 +1030,20 @@ unsafe fn trace_i16_impl<
         .iter()
         .map(|&score| i32::from(score) - i32::from(delta))
         .collect();
-    (
-        finish_i16::<SEMI_GLOBAL, SPARSE_TRACE, PLANES>(
-            query,
-            targets,
-            matrix,
-            query_cbs,
-            &trace,
-            band,
-            i0,
-            &subject_start,
-            &scores,
-            &best_col,
-            &best_row,
-        ),
-        overflow_mask,
-    )
+    let (results, promote) = finish_i16::<SEMI_GLOBAL, SPARSE_TRACE, PLANES>(
+        query,
+        targets,
+        matrix,
+        query_cbs,
+        &trace,
+        band,
+        i0,
+        &subject_start,
+        &scores,
+        &best_col,
+        &best_row,
+    );
+    (results, overflow_mask | promote)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1063,8 +1059,9 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
     scores: &[i32],
     best_col: &[usize; 16],
     best_row: &[usize; 16],
-) -> Vec<SwResult> {
-    targets
+) -> (Vec<SwResult>, u32) {
+    let mut promote = 0u32;
+    let results = targets
         .iter()
         .enumerate()
         .map(|(lane, target)| {
@@ -1094,7 +1091,7 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
             };
             let mut traceback_score = 0;
             let mut operations = Vec::new();
-            while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score < end_score) {
+            while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score != end_score) {
                 let trace_index = (column + 1) * band + row;
                 let (state, _, _) = trace.get::<SPARSE_TRACE, PLANES>(trace_index, lane);
                 if !SEMI_GLOBAL && state == 0 {
@@ -1175,17 +1172,22 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
                     column -= 1;
                 }
             }
-            assert_eq!(
-                traceback_score, end_score,
-                "traceback score does not match the endpoint score: operations={operations:?} endpoint=({i},{j})"
-            );
+            // Stopping rule and failure handling: see traceback_needs_promotion.
+            if super::simd_trace_narrow_portable::traceback_needs_promotion::<SEMI_GLOBAL>(
+                traceback_score,
+                end_score,
+            ) {
+                promote |= 1 << lane;
+                return SwResult::default();
+            }
             result.query_begin = i;
             result.subject_begin = j;
             operations.reverse();
             result.operations = operations;
             result
         })
-        .collect()
+        .collect();
+    (results, promote)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1201,8 +1203,9 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
     scores: &[i32],
     best_col: &[usize; 32],
     best_row: &[usize; 32],
-) -> Vec<SwResult> {
-    targets
+) -> (Vec<SwResult>, u32) {
+    let mut promote = 0u32;
+    let results = targets
         .iter()
         .enumerate()
         .map(|(lane, target)| {
@@ -1233,7 +1236,7 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
             };
             let mut traceback_score = 0;
             let mut operations = Vec::new();
-            while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score < end_score) {
+            while i > 0 && j > 0 && (!SEMI_GLOBAL || traceback_score != end_score) {
                 let trace_index = (column + 1) * band + row;
                 let cell = trace[trace_index];
                 let vertical_state = cell.gap & vmask != 0;
@@ -1308,17 +1311,22 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
                     column -= 1;
                 }
             }
-            assert_eq!(
-                traceback_score, end_score,
-                "traceback score does not match the endpoint score: operations={operations:?} endpoint=({i},{j})"
-            );
+            // Stopping rule and failure handling: see traceback_needs_promotion.
+            if super::simd_trace_narrow_portable::traceback_needs_promotion::<SEMI_GLOBAL>(
+                traceback_score,
+                end_score,
+            ) {
+                promote |= 1 << lane;
+                return SwResult::default();
+            }
             result.query_begin = i;
             result.subject_begin = j;
             operations.reverse();
             result.operations = operations;
             result
         })
-        .collect()
+        .collect();
+    (results, promote)
 }
 
 #[cfg(test)]

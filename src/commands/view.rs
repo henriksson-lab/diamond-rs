@@ -102,9 +102,14 @@ pub(crate) fn run_with_options(config: &ViewConfig, runtime: &RuntimeOptions) ->
         b"5" | b"xml" => run_xml_with_options(config, runtime),
         b"null" => run_null_with_options(config, runtime),
         b"edge" => run_edge_with_options(config, runtime),
+        // Upstream builds a taxon format for 102 and init_output then refuses
+        // it for view.
+        b"102" => Err(io::Error::other(TAXONOMY_VIEW_ERROR)),
         value => Err(raw_error(b"Invalid output format: ", value, b"")),
     }
 }
+
+const TAXONOMY_VIEW_ERROR: &str = "Taxonomy features are not supported for the DAA format.";
 
 fn raw_error(prefix: &[u8], value: &[u8], suffix: &[u8]) -> io::Error {
     let mut message = prefix.to_vec();
@@ -636,13 +641,21 @@ fn run_tabular_with_options(config: &ViewConfig, runtime: &RuntimeOptions) -> io
             _ => return Err(io::Error::other("Expected tabular view format")),
         }
     } else {
-        TabularFormat::new_bytes(
+        let format = TabularFormat::new_bytes(
             &outfmt_refs,
             is_json,
             runtime.frame_shift,
             daa.mode() == 3,
             daa.score_matrix_for_alignment()?.as_bytes(),
-        )?
+        )?;
+        // Upstream init_output (output_format.cpp:218) runs for every view.
+        if format.needs_taxon_id_lists
+            || format.needs_taxon_nodes
+            || format.needs_taxon_scientific_names
+        {
+            return Err(io::Error::other(TAXONOMY_VIEW_ERROR));
+        }
+        format
     };
     let view_config = DaaViewConfig {
         max_target_seqs: config.max_target_seqs,

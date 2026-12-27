@@ -689,12 +689,26 @@ impl<N: DaaName> DaaQueryRecord<N> {
             let byte_count = (query_len * 5).div_ceil(8);
             let packed = PackedSequence::from_raw(it.read_bytes(byte_count)?.to_vec(), false);
             context[0] = packed.unpack(5, query_len);
+            // 5-bit codes reach 31; upstream indexes its 26-letter alphabet
+            // with 26..31 when printing (reads past the string).
+            if context[0]
+                .iter()
+                .any(|&letter| letter as u8 as usize >= crate::basic::value::AMINO_ACID_COUNT)
+            {
+                return Err("Invalid DAA file: corrupt query sequence.".to_string());
+            }
         } else {
             let have_n = (flags & 1) == 1;
             let bits = if have_n { 3 } else { 2 };
             let byte_count = (query_len * bits as usize).div_ceil(8);
             let packed = PackedSequence::from_raw(it.read_bytes(byte_count)?.to_vec(), have_n);
             source_seq = packed.unpack(bits, query_len);
+            // 3-bit codes reach 7; only 0..4 (ACGTN) are valid.
+            if source_seq.iter().any(|&letter| {
+                letter as u8 as usize >= crate::basic::value::NUCLEOTIDE_ALPHABET.len()
+            }) {
+                return Err("Invalid DAA file: corrupt query sequence.".to_string());
+            }
             context = translate_query(&source_seq);
         }
 
@@ -1211,13 +1225,18 @@ pub fn view_query_tabular_with_options<N: DaaName>(
                 None,
             )
             .map_err(|e| e.to_string())?;
-        } else if format
-            .fields
-            .contains(&crate::output::format::FieldId::FullQSeqMate)
-        {
-            // Source view's Info contains no mate and its Config rejects two
-            // query files. The actual FullQSeqMate callback prints '*', rather
-            // than the HSP-only renderer's unavailable-field marker.
+        } else if format.fields.iter().any(|field| {
+            matches!(
+                field,
+                crate::output::format::FieldId::FullQSeqMate
+                    | crate::output::format::FieldId::QQual
+                    | crate::output::format::FieldId::FullQQual
+            )
+        }) {
+            // Source view's Info contains no mate and no quality, and its
+            // Config rejects two query files. The actual FullQSeqMate/QQual/
+            // FullQQual callbacks print '*', rather than the HSP-only
+            // renderer's unavailable-field marker.
             crate::output::format::write_tabular_context_row_with_query_info_bytes(
                 out,
                 &context,
@@ -2285,6 +2304,40 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, "Query begin out of bounds.");
 
+        drop(daa);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Round 4 FZ-2: packed query codes outside the alphabet (5-bit 26..31,
+    /// 3-bit 5..7) are rejected when the record is decoded.
+    #[test]
+    fn test_daa_query_record_rejects_out_of_alphabet_letters() {
+        let (daa, path) = daa_file_for_mode(2);
+        // 5-bit letters [0, 29, 1].
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_ne_bytes());
+        buf.extend_from_slice(b"q\0");
+        buf.push(0);
+        buf.extend_from_slice(&[0xA0, 0x07]);
+        let error = DaaQueryRecord::from_buffer(&daa, &buf, 0).err().unwrap();
+        assert_eq!(error, "Invalid DAA file: corrupt query sequence.");
+        // Letters [0, 25, 1] are valid.
+        let x: u32 = 25 << 5 | 1 << 10;
+        buf.truncate(buf.len() - 2);
+        buf.extend_from_slice(&[x as u8, (x >> 8) as u8]);
+        assert!(DaaQueryRecord::from_buffer(&daa, &buf, 0).is_ok());
+        drop(daa);
+        std::fs::remove_file(path).unwrap();
+
+        let (daa, path) = daa_file_for_mode(3);
+        // 3-bit letters [0, 6] with the N flag.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u32.to_ne_bytes());
+        buf.extend_from_slice(b"d\0");
+        buf.push(1);
+        buf.push(6 << 3);
+        let error = DaaQueryRecord::from_buffer(&daa, &buf, 0).err().unwrap();
+        assert_eq!(error, "Invalid DAA file: corrupt query sequence.");
         drop(daa);
         std::fs::remove_file(path).unwrap();
     }

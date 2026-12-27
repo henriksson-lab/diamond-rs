@@ -1165,6 +1165,23 @@ impl Hsp {
 
         let query_pos = it.query_pos;
         let subject_pos = it.subject_pos;
+        // The per-op check above does not run for an empty transcript, and a
+        // trailing frameshift can leave the end one frame past the context; a
+        // corrupt DAA query_begin must not reach the output slicing.
+        {
+            let frame = query_pos.frame.index() as usize;
+            let begin_frame = begin_query_pos.frame.index() as usize;
+            let begin = self.query_range.begin;
+            if frame >= query.len()
+                || begin_frame >= query.len()
+                || begin < 0
+                || begin as usize > query[begin_frame].len()
+                || query_pos.translated < 0
+                || query_pos.translated as usize > query[frame].len()
+            {
+                return Err("Query sequence index out of bounds.".to_string());
+            }
+        }
         self.length = length;
         self.identities = identities;
         self.mismatches = mismatches;
@@ -1305,6 +1322,18 @@ impl<'a, T> HspContextIterator<'a, T> {
             | EditOperation::FrameshiftForward
             | EditOperation::FrameshiftReverse => '-',
             _ => self.parent.alphabet()[(self.subject() & LETTER_MASK) as usize] as char,
+        }
+    }
+
+    /// Score argument for `midline_char`: only a substitution reads it, so
+    /// the letters are looked up only there. At a frameshift op the query
+    /// position can sit one past the end of its frame (upstream read that
+    /// byte and discarded the score).
+    pub fn midline_score(&self, score_matrix: &ScoreMatrix) -> std::io::Result<i32> {
+        if self.op() == EditOperation::Substitution {
+            Ok(score_matrix.score(self.try_query()?, self.inner.letter()))
+        } else {
+            Ok(0)
         }
     }
 
@@ -1806,6 +1835,73 @@ mod tests {
         assert_eq!(it.op(), EditOperation::FrameshiftForward);
         assert_eq!(it.query_char(), '\\');
         assert_eq!(it.subject_char(), '-');
+    }
+
+    /// Round 4 P2-1/P2-2: at a frameshift right after the last codon of a
+    /// frame the query position equals the frame length. The midline score
+    /// must not look the letters up there, and sseq must not print a letter
+    /// for the frameshift (upstream printed the byte past the frame).
+    #[test]
+    fn frameshift_at_frame_end_is_not_a_subject_letter() {
+        let mut hsp = Hsp::new();
+        hsp.query_range = Interval::new(0, 0);
+        hsp.subject_range = Interval::new(0, 0);
+        hsp.transcript.push_with_count(EditOperation::Match, 1);
+        hsp.transcript.push_with_letter(EditOperation::Substitution, 2);
+        hsp.transcript.push_with_count(EditOperation::Insertion, 1);
+        hsp.transcript.push_with_letter(EditOperation::Deletion, 3);
+        hsp.transcript.push(EditOperation::FrameshiftForward);
+        let ctx = HspContext::new(
+            hsp,
+            0,
+            0,
+            vec![vec![0, 1, 4]],
+            9,
+            "",
+            0,
+            10,
+            "",
+            0,
+            0,
+            Vec::new(),
+            0.0,
+            0.0,
+        );
+        let score_matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut it = ctx.begin();
+        let mut midline = String::new();
+        while it.good() {
+            midline.push(it.midline_char(it.midline_score(&score_matrix).unwrap()));
+            it.advance();
+        }
+        assert_eq!(midline, "A    ");
+        let mut out = Vec::new();
+        crate::output::format::write_tabular_context_row_bytes(
+            &mut out,
+            &ctx,
+            &[crate::output::format::FieldId::SSeq],
+            false,
+            true,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(out, b"AND\n");
+    }
+
+    /// Round 4 FZ-3: an HSP whose query begin lies past the query (corrupt
+    /// DAA record with an empty transcript) is rejected when parsed.
+    #[test]
+    fn parse_rejects_query_begin_past_query() {
+        let score_matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut hsp = Hsp::with_backtraced(true);
+        hsp.query_range = Interval::new(255, 255);
+        hsp.transcript.push_terminator();
+        let query = vec![vec![0; 120]];
+        let error = hsp
+            .parse_with_query(&query, 120, &[], true, true, false, &score_matrix)
+            .unwrap_err();
+        assert_eq!(error, "Query sequence index out of bounds.");
     }
 
     #[test]

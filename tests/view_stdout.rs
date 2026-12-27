@@ -227,3 +227,48 @@ fn native_view_matches_upstream_help_and_console_verbosity_policy() {
 
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// Round 4 P2-4: the default view build applies upstream's init_output checks
+/// and callbacks: qqual/full_qqual print `*` (no quality in a DAA) and the
+/// taxonomy fields (and `-f 102`) are refused.
+#[test]
+fn native_view_qqual_star_and_taxonomy_refused() {
+    let directory =
+        std::env::temp_dir().join(format!("diamond-view-qqual-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let input = directory.join("input.daa");
+    write_fixture(&input);
+
+    let qual = Command::new(env!("CARGO_BIN_EXE_diamond"))
+        .args([
+            "view",
+            "-a",
+            input.to_str().unwrap(),
+            "-f",
+            "6",
+            "qseqid",
+            "sseqid",
+            "qqual",
+            "full_qqual",
+            "-p1",
+        ])
+        .output()
+        .unwrap();
+    assert!(qual.status.success(), "{}", String::from_utf8_lossy(&qual.stderr));
+    assert_eq!(
+        qual.stdout,
+        source_startup::source_file_stdout_text("query0\tref0\t*\t*\n").as_bytes()
+    );
+
+    for fields in [&["6", "qseqid", "staxids"][..], &["6", "sscinames"][..], &["102"][..]] {
+        let refused = Command::new(env!("CARGO_BIN_EXE_diamond"))
+            .args(["view", "-a", input.to_str().unwrap(), "-p1", "-f"])
+            .args(fields)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr)
+            .contains("Error: Taxonomy features are not supported for the DAA format."));
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -274,3 +274,102 @@ accepts go behind the opt-in `validateinput` cargo feature.
   here; revisit only if upstream initializes the field.
 - Strictly parsed integer options reject `1e3`, `0x10`, `5.0`, `""` (upstream
   silently reads 1, 0, 5, 0 — e.g. `-k 1e3` becomes 1 target).
+
+## Round 4 (2026-12-27)
+
+### Fixed
+- **blastx -F output aborted at a frameshift after the last codon of a frame
+  (P2-1).** The query position there equals the frame length. Pairwise (-f 0)
+  and XML (-f 5) looked up the midline score for every op although
+  `midline_char` reads it only for substitutions; `sseq` indexed the query
+  letter. The score is now looked up for substitutions only
+  (`HspContextIterator::midline_score`), so -f 0/-f 5 match upstream byte for
+  byte. Upstream read one letter out of bounds there.
+- **blastx -F `sseq` printed a query letter for every frameshift (P2-2).**
+  Frameshift ops consume no subject letter; `sseq` now skips them and equals
+  `full_sseq[sstart-1..send]` (65 of 196 rows on parity2/v1 at -F 15 had an
+  extra letter). This diverges from upstream on purpose (UPSTREAM_BUGS).
+- **Default-build `view` skipped upstream's output-format checks (P2-4).**
+  `qqual`/`full_qqual` print `*` (a DAA holds no quality), and taxonomy fields
+  and `-f 102` fail with "Taxonomy features are not supported for the DAA
+  format.", as upstream's `init_output`.
+- **`--ext global` "Traceback error." (R4-1).** Upstream walks back while
+  `score < end_score` and fails when it stops above the end score; that rule
+  is only exact for local alignment. Two causes, both handled in the narrow
+  traceback kernels (portable and AVX2):
+  - a semi-global path can have a prefix with a negative total, so the walk
+    overshoots. The walk now stops at the first point where the sum equals
+    the end score. That is the same point whenever upstream succeeds; when
+    upstream overshoots, the walk continues to the next such point.
+  - the narrow tiers saturate at their minimum, so a path through very
+    negative cells gets too high a score and no point of the walk reproduces
+    it. Such a lane is promoted to the next score width, like a lane that
+    saturates at the maximum. A semi-global lane that reaches the i32 tier is
+    aligned locally there (that tier has no semi-global mode); no case was
+    seen.
+  Checked: on the round3-review e1/e2 queries (4 option sets, 272
+  query runs), every run where upstream succeeds is byte-identical (223); the
+  49 where upstream fails now succeed. The local-alignment mismatch stays an
+  internal error with upstream's message.
+- **Scalar single-target path on AVX2 hosts (R4-3).** Its narrow-tier rules
+  copy the portable SSE4.1/NEON kernel. On x86_64 with AVX2 the narrow tiers
+  run the AVX2 port instead (saturating bias add, its own promotion rules), so
+  a target alone in its batch could get a different result than in a full
+  batch. Narrow-tier targets now take the scalar path only where the portable
+  kernel is the one selected (`portable_narrow_kernel_selected`); the i32 tier
+  is unchanged. arm64 behavior is unchanged.
+- **Invalid residue codes in a .dmnd (FZ-1).** Every .dmnd sequence reader
+  (`decode_stored_letters`, in the per-letter conversion they already do)
+  rejects a stored byte whose low 7 bits are not a letter code (the 0x80 bit
+  is makedb's seg mask) with "Invalid sequence letter in database file.".
+  This covers search, blocked search, clustering, getseq and makeidx. Codes
+  26/27 would also alias the transcript's frameshift encodings. Upstream
+  crashes (SIGSEGV) on these files.
+- **DAA query letters (FZ-2):** 5-bit codes 26..31 and 3-bit codes 5..7 are
+  rejected when the query record is decoded ("Invalid DAA file: corrupt query
+  sequence.").
+- **DAA query_begin past the query (FZ-3):** `Hsp::parse_with_query` checks the
+  begin and end positions also when the transcript is empty, and the `qseq`
+  writer no longer slices with begin > end.
+- **BLAST .pin offsets (FZ-4):** when the index is loaded, the last header and
+  sequence offsets must not exceed the .phr/.psq file sizes ("Invalid BLAST
+  database index file."). A 69-byte .pin made getseq/blastp allocate and
+  zero-fill 4 GB before failing; now peak RSS stays at 4 MB.
+- **`-d -` for cluster/linclust/deepclust (US-1).** The workflows read their
+  input several times; for stdin the second open adopted whatever file held
+  fd 0 by then (a spill file) and failed. A stream input (`-`, a FIFO/char
+  device, a `/dev/...` path) is now copied once into a temporary file
+  (removed at the end) and the workflow reads that, so the output equals the
+  output for the file itself and upstream's (200-row test: cluster, linclust,
+  deepclust, `cluster -M 1M`). `cluster -d /dev/stdin` also works now
+  (upstream: "Input file seems to be empty"). Stdin adoption is guarded by a
+  claim flag like stdout (a second adoption fails with "Error opening file
+  -"), and the fdopen error path no longer closes a descriptor still owned by
+  a `File`.
+- **Concurrent worker exit (US-2).** `exit_source_worker_error` takes a
+  process-wide lock it never releases, so only the first failing join worker
+  prints and exits; it calls `std::process::exit` (which also serializes
+  against an exit on the main thread on Linux) instead of `libc::exit`.
+- The comment at `output/pairwise.rs` claiming exact parity for pairwise
+  coordinates now states that upstream truncates at exact powers of 10 and the
+  port does not (P2-5, UPSTREAM_BUGS).
+
+### Decisions
+- **Mapped taxid missing from nodes.dmp (P2-6).** Upstream fails rank and
+  lineage fields (`sskingdoms`, `skingdoms`, `sphylums`, `slineages`,
+  `s<rank>`) with "No taxonomy node found for taxon id N"; the port prints `0`
+  (sskingdoms/skingdoms/sphylums) or `N/A` (slineages, s<rank>) and exits 0.
+  A taxonmap and nodes.dmp from different NCBI dumps are common, and one
+  stale accession should not cost the whole run. Kept the tolerant output;
+  `staxids`, `sscinames` and `-f 102` are identical to upstream.
+- **`--ext global` result where upstream fails:** a valid alignment with the
+  reported score is printed (see Fixed); it can differ from what a corrected
+  upstream would print, but upstream has no defined result there.
+- **A .dmnd piped to `cluster -d -`:** the temporary copy is a regular file,
+  so it is detected as a .dmnd and clustered; upstream (like the port
+  before) always reads `-` as FASTA. Not compared further.
+
+### Open
+- P2-3 (taxonomy output fields O(rows x taxa)), R4-2 (`--max-hsps != 1`
+  cost) and FZ-5 (ALP memory with near-BLOSUM62 custom matrices) are
+  performance findings handled separately.

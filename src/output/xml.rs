@@ -480,7 +480,7 @@ pub fn print_match_context_with_accession_stats_bytes<W: Write, T: AsRef<[u8]>>(
         write!(
             writer,
             "{}",
-            it.midline_char(score_matrix.score(it.try_query()?, it.try_subject()?))
+            it.midline_char(it.midline_score(score_matrix)?)
         )?;
         it.advance();
     }

@@ -620,3 +620,38 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 
 ### Cascaded clustering reads `Search::Config::current_ref_block` uninitialized
 - `run/double_indexed.cpp:707` evaluates `keep_target_id` (which reads `current_ref_block`) before the reference loop assigns it, so whether queries are length-sorted (and therefore cluster assignments) depends on uninitialized memory; outputs differ between thread counts and super-blocks.
+
+## Additional upstream bugs found in audit round 4
+
+### blastx -F `sseq` contains a query letter at every frameshift
+- `blast_tab_format.cpp:279-286` skips only insertions and prints `subject()`, which `match.h:327-336` defines as the query letter for frameshift ops. Each `\`/`/` in the btop adds one spurious letter to `sseq` (65 of 196 rows on a test set at -F 15), so `sseq` no longer equals the aligned subject range. When the frameshift directly follows the last codon of a frame, the letter is read one past the end of the frame. The port skips frameshift ops (`sseq` equals `full_sseq[sstart-1..send]`).
+
+### blastx -F pairwise/XML read one letter past a frame
+- `blast_pairwise_format.cpp:64` and the XML midline compute `score_matrix(query(), subject())` for every op; at a frameshift after the last codon of a frame the query position is the frame length. The score is discarded for non-substitution ops, so the output is correct; the port looks it up only for substitutions.
+
+### Pairwise (-f 0) truncates coordinates at exact powers of 10
+- `blast_pairwise_format.cpp:49` computes the column width as `max(ceil(log10(s_end)), ceil(log10(q_end)))`, one less than the number of digits at 10/100/1000/...; `TextBuffer::print(unsigned, width)` (`util/text_buffer.h:259-265`) advances only `width` bytes after `snprintf("%*u")`, so the next output overwrites the last digit: `Query  10  TDCKLQLRNVEFDV 59` for a start of 100 (minus-strand blastx HSP). The port prints the full number with the same minimum width.
+
+### Blocked blastx `corrected_bitscore` uses an uninitialized `query_begin`
+- With `-b/-c` giving several blocks and no coordinate field requested, `join_blocks.cpp:254-258` takes the query length from the frame decoded from an uninitialized `query_begin` (round 3's qframe bug); 12 of 180 rows were off by 0.1. The port always stores the start, so the blocked result equals the unblocked one.
+
+### Blocked blastx -F with `full_sseq` exits with an empty message
+- `blastx -b 0.00002 -c 1 -F 15 -f 6 qseqid sseqid full_sseq` exits 1 with `Error: ` (no text). The port's output equals the unblocked run.
+
+### `--ext global` fails with "Traceback error." on valid input
+- `dp/swipe/banded_swipe.h:163-179` walks back while `score < end_score` and throws unless the walk stops exactly at `end_score`. Semi-global cells are not clamped at 0, so (a) a path whose prefix has a negative total makes the suffix sum overshoot before the origin, and (b) the int8/int16 score vectors saturate at their minimum, so a path through very negative cells is scored too high and can never be reproduced. Either aborts the whole run (2 of 60 random queries; plain residues suffice). The port stops at the first point where the sum equals the end score (the same point when upstream succeeds) and promotes lanes of type (b) to the next score width.
+
+### Out-of-alphabet residue codes in a .dmnd crash every search
+- The .dmnd loader does not check residue codes; `sequence.h:120-162`/`value.h:127` index the alphabet with them. A database with one byte set to 26..127 makes blastp crash with SIGSEGV for every output format (code 200: "Traceback error."). The port rejects such files when the sequences are read.
+
+### DAA query letters outside the alphabet print garbage
+- `packed_sequence.h:62` unpacks 5-bit codes up to 31 (3-bit up to 7) and the output indexes the alphabet past its end (`...PMS-SYFC...` instead of `...PMSFLYFC...`). The port rejects the record.
+
+### DAA query_begin beyond the query length crashes view
+- A corrupt HSP record whose query start lies past the query makes `view` crash (SIGSEGV for qseq and -f 100, SIGBUS for other formats). The port rejects the record ("Query sequence index out of bounds.").
+
+### BLAST .pin offsets are not checked against the .phr/.psq sizes
+- `phr.cpp:230` and `psq.cpp:76` size their read buffers from the index offsets; a 69-byte .pin with a large last offset makes blastp hang holding up to 4 GB. The port rejects offsets beyond the file sizes when the index is loaded.
+
+### Join workers can call exit() concurrently
+- A join worker that fails prints its error and calls `exit()` from its own thread; two workers failing together (I/O errors on the temporary join files) run `exit()` concurrently, a data race in the C runtime's atexit/stdio teardown. The port serializes the exit with a process-wide lock.

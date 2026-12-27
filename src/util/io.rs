@@ -14,6 +14,13 @@ pub(crate) fn exit_source_worker_error(error: &std::io::Error) {
     if !process_owned {
         return;
     }
+    // Several join workers can fail at once; concurrent exit() is a data race
+    // in the C runtime (upstream has the same race). The first caller keeps
+    // the lock for the rest of the process, so later callers park here and
+    // only one message is printed.
+    static EXITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = EXITING.lock().unwrap_or_else(|poison| poison.into_inner());
+    std::mem::forget(guard);
     let what = if let Some(raw) = RawDiagnosticError::find(error) {
         Ok(raw.to_vec())
     } else if let Some(open) = file_open_error::find(error) {
@@ -49,7 +56,9 @@ pub(crate) fn exit_source_worker_error(error: &std::io::Error) {
         let _ = std::io::stderr().flush();
     }
     // Source exit() flushes CRT owners without unwinding worker/file objects.
-    unsafe { libc::exit(1) }
+    // std::process::exit calls the same C exit and, on Linux, also serializes
+    // against a concurrent exit from the main thread.
+    std::process::exit(1)
 }
 
 pub(crate) mod io_buf;

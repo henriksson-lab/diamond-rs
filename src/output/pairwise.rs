@@ -211,10 +211,13 @@ pub fn print_match_context_bytes<W: Write, T: AsRef<[u8]>>(
     }
     writeln!(writer)?;
 
-    // Matches C++ blast_pairwise_format.cpp:49 exactly:
+    // Same column width as C++ blast_pairwise_format.cpp:49:
     //   digits = max(ceil(log10(subject_end)), ceil(log10(query_end)))
-    // Note this gives 3 for end=1000 (log10 == 3.0), not 4 — different from
-    // x.to_string().len() at exact powers of 10.
+    // This gives 3 for end=1000 (log10 == 3.0), one less than the number of
+    // digits at exact powers of 10. Upstream's TextBuffer::print(x, width)
+    // then advances only `width` bytes, so the next write overwrites the extra
+    // digit ("10" printed for 100). `{:>width$}` never truncates, so the
+    // coordinate printed here is correct; documented in UPSTREAM_BUGS.md.
     let s_end = r.subject_range().end.max(1) as f64;
     let q_end = r.query_source_range().end.max(1) as f64;
     let digits = s_end.log10().ceil().max(q_end.log10().ceil()) as usize;
@@ -258,7 +261,7 @@ pub fn print_match_context_bytes<W: Write, T: AsRef<[u8]>>(
             }
             write_ascii_char(
                 writer,
-                mi.midline_char(score_matrix.score(mi.try_query()?, mi.try_subject()?)),
+                mi.midline_char(mi.midline_score(score_matrix)?),
             )?;
             mi.advance();
         }

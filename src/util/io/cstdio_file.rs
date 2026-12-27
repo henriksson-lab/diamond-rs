@@ -192,16 +192,19 @@ mod posix {
                 return Err(IoError::Other("Invalid fopen mode.".into()));
             }
             let mode = CString::new(mode).expect("validated stdio mode");
-            let descriptor = file.into_raw_fd();
+            let descriptor = std::os::fd::AsRawFd::as_raw_fd(&file);
             // SAFETY: fdopen receives ownership of the unique open descriptor
             // on success and the maintained libc declaration supplies its ABI.
             let stream = unsafe { libc::fdopen(descriptor, mode.as_ptr()) };
             let Some(stream) = NonNull::new(stream) else {
                 let error = std::io::Error::last_os_error();
-                // fdopen does not own the descriptor when it fails.
-                unsafe { libc::close(descriptor) };
+                // fdopen does not own the descriptor when it fails; the File
+                // still does and closes it when dropped.
+                drop(file);
                 return Err(IoError::file_open(name, error));
             };
+            // The FILE owns the descriptor now.
+            let _ = file.into_raw_fd();
             let result = Self {
                 stream: Some(stream),
                 name: name.to_path_buf(),

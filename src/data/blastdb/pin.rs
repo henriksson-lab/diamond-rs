@@ -73,6 +73,26 @@ impl BlastVolume {
         )?;
         let index = Self::parse_pin_file_owned(&mut pin, load_index, errors)?;
         errors.capture(pin.close().map_err(std::io::Error::other))?;
+        // The offsets size the .phr/.psq reads (one buffer per chunk), so a
+        // tiny corrupt .pin could otherwise allocate and zero-fill up to 4 GB
+        // before the short read fails. Upstream does the same; see
+        // UPSTREAM_BUGS.md.
+        if load_index {
+            let file_len = |suffix: &str| {
+                std::fs::metadata(super::pal::append_suffix(path, suffix))
+                    .ok()
+                    .filter(|metadata| metadata.is_file())
+                    .map(|metadata| metadata.len())
+            };
+            let exceeds = |offsets: &[u32], len: Option<u64>| {
+                matches!((offsets.last(), len), (Some(&last), Some(len)) if u64::from(last) > len)
+            };
+            if exceeds(&index.header_index, file_len(".phr"))
+                || exceeds(&index.sequence_index, file_len(".psq"))
+            {
+                return Err("Invalid BLAST database index file.".to_string());
+            }
+        }
         Ok(Self {
             idx,
             begin,
