@@ -3,16 +3,17 @@
 use std::fs::File as StdFile;
 use std::io::SeekFrom;
 
+use super::io_buf::IoBuf;
 use super::{IoError, IoResult, StreamEntity, DEFAULT_FILE_BUFFER_SIZE};
 
 #[derive(Debug, Clone)]
 pub struct InputStreamBuffer<S: StreamEntity> {
     prev: S,
     buf_size: usize,
-    pub(crate) buf: Vec<u8>,
+    pub(crate) buf: IoBuf,
     pub(crate) begin: usize,
     pub(crate) end: usize,
-    load_buf: Option<Vec<u8>>,
+    load_buf: Option<IoBuf>,
     load_result: Option<IoResult<usize>>,
     file_offset: usize,
     async_: bool,
@@ -42,10 +43,10 @@ impl<S: StreamEntity> InputStreamBuffer<S> {
         Self {
             prev,
             buf_size: file_buffer_size,
-            buf: vec![0; file_buffer_size],
+            buf: IoBuf::zeroed(file_buffer_size),
             begin: 0,
             end: 0,
-            load_buf: async_.then(|| vec![0; file_buffer_size]),
+            load_buf: async_.then(|| IoBuf::zeroed(file_buffer_size)),
             load_result: None,
             file_offset: 0,
             async_,

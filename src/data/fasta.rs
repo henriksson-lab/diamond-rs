@@ -239,6 +239,11 @@ pub(crate) fn for_each_prepared_sequence_reader<
     })
 }
 
+/// Capacity of a BufReader layered over an already buffered input stream.
+fn outer_window(buffer_size: usize) -> usize {
+    buffer_size.clamp(1, 1 << 20)
+}
+
 pub(crate) fn for_each_prepared_sequence_reader_bytes<
     R: Read,
     F: FnMut(ByteFastaRecord) -> io::Result<()>,
@@ -254,7 +259,10 @@ pub(crate) fn for_each_prepared_sequence_reader_bytes<
         }
         SequenceType::Nucleotide => CharRepresentation::new(NUCLEOTIDE_ALPHABET, 4, b"MRWSYKVHDBX"),
     };
-    let mut reader = BufReader::with_capacity(buffer_size.max(1), reader);
+    // The inner InputFile already stages Source's file buffer. BufReader
+    // zero-fills its whole capacity for readers without a native read_buf, so
+    // a full-size outer window would make the default 64 MB resident.
+    let mut reader = BufReader::with_capacity(outer_window(buffer_size), reader);
     if reader.fill_buf()?.first() == Some(&b'@') {
         for_each_source_fastq(&mut reader, &encoding, f)
     } else {
@@ -560,7 +568,7 @@ fn for_each_fasta_with_encoding_buffered<R: Read, F: FnMut(FastaRecord) -> io::R
     buffer_size: usize,
     mut f: F,
 ) -> io::Result<()> {
-    let mut buf_reader = BufReader::with_capacity(buffer_size.max(1), reader);
+    let mut buf_reader = BufReader::with_capacity(outer_window(buffer_size), reader);
     {
         let buf = buf_reader.fill_buf()?;
         if buf.is_empty() {

@@ -1989,6 +1989,66 @@ fn dispatch_swipe_with_scratch(
             }
             let lane_targets = &lane_targets[..lane_count];
             let trace_targets = &trace_targets[..lane_count];
+            // A lone target (the common case in alternative-HSP rounds, which
+            // realign one target after another) wastes all other SIMD lanes,
+            // and the per-lane bookkeeping of the i32 tier costs more than a
+            // scalar recurrence. Upstream runs its i32 tier on one channel too.
+            // The scalar recurrence gives the same results and the same
+            // narrow-tier promotions; see `scalar_trace_lane`.
+            if lane_count == 1 || score_bin == 2 {
+                let semi_global = p.flags.any(Flags::SEMI_GLOBAL);
+                let plans: Option<Vec<ScalarLane>> = trace_targets
+                    .iter()
+                    .map(|t| scalar_lane_plan(p.query, t, p.score_matrix, bias, score_bin, semi_global))
+                    .collect();
+                if let Some(plans) = plans {
+                    let byte_table: [i32; 32 * 32] =
+                        std::array::from_fn(|k| i32::from(p.score_matrix.matrix8()[k]));
+                    for ((&target, trace_target), plan) in
+                        lane_targets.iter().zip(trace_targets).zip(plans)
+                    {
+                        let sw = match plan {
+                            ScalarLane::Overflow => None,
+                            ScalarLane::Run(table) => {
+                                let sw = banded_sw_table_range(
+                                    p.query,
+                                    trace_target.subject,
+                                    trace_target.d_begin,
+                                    trace_target.d_end,
+                                    match table {
+                                        ScalarTable::Byte => &byte_table,
+                                        ScalarTable::Word => p.score_matrix.matrix32(),
+                                    },
+                                    p.score_matrix,
+                                    bias,
+                                    target.matrix.as_deref(),
+                                    trace_target.matrix_scale,
+                                    &mut scratch.traceback,
+                                );
+                                // A byte/word lane saturates exactly when some
+                                // cell, hence the best cell, reaches 255/65535.
+                                let limit = [255, 65535, i32::MAX][score_bin];
+                                (score_bin == 2 || sw.score < limit).then_some(sw)
+                            }
+                        };
+                        let Some(sw) = sw else {
+                            overflow.push_back(target.clone());
+                            continue;
+                        };
+                        if let Some(hsp) = traceback_hsp(
+                            target,
+                            trace_target.subject,
+                            trace_target.d_begin,
+                            trace_target.d_end,
+                            sw,
+                            p,
+                        ) {
+                            out.push(hsp);
+                        }
+                    }
+                    continue;
+                }
+            }
             let Some(batch) = simd_trace::trace_batch_tier_avx2(
                 p.query,
                 trace_targets,
@@ -2589,11 +2649,122 @@ pub fn swipe_set(subjects: &SequenceSet, p: &mut Params<'_>) -> Vec<Hsp> {
     out
 }
 
+/// Substitution table of a scalar single-target traceback.
+#[derive(Clone, Copy)]
+enum ScalarTable {
+    /// The byte matrix read by the narrow (i8/i16) SIMD tiers, widened.
+    Byte,
+    /// The 32-bit matrix read by the i32 tier.
+    Word,
+}
+
+enum ScalarLane {
+    /// The narrow tier flags this lane before computing anything.
+    Overflow,
+    Run(ScalarTable),
+}
+
+/// Decide whether one traceback target of SWIPE score bin `score_bin` can be
+/// computed by the scalar recurrence (`banded_sw_table_range`) with results
+/// identical to the SIMD tier, including the narrow tiers' promotion of
+/// saturating lanes. `None` keeps the SIMD kernel.
+///
+/// The i32 tier is local-only and exactly the scalar recurrence. A narrow
+/// lane without saturation computes the same cells, scores and traceback
+/// flags as the scalar recurrence (negative gap values clamp to the zero
+/// bias, which only touches inactive cells). It is promoted if its gap
+/// penalties do not fit, if a byte-tier substitution score plus query bias
+/// leaves the byte range (checked here, for the full matrix only), or if any
+/// cell saturates (checked by the caller on the best score).
+fn scalar_lane_plan(
+    query: &[Letter],
+    target: &simd_trace::TraceTarget<'_>,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    score_bin: usize,
+    semi_global: bool,
+) -> Option<ScalarLane> {
+    if target.matrix_scale < 1 || target.subject.is_empty() || query.is_empty() {
+        return None;
+    }
+    if score_bin >= 2 {
+        return Some(ScalarLane::Run(ScalarTable::Word));
+    }
+    let full = target.d_begin + target.subject.len() as i32 - 1 <= 0
+        && target.d_end >= query.len() as i32;
+    if semi_global || !full || (!cbs.is_empty() && cbs.len() < query.len()) {
+        return None;
+    }
+    let scale = target.matrix_scale;
+    let go = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
+    let ge = matrix.gap_extend().saturating_mul(scale);
+    let gap_limit = [63, 16_000][score_bin];
+    if !(0..=gap_limit).contains(&go) || !(0..=gap_limit).contains(&ge) {
+        return Some(ScalarLane::Overflow);
+    }
+    if score_bin == 0 && target.matrix.is_none() && !cbs.is_empty() {
+        // Range of the bias per query letter, then every (query letter,
+        // subject letter) pair the full matrix visits.
+        let mut bias_min = [i32::MAX; 32];
+        let mut bias_max = [i32::MIN; 32];
+        for (&q, &c) in query.iter().zip(cbs) {
+            let ql = (q & LETTER_MASK) as usize;
+            bias_min[ql] = bias_min[ql].min(i32::from(c));
+            bias_max[ql] = bias_max[ql].max(i32::from(c));
+        }
+        let mut subject_letters = [false; 32];
+        for &s in target.subject {
+            subject_letters[(s & LETTER_MASK) as usize] = true;
+        }
+        let byte = matrix.matrix8();
+        for ql in (0..32).filter(|&ql| bias_min[ql] <= bias_max[ql]) {
+            for sl in (0..32).filter(|&sl| subject_letters[sl]) {
+                let raw = i32::from(byte[ql * 32 + sl]);
+                if raw + bias_min[ql] < i32::from(i8::MIN) || raw + bias_max[ql] > i32::from(i8::MAX)
+                {
+                    return Some(ScalarLane::Overflow);
+                }
+            }
+        }
+    }
+    Some(ScalarLane::Run(ScalarTable::Byte))
+}
+
 fn banded_sw_cbs_range(
     query: &[Letter],
     subject: &[Letter],
     d_begin: i32,
     d_end: i32,
+    score_matrix: &ScoreMatrix,
+    query_cbs: &[i8],
+    target_matrix: Option<&TargetMatrix>,
+    matrix_scale: i32,
+    scratch: &mut TracebackScratch,
+) -> SwResult {
+    banded_sw_table_range(
+        query,
+        subject,
+        d_begin,
+        d_end,
+        score_matrix.matrix32(),
+        score_matrix,
+        query_cbs,
+        target_matrix,
+        matrix_scale,
+        scratch,
+    )
+}
+
+/// `banded_sw_cbs_range` with an explicit substitution table indexed
+/// `[query_letter * 32 + subject_letter]` (used when no target matrix is
+/// given). The narrow SIMD tiers read the byte matrix, the i32 tier the
+/// 32-bit one; a single-target replacement must use the same table.
+fn banded_sw_table_range(
+    query: &[Letter],
+    subject: &[Letter],
+    d_begin: i32,
+    d_end: i32,
+    table: &[i32; 32 * 32],
     score_matrix: &ScoreMatrix,
     query_cbs: &[i8],
     target_matrix: Option<&TargetMatrix>,
@@ -2652,7 +2823,65 @@ fn banded_sw_cbs_range(
     let mut best_i = 0usize;
     let mut best_j = 0usize;
 
-    for j in 1..=slen {
+    // Full matrix: every column covers all query rows from row 1, so the
+    // band bookkeeping below reduces to a plain rectangle (band_rows is then
+    // qlen + 1 and only offsets 0..qlen are ever read or written).
+    let rectangle = qlen > 0 && d_begin + slen as i32 - 1 <= 0 && d_end >= qlen as i32;
+    if rectangle {
+        debug_assert_eq!(band_rows, qlen + 1);
+        let query_letters: Vec<usize> =
+            query.iter().map(|&q| (q & LETTER_MASK) as usize).collect();
+        let query_bias: Vec<i32> = (0..qlen)
+            .map(|q| if use_cbs { i32::from(query_cbs[q]) } else { 0 })
+            .collect();
+        let mut column_scores = [0i32; 32];
+        for j in 1..=slen {
+            let sl = (subject[j - 1] & LETTER_MASK) as usize;
+            for (ql, entry) in column_scores.iter_mut().enumerate() {
+                *entry = match target_matrix {
+                    Some(matrix) => i32::from(matrix.scores[sl * 32 + ql]),
+                    None => table[ql * 32 + sl],
+                };
+            }
+            let ph = &prev_h[..qlen];
+            let pe = &prev_e[..qlen];
+            let ch = &mut curr_h[..qlen];
+            let ce = &mut curr_e[..qlen];
+            let column = &mut trace[j * band_rows..j * band_rows + qlen];
+            let mut diag_h = 0i32;
+            let mut f_in = neg_inf;
+            let mut best_in_column = false;
+            for o in 0..qlen {
+                let diag_score =
+                    diag_h + column_scores[query_letters[o] & 31] + query_bias[o];
+                diag_h = ph[o];
+                let e_in = pe[o];
+                let score = diag_score.max(e_in).max(f_in).max(0);
+                ch[o] = score;
+                let open = score - gap_open;
+                let e_val = (e_in - gap_extend).max(open);
+                let f_val = (f_in - gap_extend).max(open);
+                ce[o] = e_val;
+                column[o] = u8::from(score > 0) * ACTIVE
+                    | u8::from(score == f_in) * GAP_V
+                    | u8::from(score == e_in) * GAP_H
+                    | u8::from(f_val == open) * OPEN_V
+                    | u8::from(e_val == open) * OPEN_H;
+                // Same tie-breaking as the banded loop below.
+                if score > best_score || (score == best_score && best_in_column) {
+                    best_score = score;
+                    best_i = o + 1;
+                    best_j = j;
+                    best_in_column = true;
+                }
+                f_in = f_val;
+            }
+            std::mem::swap(prev_h, curr_h);
+            std::mem::swap(prev_e, curr_e);
+        }
+    }
+
+    for j in (1..=slen).filter(|_| !rectangle) {
         curr_h.fill(0);
         curr_e.fill(neg_inf);
         f_col.fill(neg_inf);
@@ -2678,7 +2907,7 @@ fn banded_sw_cbs_range(
             let match_score = if let Some(matrix) = target_matrix {
                 matrix.scores[(sl & LETTER_MASK) as usize * 32 + (ql & LETTER_MASK) as usize] as i32
             } else {
-                score_matrix.score(ql & LETTER_MASK, sl & LETTER_MASK)
+                table[(ql & LETTER_MASK) as usize * 32 + (sl & LETTER_MASK) as usize]
             };
             let current_offset = i - lower_i;
             let cbs = if use_cbs { query_cbs[qpos] as i32 } else { 0 };
@@ -2999,6 +3228,95 @@ impl ScoreScratch {
 mod tests {
     use super::*;
     use crate::basic::value::AMINO_ACID_COUNT;
+
+    /// The scalar single-target path must reproduce the narrow SIMD tiers,
+    /// including which lanes they promote (masked letters with a negative
+    /// query bias overflow the byte tier; long identities saturate it).
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn scalar_single_target_matches_narrow_tiers() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let byte_table: [i32; 32 * 32] = std::array::from_fn(|k| i32::from(matrix.matrix8()[k]));
+        let mut state = 0x5ca1_ab1e_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let mut promoted = [0usize; 2];
+        let mut computed = [0usize; 2];
+        for case in 0..400 {
+            let qlen = 5 + next() as usize % 70;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let mut subject: Vec<Letter> = if case % 7 == 0 {
+                query.repeat(1 + next() as usize % 4)
+            } else {
+                (0..3 + next() as usize % 80).map(|_| (next() % 20) as Letter).collect()
+            };
+            if case % 3 == 0 {
+                let b = next() as usize % subject.len();
+                let e = (b + next() as usize % 9).min(subject.len());
+                subject[b..e].fill(crate::basic::value::SUPER_HARD_MASK);
+            }
+            let cbs: Vec<i8> = if case % 5 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 7) as i8 - 3).collect()
+            };
+            let target = simd_trace::TraceTarget {
+                subject: &subject,
+                d_begin: -(subject.len() as i32 - 1),
+                d_end: qlen as i32,
+                matrix: None,
+                matrix_scale: 1,
+            };
+            for bin in 0..2 {
+                let simd = if bin == 0 {
+                    simd_trace_narrow_portable::trace_batch_i8(&query, &[target], &matrix, &cbs, false)
+                } else {
+                    simd_trace_narrow_portable::trace_batch_i16(&query, &[target], &matrix, &cbs, false)
+                }
+                .unwrap();
+                let scalar = match scalar_lane_plan(&query, &target, &matrix, &cbs, bin, false) {
+                    Some(ScalarLane::Overflow) => None,
+                    Some(ScalarLane::Run(table)) => {
+                        assert!(matches!(table, ScalarTable::Byte));
+                        let sw = banded_sw_table_range(
+                            &query,
+                            &subject,
+                            target.d_begin,
+                            target.d_end,
+                            &byte_table,
+                            &matrix,
+                            &cbs,
+                            None,
+                            1,
+                            &mut TracebackScratch::default(),
+                        );
+                        (sw.score < [255, 65535][bin]).then_some(sw)
+                    }
+                    None => panic!("full-matrix narrow lane must take the scalar path"),
+                };
+                assert_eq!(simd.overflow_mask == 1, scalar.is_none(), "case {case} bin {bin}");
+                if let Some(sw) = scalar {
+                    computed[bin] += 1;
+                    let got = &simd.results[0];
+                    assert_eq!(
+                        (got.score, got.query_begin, got.query_end, got.subject_begin, got.subject_end),
+                        (sw.score, sw.query_begin, sw.query_end, sw.subject_begin, sw.subject_end),
+                        "case {case} bin {bin}"
+                    );
+                    assert_eq!(got.operations, sw.operations, "case {case} bin {bin}");
+                    assert_eq!(
+                        (got.identities, got.mismatches, got.gap_openings, got.gaps, got.length),
+                        (sw.identities, sw.mismatches, sw.gap_openings, sw.gaps, sw.length)
+                    );
+                } else {
+                    promoted[bin] += 1;
+                }
+            }
+        }
+        assert!(promoted[0] > 0 && computed[0] > 0 && computed[1] > 0);
+    }
 
     #[test]
     fn test_dp_target_banded_cols() {

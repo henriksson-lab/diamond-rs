@@ -230,6 +230,35 @@ accepts go behind the opt-in `validateinput` cargo feature.
   letters or Lambda/K differ from the first input (the source silently
   rescored rows with the first file's matrix or wrote a corrupt file).
   Reward/penalty are not compared (upstream writes uninitialized values).
+- **File-buffer RSS:** the default 64 MB I/O buffers became fully resident.
+  Size probes (`try_reserve`) and closed streams freed 64 MB blocks, and
+  macOS calloc then re-zeroed them for the next `vec![0; n]` buffer;
+  std's `BufReader` also zero-fills its whole capacity over our own readers.
+  Buffers of 1 MiB or more (`InputStreamBuffer`, `Serializer`) are now
+  anonymous mappings (`util::io::io_buf`; zero pages that become resident only
+  when touched, as upstream's `new char[]`). The FASTA `BufReader` over an
+  already buffered `InputFile` is capped at 1 MiB. `OutputStreamBuffer` passes
+  whole-buffer writes straight through without copying them into a second
+  buffer. Read and write sizes at the file level do not change. Peak RSS for
+  one-sequence runs: cluster 285 -> 16 MB, blastp 142 -> 8 MB (upstream 12-34
+  and 23 MB on this machine). Outputs of makedb/getseq/blastp/cluster on a
+  94 MB input match the previous build byte for byte.
+- **`--max-hsps != 1` alternative-HSP cost:** each round realigns every
+  target that found an HSP in the last round (full matrix), often hundreds
+  of times for long targets. Upstream does less only because of its alt_hsp
+  copy bug (UPSTREAM_BUGS); upstream with that bug patched (`out.reserve`)
+  gives the same output as the port. The port's per-row work in the narrow
+  traceback kernels was scalar per lane, and late rounds run one lane at a
+  time. Fixed by: vectorized flags, substitution profiles and best-cell
+  tracking in the narrow kernels (one vector store per row, like upstream's
+  traceback matrix); a scalar single-target path (and every i32-tier target,
+  as upstream's one-channel int tier) that gives identical results, including
+  the narrow tiers' promotion of saturating lanes (unit test against the SIMD
+  tiers); and a rectangle fast path in the scalar recurrence. `blastp --swipe
+  --max-hsps 0 --evalue 1e5 --masking 0 -p 1` on d1: 280 s -> 75 s (btop
+  format; patched upstream 55 s) and 268 s -> 102 s (default format; patched
+  upstream 98 s). Output is byte-identical to the previous build and to
+  patched upstream.
 - **--ext none** rejected (not a 2.1.24 mode; produced empty columns).
 - **--unal** parsed as signed (upstream default -1); **--bin** parsed as a
   double >= 1 and truncated, like upstream.

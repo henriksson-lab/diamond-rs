@@ -108,6 +108,20 @@ impl<S: StreamEntity> StreamEntity for OutputStreamBuffer<S> {
         }
         let mut offset = 0;
         while offset < ptr.len() {
+            if self.buf.is_empty() && ptr.len() - offset >= self.buf_size {
+                // A whole staging buffer's worth: forward it as the same
+                // full-buffer write and flush, without first copying it into
+                // (and growing) a second resident buffer.
+                let chunk = &ptr[offset..offset + self.buf_size];
+                if let Err(error) = self.prev.write(chunk) {
+                    // As if staged first: a failed flush keeps the bytes.
+                    self.buf.extend_from_slice(chunk);
+                    return Err(error);
+                }
+                offset += self.buf_size;
+                self.prev.flush()?;
+                continue;
+            }
             let available = self.buf_size - self.buf.len();
             let count = available.min(ptr.len() - offset);
             self.buf.extend_from_slice(&ptr[offset..offset + count]);

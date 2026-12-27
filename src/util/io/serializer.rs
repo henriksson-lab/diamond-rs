@@ -3,12 +3,13 @@
 use std::fs::File;
 use std::io::SeekFrom;
 
+use super::io_buf::IoBuf;
 use super::{Consumer, FilePrimitive, IoResult, StreamEntity, DEFAULT_FILE_BUFFER_SIZE};
 
 #[derive(Debug, Clone)]
 pub struct Serializer<S: StreamEntity> {
     buffer: S,
-    pending: Vec<u8>,
+    pending: IoBuf,
     pending_pos: usize,
 }
 
@@ -30,7 +31,7 @@ impl<S: StreamEntity> Serializer<S> {
     pub fn with_source_buffer_size(buffer: S, buffer_size: usize) -> Self {
         Self {
             buffer,
-            pending: vec![0; buffer_size],
+            pending: IoBuf::zeroed(buffer_size),
             pending_pos: 0,
         }
     }

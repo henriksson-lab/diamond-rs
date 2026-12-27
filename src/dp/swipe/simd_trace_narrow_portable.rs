@@ -497,6 +497,122 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
     }
 }
 
+/// Traceback flags stored as one byte per lane for every computed cell of the
+/// common band, like upstream's `TracebackVectorMatrix`. Each row's flag
+/// vector is written with a single vector store, instead of scattering one
+/// byte per lane into per-target matrices.
+///
+/// Cells are laid out column by column, holding only each column's live rows
+/// `live_rows(i0, column, ..)`. A cell takes `stride` (= lane count) bytes.
+/// Full-width stores may spill zeros (from lanes beyond `stride`, which are
+/// never live) into the next cell, which is written after it, or into the
+/// trailing padding.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+struct LaneTrace<const LANES: usize> {
+    data: Vec<u8>,
+    stride: usize,
+    col_off: Vec<usize>,
+    i0: i32,
+    band: usize,
+    query_len: usize,
+    subject_start: [i32; LANES],
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl<const LANES: usize> LaneTrace<LANES> {
+    fn new(
+        i0: i32,
+        band: usize,
+        cols: usize,
+        query_len: usize,
+        subject_start: [i32; LANES],
+        stride: usize,
+    ) -> Self {
+        let mut col_off = Vec::with_capacity(cols + 1);
+        let mut total = 0usize;
+        for column in 0..cols {
+            col_off.push(total);
+            let (lo, hi) = live_rows(i0, column, query_len, band);
+            total += hi - lo;
+        }
+        col_off.push(total);
+        Self {
+            data: vec![0; total * stride + LANES],
+            stride,
+            col_off,
+            i0,
+            band,
+            query_len,
+            subject_start,
+        }
+    }
+
+    /// Writable bytes of the cell for band row `r` of `column`, plus the
+    /// spill-over room for one full-width vector store.
+    #[inline(always)]
+    fn cell_mut(&mut self, column: usize, r: usize, r_lo: usize) -> &mut [u8] {
+        let at = (self.col_off[column] + r - r_lo) * self.stride;
+        &mut self.data[at..at + LANES]
+    }
+
+    /// Flags of 1-based cell (i, j) of `lane`; zero for every cell the
+    /// recurrence did not compute for that lane.
+    fn at(&self, lane: usize, subject_len: usize, i: usize, j: usize) -> u8 {
+        if i == 0 || j == 0 || j > subject_len {
+            return 0;
+        }
+        let column = j as i64 - 1 - i64::from(self.subject_start[lane]);
+        if column < 0 || column as usize + 1 >= self.col_off.len() {
+            return 0;
+        }
+        let column = column as usize;
+        let r = i as i64 - 1 - i64::from(self.i0) - column as i64;
+        let (lo, hi) = live_rows(self.i0, column, self.query_len, self.band);
+        if r < lo as i64 || r >= hi as i64 {
+            return 0;
+        }
+        self.data[(self.col_off[column] + r as usize - lo) * self.stride + lane]
+    }
+}
+
+/// Lane masks `r >= band_offset[lane]` for every row of the common band.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+fn band_offset_masks<T: Copy + Default, const LANES: usize>(
+    band: usize,
+    lanes: usize,
+    band_offset: &[usize; LANES],
+    on: T,
+) -> Vec<[T; LANES]> {
+    (0..band)
+        .map(|r| {
+            let mut m = [T::default(); LANES];
+            for lane in 0..lanes {
+                if r >= band_offset[lane] {
+                    m[lane] = on;
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+/// Raw substitution score of query letter `ql` against `lane`'s subject
+/// letter `sl` (both already masked with LETTER_MASK).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn raw_score(target: &TraceTarget<'_>, matrix: &ScoreMatrix, sl: usize, ql: usize) -> i8 {
+    if let Some(adjusted) = target.matrix {
+        adjusted.scores[sl * 32 + ql]
+    } else {
+        matrix.matrix8()[ql * 32 + sl]
+    }
+}
+
+/// Below this many live rows in a column, gathering substitution scores per
+/// row is cheaper than building the 32-letter column profile.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+const PROFILE_MIN_ROWS: usize = 32;
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(
     any(target_arch = "x86", target_arch = "x86_64"),
@@ -510,13 +626,16 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
     cbs: &[i8],
 ) -> NarrowTraceBatch {
     const LANES: usize = 16;
+    let lanes = targets.len();
     let (band, i0, subject_start, band_offset, cols) = geometry::<LANES>(query.len(), targets);
     let delta = if SEMI_GLOBAL { 0 } else { i8::MIN };
     let zero = v8_splat(delta);
+    let none = v8_splat(0);
     let mut go_lanes = [0i8; LANES];
     let mut ge_lanes = [0i8; LANES];
+    let mut cbs_lanes = [0i8; LANES];
     let mut overflow_mask = 0u32;
-    for lane in 0..targets.len() {
+    for lane in 0..lanes {
         let scale = targets[lane].matrix_scale.max(1);
         let go = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
         let ge = matrix.gap_extend().saturating_mul(scale);
@@ -525,17 +644,30 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
         }
         go_lanes[lane] = go.clamp(0, 63) as i8;
         ge_lanes[lane] = ge.clamp(0, 63) as i8;
+        if targets[lane].matrix.is_none() {
+            cbs_lanes[lane] = -1;
+        }
     }
     let go = v8_load(go_lanes);
     let ge = v8_load(ge_lanes);
+    let cbs_mask = v8_load(cbs_lanes);
+    let offset_masks = band_offset_masks::<i8, LANES>(band, lanes, &band_offset, -1);
+    let active_bit = v8_splat(ACTIVE as i8);
+    let gap_v_bit = v8_splat(GAP_V as i8);
+    let gap_h_bit = v8_splat(GAP_H as i8);
+    let open_v_bit = v8_splat(OPEN_V as i8);
+    let open_h_bit = v8_splat(OPEN_H as i8);
+    let saturated = v8_splat(i8::MAX);
     let mut ph = vec![zero; band];
     let mut ch = vec![zero; band];
     let mut pe = vec![zero; band + 1];
     let mut ce = vec![zero; band + 1];
-    let mut trace = allocate_trace(targets, query.len());
-    let mut best = [delta; LANES];
+    let mut trace = LaneTrace::<LANES>::new(i0, band, cols, query.len(), subject_start, lanes);
+    let mut best = zero;
     let mut best_i = [0; LANES];
     let mut best_j = [0; LANES];
+    let mut overflow = none;
+    let mut profile = [none; 32];
 
     for column in 0..cols {
         // Only rows whose query position is inside the query are computed
@@ -544,95 +676,131 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
         let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
         clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
-        let mut live = [false; LANES];
+        let mut live = [0i8; LANES];
         let mut subject_pos = [0; LANES];
-        for lane in 0..targets.len() {
+        let mut subject_letter = [0usize; LANES];
+        for lane in 0..lanes {
             let pos = subject_start[lane] + column as i32;
             if pos >= 0 && pos < targets[lane].subject.len() as i32 {
-                live[lane] = true;
+                live[lane] = -1;
                 subject_pos[lane] = pos as usize;
+                subject_letter[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as usize;
             }
         }
+        let live_v = v8_load(live);
+        let use_profile = r_hi - r_lo >= PROFILE_MIN_ROWS;
+        if use_profile {
+            for (ql, entry) in profile.iter_mut().enumerate() {
+                let mut row = [0i8; LANES];
+                for lane in 0..lanes {
+                    if live[lane] != 0 {
+                        row[lane] = raw_score(&targets[lane], matrix, subject_letter[lane], ql);
+                    }
+                }
+                *entry = v8_load(row);
+            }
+        }
+        // Lanes that improved their best score in this column; an equal
+        // score later in the same column moves the end cell down.
+        let mut improved = none;
         for r in r_lo..r_hi {
             let q = i0 + column as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
+                v8_store_bytes(trace.cell_mut(column, r, r_lo), none);
                 continue;
             }
             let qpos = q as usize;
-            let mut mask = [0i8; LANES];
-            let mut subst = [0i8; LANES];
             let qletter = (query[qpos] & LETTER_MASK) as usize;
-            for lane in 0..targets.len() {
-                if !live[lane] || r < band_offset[lane] {
-                    continue;
+            let mask = v8_and(live_v, v8_load(offset_masks[r]));
+            let raw = if use_profile {
+                profile[qletter]
+            } else {
+                let mut row = [0i8; LANES];
+                for lane in 0..lanes {
+                    if live[lane] != 0 {
+                        row[lane] = raw_score(&targets[lane], matrix, subject_letter[lane], qletter);
+                    }
                 }
-                mask[lane] = -1;
-                let sl = targets[lane].subject[subject_pos[lane]];
-                let raw = if let Some(adjusted) = targets[lane].matrix {
-                    adjusted.scores[(sl & LETTER_MASK) as usize * 32 + qletter]
-                } else {
-                    matrix.matrix8()[qletter * 32 + (sl & LETTER_MASK) as usize]
-                };
-                let value = i16::from(raw)
-                    + if targets[lane].matrix.is_none() {
-                        i16::from(cbs.get(qpos).copied().unwrap_or(0))
-                    } else {
-                        0
-                    };
-                if !(i8::MIN as i16..=i8::MAX as i16).contains(&value) {
-                    overflow_mask |= 1 << lane;
-                }
-                subst[lane] = value.clamp(i8::MIN as i16, i8::MAX as i16) as i8;
-            }
-            let maskv = v8_load(mask);
-            let diag = v8_adds(ph[r], v8_load(subst));
+                v8_load(row)
+            };
+            let subst = if cbs.is_empty() {
+                raw
+            } else {
+                // Source adds the query bias in i16 and flags lanes whose
+                // sum leaves the signed-byte range; saturating and wrapping
+                // sums differ exactly then.
+                let bias = v8_and(v8_splat(cbs[qpos]), cbs_mask);
+                let sum = v8_adds(raw, bias);
+                overflow = v8_or(
+                    overflow,
+                    v8_andnot(v8_cmpeq(sum, v8_add(raw, bias)), mask),
+                );
+                sum
+            };
+            let diag = v8_adds(ph[r], subst);
             let horizontal = pe[r + 1];
             let mut score = v8_max(v8_max(diag, horizontal), vertical);
             if !SEMI_GLOBAL {
                 score = v8_max(score, zero);
             }
-            let score = v8_select(maskv, score, zero);
+            let score = v8_select(mask, score, zero);
             let open = v8_subs(score, go);
             let next_h = v8_max(v8_subs(horizontal, ge), open);
             let next_v = v8_max(v8_subs(vertical, ge), open);
             ch[r] = score;
-            ce[r] = v8_select(maskv, next_h, zero);
-            let scores = v8_store(score);
-            let verticals = v8_store(vertical);
-            let horizontals = v8_store(horizontal);
-            let opens = v8_store(open);
-            let next_vs = v8_store(next_v);
-            let next_hs = v8_store(next_h);
-            for lane in 0..targets.len() {
-                if mask[lane] == 0 {
-                    continue;
-                }
-                if scores[lane] == i8::MAX {
-                    overflow_mask |= 1 << lane;
-                }
-                let target = targets[lane];
-                let rows = trace_rows(&target, query.len());
-                let lower = (target.d_begin + subject_pos[lane] as i32).max(0) as usize;
-                let idx = (subject_pos[lane] + 1) * rows + qpos - lower;
-                trace[lane][idx] = u8::from(SEMI_GLOBAL || scores[lane] > delta) * ACTIVE
-                    | u8::from(scores[lane] == verticals[lane]) * GAP_V
-                    | u8::from(scores[lane] == horizontals[lane]) * GAP_H
-                    | u8::from(next_vs[lane] == opens[lane]) * OPEN_V
-                    | u8::from(next_hs[lane] == opens[lane]) * OPEN_H;
-                let j = subject_pos[lane] + 1;
-                if scores[lane] > best[lane] || (scores[lane] == best[lane] && j == best_j[lane]) {
-                    best[lane] = scores[lane];
-                    best_i[lane] = qpos + 1;
-                    best_j[lane] = j;
+            ce[r] = v8_select(mask, next_h, zero);
+            let active = if SEMI_GLOBAL {
+                active_bit
+            } else {
+                v8_and(v8_cmpgt(score, zero), active_bit)
+            };
+            let flags = v8_or(
+                v8_or(
+                    active,
+                    v8_or(
+                        v8_and(v8_cmpeq(score, vertical), gap_v_bit),
+                        v8_and(v8_cmpeq(score, horizontal), gap_h_bit),
+                    ),
+                ),
+                v8_or(
+                    v8_and(v8_cmpeq(next_v, open), open_v_bit),
+                    v8_and(v8_cmpeq(next_h, open), open_h_bit),
+                ),
+            );
+            v8_store_bytes(trace.cell_mut(column, r, r_lo), v8_and(flags, mask));
+            overflow = v8_or(overflow, v8_and(v8_cmpeq(score, saturated), mask));
+            let better = v8_and(
+                v8_or(
+                    v8_cmpgt(score, best),
+                    v8_and(v8_cmpeq(score, best), improved),
+                ),
+                mask,
+            );
+            if v8_any(better) {
+                best = v8_select(better, score, best);
+                improved = v8_or(improved, better);
+                let better = v8_store(better);
+                for lane in 0..lanes {
+                    if better[lane] != 0 {
+                        best_i[lane] = qpos + 1;
+                        best_j[lane] = subject_pos[lane] + 1;
+                    }
                 }
             }
-            vertical = v8_select(maskv, next_v, zero);
+            vertical = v8_select(mask, next_v, zero);
         }
         std::mem::swap(&mut ph, &mut ch);
         std::mem::swap(&mut pe, &mut ce);
     }
-    let scores: Vec<i32> = best[..targets.len()]
+    let overflow = v8_store(overflow);
+    for lane in 0..lanes {
+        if overflow[lane] != 0 {
+            overflow_mask |= 1 << lane;
+        }
+    }
+    let best = v8_store(best);
+    let scores: Vec<i32> = best[..lanes]
         .iter()
         .map(|&x| i32::from(x) - i32::from(delta))
         .collect();
@@ -665,13 +833,16 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
     cbs: &[i8],
 ) -> NarrowTraceBatch {
     const LANES: usize = 8;
+    let lanes = targets.len();
     let (band, i0, subject_start, band_offset, cols) = geometry::<LANES>(query.len(), targets);
     let delta = if SEMI_GLOBAL { 0 } else { i16::MIN };
     let zero = v16_splat(delta);
+    let none = v16_splat(0);
     let mut go_lanes = [0i16; LANES];
     let mut ge_lanes = [0i16; LANES];
+    let mut cbs_lanes = [0i16; LANES];
     let mut overflow_mask = 0u32;
-    for lane in 0..targets.len() {
+    for lane in 0..lanes {
         let scale = targets[lane].matrix_scale.max(1);
         let go = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
         let ge = matrix.gap_extend().saturating_mul(scale);
@@ -680,17 +851,30 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
         }
         go_lanes[lane] = go.clamp(0, 16_000) as i16;
         ge_lanes[lane] = ge.clamp(0, 16_000) as i16;
+        if targets[lane].matrix.is_none() {
+            cbs_lanes[lane] = -1;
+        }
     }
     let go = v16_load(go_lanes);
     let ge = v16_load(ge_lanes);
+    let cbs_mask = v16_load(cbs_lanes);
+    let offset_masks = band_offset_masks::<i16, LANES>(band, lanes, &band_offset, -1);
+    let active_bit = v16_splat(i16::from(ACTIVE));
+    let gap_v_bit = v16_splat(i16::from(GAP_V));
+    let gap_h_bit = v16_splat(i16::from(GAP_H));
+    let open_v_bit = v16_splat(i16::from(OPEN_V));
+    let open_h_bit = v16_splat(i16::from(OPEN_H));
+    let saturated = v16_splat(i16::MAX);
     let mut ph = vec![zero; band];
     let mut ch = vec![zero; band];
     let mut pe = vec![zero; band + 1];
     let mut ce = vec![zero; band + 1];
-    let mut trace = allocate_trace(targets, query.len());
-    let mut best = [delta; LANES];
+    let mut trace = LaneTrace::<LANES>::new(i0, band, cols, query.len(), subject_start, lanes);
+    let mut best = zero;
     let mut best_i = [0; LANES];
     let mut best_j = [0; LANES];
+    let mut overflow = none;
+    let mut profile = [none; 32];
 
     for column in 0..cols {
         // Only rows whose query position is inside the query are computed
@@ -699,91 +883,131 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
         let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
         clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
-        let mut live = [false; LANES];
+        let mut live = [0i16; LANES];
         let mut subject_pos = [0; LANES];
-        for lane in 0..targets.len() {
+        let mut subject_letter = [0usize; LANES];
+        for lane in 0..lanes {
             let pos = subject_start[lane] + column as i32;
             if pos >= 0 && pos < targets[lane].subject.len() as i32 {
-                live[lane] = true;
+                live[lane] = -1;
                 subject_pos[lane] = pos as usize;
+                subject_letter[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as usize;
             }
         }
+        let live_v = v16_load(live);
+        let use_profile = r_hi - r_lo >= PROFILE_MIN_ROWS;
+        if use_profile {
+            for (ql, entry) in profile.iter_mut().enumerate() {
+                let mut row = [0i16; LANES];
+                for lane in 0..lanes {
+                    if live[lane] != 0 {
+                        row[lane] = i16::from(raw_score(
+                            &targets[lane],
+                            matrix,
+                            subject_letter[lane],
+                            ql,
+                        ));
+                    }
+                }
+                *entry = v16_load(row);
+            }
+        }
+        let mut improved = none;
         for r in r_lo..r_hi {
             let q = i0 + column as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
+                v16_store_bytes(trace.cell_mut(column, r, r_lo), none);
                 continue;
             }
             let qpos = q as usize;
             let qletter = (query[qpos] & LETTER_MASK) as usize;
-            let mut mask = [0i16; LANES];
-            let mut subst = [0i16; LANES];
-            for lane in 0..targets.len() {
-                if !live[lane] || r < band_offset[lane] {
-                    continue;
+            let mask = v16_and(live_v, v16_load(offset_masks[r]));
+            let raw = if use_profile {
+                profile[qletter]
+            } else {
+                let mut row = [0i16; LANES];
+                for lane in 0..lanes {
+                    if live[lane] != 0 {
+                        row[lane] = i16::from(raw_score(
+                            &targets[lane],
+                            matrix,
+                            subject_letter[lane],
+                            qletter,
+                        ));
+                    }
                 }
-                mask[lane] = -1;
-                let sl = targets[lane].subject[subject_pos[lane]];
-                let raw = if let Some(adjusted) = targets[lane].matrix {
-                    adjusted.scores[(sl & LETTER_MASK) as usize * 32 + qletter]
-                } else {
-                    matrix.matrix8()[qletter * 32 + (sl & LETTER_MASK) as usize]
-                };
-                subst[lane] = i16::from(raw)
-                    + if targets[lane].matrix.is_none() {
-                        i16::from(cbs.get(qpos).copied().unwrap_or(0))
-                    } else {
-                        0
-                    };
-            }
-            let maskv = v16_load(mask);
-            let diag = v16_adds(ph[r], v16_load(subst));
+                v16_load(row)
+            };
+            // An i8 score plus an i8 bias cannot leave the i16 range.
+            let subst = if cbs.is_empty() {
+                raw
+            } else {
+                v16_adds(raw, v16_and(v16_splat(i16::from(cbs[qpos])), cbs_mask))
+            };
+            let diag = v16_adds(ph[r], subst);
             let horizontal = pe[r + 1];
             let mut score = v16_max(v16_max(diag, horizontal), vertical);
             if !SEMI_GLOBAL {
                 score = v16_max(score, zero);
             }
-            let score = v16_select(maskv, score, zero);
+            let score = v16_select(mask, score, zero);
             let open = v16_subs(score, go);
             let next_h = v16_max(v16_subs(horizontal, ge), open);
             let next_v = v16_max(v16_subs(vertical, ge), open);
             ch[r] = score;
-            ce[r] = v16_select(maskv, next_h, zero);
-            let scores = v16_store(score);
-            let verticals = v16_store(vertical);
-            let horizontals = v16_store(horizontal);
-            let opens = v16_store(open);
-            let next_vs = v16_store(next_v);
-            let next_hs = v16_store(next_h);
-            for lane in 0..targets.len() {
-                if mask[lane] == 0 {
-                    continue;
-                }
-                if scores[lane] == i16::MAX {
-                    overflow_mask |= 1 << lane;
-                }
-                let target = targets[lane];
-                let rows = trace_rows(&target, query.len());
-                let lower = (target.d_begin + subject_pos[lane] as i32).max(0) as usize;
-                let idx = (subject_pos[lane] + 1) * rows + qpos - lower;
-                trace[lane][idx] = u8::from(SEMI_GLOBAL || scores[lane] > delta) * ACTIVE
-                    | u8::from(scores[lane] == verticals[lane]) * GAP_V
-                    | u8::from(scores[lane] == horizontals[lane]) * GAP_H
-                    | u8::from(next_vs[lane] == opens[lane]) * OPEN_V
-                    | u8::from(next_hs[lane] == opens[lane]) * OPEN_H;
-                let j = subject_pos[lane] + 1;
-                if scores[lane] > best[lane] || (scores[lane] == best[lane] && j == best_j[lane]) {
-                    best[lane] = scores[lane];
-                    best_i[lane] = qpos + 1;
-                    best_j[lane] = j;
+            ce[r] = v16_select(mask, next_h, zero);
+            let active = if SEMI_GLOBAL {
+                active_bit
+            } else {
+                v16_and(v16_cmpgt(score, zero), active_bit)
+            };
+            let flags = v16_or(
+                v16_or(
+                    active,
+                    v16_or(
+                        v16_and(v16_cmpeq(score, vertical), gap_v_bit),
+                        v16_and(v16_cmpeq(score, horizontal), gap_h_bit),
+                    ),
+                ),
+                v16_or(
+                    v16_and(v16_cmpeq(next_v, open), open_v_bit),
+                    v16_and(v16_cmpeq(next_h, open), open_h_bit),
+                ),
+            );
+            v16_store_bytes(trace.cell_mut(column, r, r_lo), v16_and(flags, mask));
+            overflow = v16_or(overflow, v16_and(v16_cmpeq(score, saturated), mask));
+            let better = v16_and(
+                v16_or(
+                    v16_cmpgt(score, best),
+                    v16_and(v16_cmpeq(score, best), improved),
+                ),
+                mask,
+            );
+            if v16_any(better) {
+                best = v16_select(better, score, best);
+                improved = v16_or(improved, better);
+                let better = v16_store(better);
+                for lane in 0..lanes {
+                    if better[lane] != 0 {
+                        best_i[lane] = qpos + 1;
+                        best_j[lane] = subject_pos[lane] + 1;
+                    }
                 }
             }
-            vertical = v16_select(maskv, next_v, zero);
+            vertical = v16_select(mask, next_v, zero);
         }
         std::mem::swap(&mut ph, &mut ch);
         std::mem::swap(&mut pe, &mut ce);
     }
-    let scores: Vec<i32> = best[..targets.len()]
+    let overflow = v16_store(overflow);
+    for lane in 0..lanes {
+        if overflow[lane] != 0 {
+            overflow_mask |= 1 << lane;
+        }
+    }
+    let best = v16_store(best);
+    let scores: Vec<i32> = best[..lanes]
         .iter()
         .map(|&x| i32::from(x) - i32::from(delta))
         .collect();
@@ -801,14 +1025,6 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
         ),
         overflow_mask,
     }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-fn allocate_trace(targets: &[TraceTarget<'_>], query_len: usize) -> Vec<Vec<u8>> {
-    targets
-        .iter()
-        .map(|t| vec![0; (t.subject.len() + 1) * trace_rows(t, query_len)])
-        .collect()
 }
 
 /// Trace column stride. A column holds at most `min(band, qlen)` live cells
@@ -850,7 +1066,7 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
     cbs: &[i8],
-    trace: &[Vec<u8>],
+    trace: &LaneTrace<LANES>,
     scores: &[i32],
     best_i: &[usize; LANES],
     best_j: &[usize; LANES],
@@ -865,18 +1081,7 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
             if scores[lane] == 0 || overflow_mask & (1 << lane) != 0 {
                 return SwResult::default();
             }
-            let rows = trace_rows(target, query.len());
-            let at = |i: usize, j: usize| {
-                if i == 0 || j == 0 || j > target.subject.len() {
-                    return 0;
-                }
-                let lower = (target.d_begin + j as i32 - 1).max(0) as usize + 1;
-                if i < lower || i - lower >= rows {
-                    0
-                } else {
-                    trace[lane][j * rows + i - lower]
-                }
-            };
+            let at = |i: usize, j: usize| trace.at(lane, target.subject.len(), i, j);
             let (mut i, mut j) = (best_i[lane], best_j[lane]);
             let mut out = SwResult {
                 score: scores[lane],
@@ -1036,6 +1241,93 @@ unsafe fn v8_select(m: V8, y: V8, n: V8) -> V8 {
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_add(a: V8, b: V8) -> V8 {
+    arch::_mm_add_epi8(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_cmpeq(a: V8, b: V8) -> V8 {
+    arch::_mm_cmpeq_epi8(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_cmpgt(a: V8, b: V8) -> V8 {
+    arch::_mm_cmpgt_epi8(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_and(a: V8, b: V8) -> V8 {
+    arch::_mm_and_si128(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_or(a: V8, b: V8) -> V8 {
+    arch::_mm_or_si128(a, b)
+}
+/// `!a & b`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_andnot(a: V8, b: V8) -> V8 {
+    arch::_mm_andnot_si128(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_any(m: V8) -> bool {
+    arch::_mm_movemask_epi8(m) != 0
+}
+/// Stores all sixteen bytes at the start of `dst` (at least 16 bytes long).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn v8_store_bytes(dst: &mut [u8], v: V8) {
+    assert!(dst.len() >= 16);
+    arch::_mm_storeu_si128(dst.as_mut_ptr().cast(), v);
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_add(a: V8, b: V8) -> V8 {
+    arch::vaddq_s8(a, b)
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_cmpeq(a: V8, b: V8) -> V8 {
+    arch::vreinterpretq_s8_u8(arch::vceqq_s8(a, b))
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_cmpgt(a: V8, b: V8) -> V8 {
+    arch::vreinterpretq_s8_u8(arch::vcgtq_s8(a, b))
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_and(a: V8, b: V8) -> V8 {
+    arch::vandq_s8(a, b)
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_or(a: V8, b: V8) -> V8 {
+    arch::vorrq_s8(a, b)
+}
+/// `!a & b`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_andnot(a: V8, b: V8) -> V8 {
+    arch::vbicq_s8(b, a)
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_any(m: V8) -> bool {
+    arch::vmaxvq_u8(arch::vreinterpretq_u8_s8(m)) != 0
+}
+/// Stores all sixteen bytes at the start of `dst` (at least 16 bytes long).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v8_store_bytes(dst: &mut [u8], v: V8) {
+    assert!(dst.len() >= 16);
+    arch::vst1q_s8(dst.as_mut_ptr().cast(), v);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
 unsafe fn v16_splat(x: i16) -> V16 {
     arch::_mm_set1_epi16(x)
@@ -1111,9 +1403,91 @@ unsafe fn v16_select(m: V16, y: V16, n: V16) -> V16 {
     arch::vbslq_s16(arch::vreinterpretq_u16_s16(m), y, n)
 }
 
-#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn v16_cmpeq(a: V16, b: V16) -> V16 {
+    arch::_mm_cmpeq_epi16(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn v16_cmpgt(a: V16, b: V16) -> V16 {
+    arch::_mm_cmpgt_epi16(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn v16_and(a: V16, b: V16) -> V16 {
+    arch::_mm_and_si128(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn v16_or(a: V16, b: V16) -> V16 {
+    arch::_mm_or_si128(a, b)
+}
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn v16_any(m: V16) -> bool {
+    arch::_mm_movemask_epi8(m) != 0
+}
+/// Narrows the eight lanes (each within -128..=127) to bytes and stores them
+/// at the start of `dst` (at least 8 bytes long).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse2")]
+unsafe fn v16_store_bytes(dst: &mut [u8], v: V16) {
+    assert!(dst.len() >= 8);
+    arch::_mm_storel_epi64(dst.as_mut_ptr().cast(), arch::_mm_packs_epi16(v, v));
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v16_cmpeq(a: V16, b: V16) -> V16 {
+    arch::vreinterpretq_s16_u16(arch::vceqq_s16(a, b))
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v16_cmpgt(a: V16, b: V16) -> V16 {
+    arch::vreinterpretq_s16_u16(arch::vcgtq_s16(a, b))
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v16_and(a: V16, b: V16) -> V16 {
+    arch::vandq_s16(a, b)
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v16_or(a: V16, b: V16) -> V16 {
+    arch::vorrq_s16(a, b)
+}
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v16_any(m: V16) -> bool {
+    arch::vmaxvq_u16(arch::vreinterpretq_u16_s16(m)) != 0
+}
+/// Narrows the eight lanes (each within -128..=127) to bytes and stores them
+/// at the start of `dst` (at least 8 bytes long).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn v16_store_bytes(dst: &mut [u8], v: V16) {
+    assert!(dst.len() >= 8);
+    arch::vst1_s8(dst.as_mut_ptr().cast(), arch::vmovn_s16(v));
+}
+
+#[cfg(all(
+    test,
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod tests {
     use super::*;
+
+    fn byte_tier_available() -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            std::arch::is_x86_feature_detected!("sse4.1")
+                && std::arch::is_x86_feature_detected!("ssse3")
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            std::arch::is_aarch64_feature_detected!("neon")
+        }
+    }
     use crate::dp::swipe::{banded_sw_cbs_range, TracebackScratch};
 
     fn assert_same(a: &SwResult, b: &SwResult) {
@@ -1131,7 +1505,7 @@ mod tests {
 
     #[test]
     fn forced_sse_narrow_randomized_matches_scalar() {
-        if !std::arch::is_x86_feature_detected!("sse4.1") {
+        if !byte_tier_available() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -1214,7 +1588,7 @@ mod tests {
 
     #[test]
     fn forced_sse_overflow_and_ties() {
-        if !std::arch::is_x86_feature_detected!("sse4.1") {
+        if !byte_tier_available() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();

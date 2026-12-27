@@ -52,6 +52,7 @@ pub(crate) fn exit_source_worker_error(error: &std::io::Error) {
     unsafe { libc::exit(1) }
 }
 
+pub(crate) mod io_buf;
 pub mod deserializer;
 pub use deserializer::Deserializer;
 pub mod serializer;
