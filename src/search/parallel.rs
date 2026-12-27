@@ -1637,6 +1637,9 @@ where
         raw_count.fetch_add(partition_raw_count, Ordering::Relaxed);
         hamming_count.fetch_add(partition_hamming_count, Ordering::Relaxed);
         ungapped_count.fetch_add(partition_ungapped_count, Ordering::Relaxed);
+        // Stage-2 callbacks count into this worker thread; merge them once
+        // per partition instead of once per query seed location.
+        crate::basic::statistics::flush_pending_stage2();
         output
     };
 

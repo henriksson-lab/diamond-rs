@@ -16,7 +16,7 @@ pub trait EnumSeedsCallback {
     fn finish(&mut self) {}
 }
 
-pub trait EnumSeedsFilter {
+pub trait EnumSeedsFilter: Sync {
     fn contains(&self, key: u64, shape_id: i32) -> bool;
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn source_query_skip_vec(
 }
 
 pub fn enum_seeds<F, Filter>(
-    seqs: &mut SequenceSet,
+    seqs: &SequenceSet,
     f: &mut F,
     begin: u32,
     end: u32,
@@ -110,7 +110,7 @@ where
 }
 
 pub fn enum_seeds_minimizer<F, Filter>(
-    seqs: &mut SequenceSet,
+    seqs: &SequenceSet,
     f: &mut F,
     begin: u32,
     end: u32,
@@ -288,7 +288,7 @@ pub fn enum_seeds_contiguous<
     const FILTER_MASKED: bool,
     Filter,
 >(
-    seqs: &mut SequenceSet,
+    seqs: &SequenceSet,
     f: &mut F,
     begin: u32,
     end: u32,
@@ -346,6 +346,35 @@ where
     F: EnumSeedsCallback,
     Filter: EnumSeedsFilter,
 {
+    if cfg.code == SeedEncoding::Hashed {
+        match ctx.reduction.bit_size() {
+            4 => enum_seeds_hashed::<F, 4, Filter>(seqs, f, begin, end, filter, cfg, ctx),
+            _ => return Err("Unsupported reduction.".to_string()),
+        }
+        return Ok(());
+    }
+    enum_seeds_worker_shared::<F, Filter, FILTER_MASKED>(
+        f, seqs, begin, end, filter, stats, cfg, ctx,
+    )
+}
+
+/// The read-only seed encodings (every encoding except `Hashed`, which marks
+/// seed positions in the sequences). Sequence partitions are independent, so
+/// these may run concurrently over one shared set.
+fn enum_seeds_worker_shared<F, Filter, const FILTER_MASKED: bool>(
+    f: &mut F,
+    seqs: &SequenceSet,
+    begin: u32,
+    end: u32,
+    filter: &Filter,
+    stats: &mut SeedStats,
+    cfg: &EnumCfg<'_>,
+    ctx: &EnumSeedsContext<'_>,
+) -> Result<(), String>
+where
+    F: EnumSeedsCallback,
+    Filter: EnumSeedsFilter,
+{
     static ERRMSG: &str = "Unsupported contiguous seed.";
     if cfg.code == SeedEncoding::Contiguous {
         let b = ctx.reduction.bit_size() as u64;
@@ -361,11 +390,6 @@ where
                 seqs, f, begin, end, filter, cfg, ctx,
             ),
             _ => return Err(ERRMSG.to_string()),
-        }
-    } else if cfg.code == SeedEncoding::Hashed {
-        match ctx.reduction.bit_size() {
-            4 => enum_seeds_hashed::<F, 4, Filter>(seqs, f, begin, end, filter, cfg, ctx),
-            _ => return Err("Unsupported reduction.".to_string()),
         }
     } else if cfg.minimizer_window > 0 {
         *stats = enum_seeds_minimizer(
@@ -405,8 +429,8 @@ pub fn enum_seeds_block<F, Filter>(
     ctx: &EnumSeedsContext<'_>,
 ) -> Result<SeedStats, String>
 where
-    F: EnumSeedsCallback,
-    Filter: EnumSeedsFilter,
+    F: EnumSeedsCallback + Send,
+    Filter: EnumSeedsFilter + Sync,
 {
     if cfg.soft_masking != MaskingAlgo::None {
         seqs.soft_mask(cfg.soft_masking);
@@ -420,31 +444,57 @@ where
     }
 
     let mut stats = vec![SeedStats::default(); f.len()];
-    for i in 0..f.len() {
-        let begin = partition[i];
-        let end = partition[i + 1];
-        if cfg.filter_masked_seeds {
-            enum_seeds_worker::<F, Filter, true>(
-                &mut f[i],
-                seqs.seqs_mut(),
-                begin,
-                end,
-                filter,
-                &mut stats[i],
-                cfg,
-                ctx,
-            )?;
-        } else {
-            enum_seeds_worker::<F, Filter, false>(
-                &mut f[i],
-                seqs.seqs_mut(),
-                begin,
-                end,
-                filter,
-                &mut stats[i],
-                cfg,
-                ctx,
-            )?;
+    // Upstream starts one thread per sequence partition
+    // (`enum_seeds.h:204-213`). Each callback sees exactly the calls of the
+    // serial loop, in the same order, so the result is identical.
+    let parallel =
+        cfg.code != SeedEncoding::Hashed && f.len() > 1 && rayon::current_num_threads() > 1;
+    if parallel {
+        use rayon::prelude::*;
+        let set: &SequenceSet = seqs.seqs();
+        f.par_iter_mut()
+            .zip(stats.par_iter_mut())
+            .enumerate()
+            .try_for_each(|(i, (callback, stat))| {
+                let begin = partition[i];
+                let end = partition[i + 1];
+                if cfg.filter_masked_seeds {
+                    enum_seeds_worker_shared::<F, Filter, true>(
+                        callback, set, begin, end, filter, stat, cfg, ctx,
+                    )
+                } else {
+                    enum_seeds_worker_shared::<F, Filter, false>(
+                        callback, set, begin, end, filter, stat, cfg, ctx,
+                    )
+                }
+            })?;
+    } else {
+        for i in 0..f.len() {
+            let begin = partition[i];
+            let end = partition[i + 1];
+            if cfg.filter_masked_seeds {
+                enum_seeds_worker::<F, Filter, true>(
+                    &mut f[i],
+                    seqs.seqs_mut(),
+                    begin,
+                    end,
+                    filter,
+                    &mut stats[i],
+                    cfg,
+                    ctx,
+                )?;
+            } else {
+                enum_seeds_worker::<F, Filter, false>(
+                    &mut f[i],
+                    seqs.seqs_mut(),
+                    begin,
+                    end,
+                    filter,
+                    &mut stats[i],
+                    cfg,
+                    ctx,
+                )?;
+            }
         }
     }
 

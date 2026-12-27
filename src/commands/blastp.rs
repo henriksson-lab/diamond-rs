@@ -242,6 +242,8 @@ where
         crate::basic::statistics::StatValue::TentativeMatches1,
         hamming_passed as i64,
     );
+    // The stage-2 callbacks above ran on this thread.
+    crate::basic::statistics::take_pending_stage2(&mut stat);
     crate::basic::statistics::merge_statistics(&stat);
     Ok((output, raw))
 }
@@ -1298,16 +1300,10 @@ fn filter_query_candidates_impl<
             });
         }
     }
-    let mut stat = Statistics::new();
-    stat.inc(
-        crate::basic::statistics::StatValue::TentativeMatches2,
+    crate::basic::statistics::add_pending_stage2(
         ungapped_count as i64,
-    );
-    stat.inc(
-        crate::basic::statistics::StatValue::TentativeMatches3,
         left_most_passed as i64,
     );
-    crate::basic::statistics::merge_statistics(&stat);
     ungapped_count
 }
 
@@ -5284,7 +5280,7 @@ fn run_impl(
                 } else {
                     state.query.as_mut().expect("protein indexed query block")
                 };
-                let indexed_report = crate::search::stage0::search_shape_with_skip(
+                let indexed_report = crate::search::stage0::search_shape_with_skip_parallel(
                     shape_id as u32,
                     query_stage0_block,
                     &mut db_block,
@@ -5345,12 +5341,20 @@ fn run_impl(
                                 }
                             },
                         )?;
-                        if query_seed_indexed {
-                            for hit in &hits {
-                                let (target_id, _) =
-                                    target_stage0.local_position(hit.subject as usize);
-                                indexed_hit_targets[target_id as usize] = true;
-                            }
+                        let hit_targets: Vec<u32> = if query_seed_indexed {
+                            hits.iter()
+                                .map(|hit| target_stage0.local_position(hit.subject as usize).0 as u32)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        Ok((hits, raw, hit_targets))
+                    },
+                    // Results arrive in ascending partition order, exactly as
+                    // the serial partition loop ingested them.
+                    |(hits, raw, hit_targets): (Vec<StoredHit>, usize, Vec<u32>)| {
+                        for target_id in hit_targets {
+                            indexed_hit_targets[target_id as usize] = true;
                         }
                         raw_seed_matches = raw_seed_matches.saturating_add(raw);
                         retained_hit_count += hit_store

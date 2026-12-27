@@ -13,7 +13,7 @@ use crate::data::seed_set::{HashedSeedSet, SeedSet};
 use crate::search::seed_complexity::SeedStats;
 use crate::util::algo::{HashJoinRecord, HashJoinValue};
 
-pub trait SeedLocation: Copy + Default + Eq {
+pub trait SeedLocation: Copy + Default + Eq + Send + Sync {
     fn make_seed_loc(pos: PackedLoc, block_id: u32) -> Self;
 }
 
@@ -369,6 +369,13 @@ struct BuildCallback<SeedLoc: SeedLocation> {
     buffers: Vec<[SeedArrayEntry<SeedLoc>; BUILD_BUFFER_SIZE]>,
     buffered: Vec<u8>,
 }
+
+// SAFETY: `data` is the only non-Send field. Every callback writes only
+// inside its own histogram-derived cursor..end ranges of the SeedArray
+// allocation (disjoint across sequence partitions; bounds asserted in
+// `flush`), and the allocation outlives `enum_seeds_block`, which joins all
+// workers before returning.
+unsafe impl<SeedLoc: SeedLocation> Send for BuildCallback<SeedLoc> {}
 
 impl<SeedLoc: SeedLocation> BuildCallback<SeedLoc> {
     fn new(

@@ -544,6 +544,47 @@ pub fn merge_statistics(statistics: &Statistics) {
     STATISTICS.lock().unwrap().add_assign_statistics(statistics);
 }
 
+thread_local! {
+    /// Per-thread stage-2 counters (TENTATIVE_MATCHES2/3). Upstream counts
+    /// them into the worker's `WorkSet::stats` (`stage2.h:128,131`) and merges
+    /// once per worker (`stage0.cpp:101`); the stage-2 filter runs once per
+    /// query seed location, far too often to take the global lock each time.
+    static PENDING_STAGE2: std::cell::Cell<(StatType, StatType)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Count stage-2 survivors on the calling thread. The owner of the stage-1
+/// work unit must call [`take_pending_stage2`] or [`flush_pending_stage2`] on
+/// the same thread when the unit ends.
+#[inline]
+pub fn add_pending_stage2(ungapped: StatType, left_most: StatType) {
+    PENDING_STAGE2.with(|pending| {
+        let (a, b) = pending.get();
+        pending.set((a.wrapping_add(ungapped), b.wrapping_add(left_most)));
+    });
+}
+
+/// Move this thread's pending stage-2 counters into `statistics`.
+pub fn take_pending_stage2(statistics: &mut Statistics) {
+    let (ungapped, left_most) = PENDING_STAGE2.with(|pending| pending.replace((0, 0)));
+    if ungapped != 0 {
+        statistics.inc(StatValue::TentativeMatches2, ungapped);
+    }
+    if left_most != 0 {
+        statistics.inc(StatValue::TentativeMatches3, left_most);
+    }
+}
+
+/// Merge this thread's pending stage-2 counters into the global statistics.
+pub fn flush_pending_stage2() {
+    let (ungapped, left_most) = PENDING_STAGE2.with(|pending| pending.replace((0, 0)));
+    if ungapped != 0 || left_most != 0 {
+        let mut statistics = STATISTICS.lock().unwrap();
+        statistics.inc(StatValue::TentativeMatches2, ungapped);
+        statistics.inc(StatValue::TentativeMatches3, left_most);
+    }
+}
+
 pub fn inc_statistics(value: StatValue, count: StatType) {
     STATISTICS.lock().unwrap().inc(value, count);
 }

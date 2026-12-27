@@ -107,6 +107,7 @@ pub struct SearchShapeReport {
 }
 
 /// Per-partition state passed to the stage-1 boundary.
+#[derive(Clone, Copy)]
 pub struct SearchShapePartition<'a> {
     pub shape_id: u32,
     pub relative_partition: usize,
@@ -197,23 +198,131 @@ pub fn seed_join_worker_with_config<SeedLoc>(
 where
     SeedLoc: SeedLocation + crate::util::algo::HashJoinValue,
 {
+    use rayon::prelude::*;
     let bits = query_seeds.key_bits();
     if bits != ref_seeds.key_bits() {
         return Err("Joining seed arrays with different key lengths.".to_string());
     }
-    for p in seedp_begin..partition_count {
-        let query = query_seeds.begin(p);
-        let reference = ref_seeds.begin(p);
-        let join = try_hash_join_with_config(
-            Relation::new(query, query.len()),
-            Relation::new(reference, reference.len()),
-            bits as u32,
-            config,
-        )?;
-        query_seed_hits[p] = join.0;
-        ref_seed_hits[p] = join.1;
+    if seedp_begin >= partition_count {
+        return Ok(());
     }
-    Ok(())
+    // Upstream runs `config.threads_` join workers sharing an atomic
+    // partition counter (`stage0.cpp:160-166`); partitions are independent.
+    query_seed_hits[seedp_begin..partition_count]
+        .par_iter_mut()
+        .zip(ref_seed_hits[seedp_begin..partition_count].par_iter_mut())
+        .enumerate()
+        .try_for_each(|(offset, (query_out, ref_out))| {
+            let p = seedp_begin + offset;
+            let query = query_seeds.begin(p);
+            let reference = ref_seeds.begin(p);
+            let join = try_hash_join_with_config(
+                Relation::new(query, query.len()),
+                Relation::new(reference, reference.len()),
+                bits as u32,
+                config,
+            )?;
+            *query_out = join.0;
+            *ref_out = join.1;
+            Ok(())
+        })
+}
+
+/// Runs `process` for every index in `0..count` on the current Rayon pool and
+/// hands the results to `consume` strictly in index order, keeping at most
+/// `window` results in flight. The calling thread executes pending jobs while
+/// it waits, so all pool threads stay available (as in
+/// `parallel::visit_prepared_seed_hits_streaming_hamming_for`).
+fn ordered_parallel_for<T, P, C>(
+    count: usize,
+    window: usize,
+    process: P,
+    mut consume: C,
+) -> Result<(), String>
+where
+    T: Send,
+    P: Fn(usize) -> Result<T, String> + Sync,
+    C: FnMut(T) -> Result<(), String>,
+{
+    if count == 0 {
+        return Ok(());
+    }
+    if rayon::current_num_threads() <= 1 || count == 1 {
+        for index in 0..count {
+            consume(process(index)?)?;
+        }
+        return Ok(());
+    }
+    let window = window.max(1);
+    type Outcome<T> = std::thread::Result<Result<T, String>>;
+    let (sender, receiver) = std::sync::mpsc::channel::<(usize, Outcome<T>)>();
+    let mut first_error: Option<String> = None;
+    // `in_place_scope` runs this coordinator on the calling thread, so
+    // `consume` need not be Send.
+    rayon::in_place_scope(|scope| {
+        let process = &process;
+        let mut next_spawn = 0usize;
+        let mut active = 0usize;
+        let mut spawn = |index: usize| {
+            let sender = sender.clone();
+            scope.spawn(move |_| {
+                // A panic is handed to the coordinator, which would otherwise
+                // wait for this result forever.
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process(index)));
+                // The receiver outlives the scope.
+                let _ = sender.send((index, result));
+            });
+        };
+        while next_spawn < count && active < window {
+            spawn(next_spawn);
+            next_spawn += 1;
+            active += 1;
+        }
+        let mut next_consume = 0usize;
+        let mut completed = std::collections::BTreeMap::new();
+        while active != 0 {
+            let (index, result) = loop {
+                match receiver.try_recv() {
+                    Ok(message) => break message,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        unreachable!("stage-1 sender held by the coordinator")
+                    }
+                }
+            };
+            active -= 1;
+            let result = match result {
+                Ok(result) => result,
+                // Rayon waits for the remaining jobs before unwinding.
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            completed.insert(index, result);
+            while let Some(result) = completed.remove(&next_consume) {
+                next_consume += 1;
+                if first_error.is_none() {
+                    match result.and_then(&mut consume) {
+                        Ok(()) => {}
+                        Err(error) => first_error = Some(error),
+                    }
+                }
+                // Stop issuing new work after an error; drain what runs.
+                if first_error.is_none() && next_spawn < count {
+                    spawn(next_spawn);
+                    next_spawn += 1;
+                    active += 1;
+                }
+            }
+        }
+    });
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Matches C++ `search_worker(...)`.
@@ -241,17 +350,17 @@ where
     processed
 }
 
-fn search_shape_with_seed_loc<SeedLoc, F>(
+fn search_shape_with_seed_loc<SeedLoc, D>(
     shape_id: u32,
     query: &mut Block,
     reference: &mut Block,
     config: &SearchShapeConfig<'_>,
-    run_stage1: &mut F,
+    run_chunk: &mut D,
 ) -> Result<SearchShapeReport, String>
 where
     SeedLoc: Stage0SeedLocation,
-    F: FnMut(
-        SearchShapePartition<'_>,
+    D: FnMut(
+        &[SearchShapePartition<'_>],
         &crate::data::sequence_set::SequenceSet,
         &crate::data::sequence_set::SequenceSet,
     ) -> Result<(), String>,
@@ -444,26 +553,23 @@ where
             None
         };
         let search_started = std::time::Instant::now();
-        let mut searched_partitions = 0usize;
-        for relative_partition in 0..relative_count {
-            run_stage1(
-                SearchShapePartition {
-                    shape_id,
-                    relative_partition,
-                    absolute_partition: range.begin() + relative_partition as u32,
-                    query_seed_hits: &query_hits[relative_partition],
-                    reference_seed_hits: &reference_hits[relative_partition],
-                    previous_shape_patterns: &patterns[..patterns.len() - 1],
-                    shape_patterns: &patterns,
-                    ungapped_raw_score: config.ungapped_raw_score,
-                    seedp_mask: seedp_mask(config.seedp_bits),
-                    kmer_ranking: ranking.as_ref(),
-                },
-                query.seqs(),
-                reference.seqs(),
-            )?;
-            searched_partitions += 1;
-        }
+        let partitions: Vec<SearchShapePartition<'_>> = (0..relative_count)
+            .map(|relative_partition| SearchShapePartition {
+                shape_id,
+                relative_partition,
+                absolute_partition: range.begin() + relative_partition as u32,
+                query_seed_hits: &query_hits[relative_partition],
+                reference_seed_hits: &reference_hits[relative_partition],
+                previous_shape_patterns: &patterns[..patterns.len() - 1],
+                shape_patterns: &patterns,
+                ungapped_raw_score: config.ungapped_raw_score,
+                seedp_mask: seedp_mask(config.seedp_bits),
+                kmer_ranking: ranking.as_ref(),
+            })
+            .collect();
+        run_chunk(&partitions, query.seqs(), reference.seqs())?;
+        let searched_partitions = partitions.len();
+        drop(partitions);
         crate::basic::statistics::inc_statistics(
             crate::basic::statistics::StatValue::TimeSearch,
             search_started.elapsed().as_micros() as i64,
@@ -496,23 +602,80 @@ where
         &crate::data::sequence_set::SequenceSet,
     ) -> Result<(), String>,
 {
+    let mut run_chunk = |partitions: &[SearchShapePartition<'_>],
+                         query: &crate::data::sequence_set::SequenceSet,
+                         reference: &crate::data::sequence_set::SequenceSet| {
+        for &partition in partitions {
+            run_stage1(partition, query, reference)?;
+        }
+        Ok(())
+    };
+    search_shape_dispatch(shape_id, query, reference, config, &mut run_chunk)
+}
+
+fn search_shape_dispatch<D>(
+    shape_id: u32,
+    query: &mut Block,
+    reference: &mut Block,
+    config: &SearchShapeConfig<'_>,
+    run_chunk: &mut D,
+) -> Result<SearchShapeReport, String>
+where
+    D: FnMut(
+        &[SearchShapePartition<'_>],
+        &crate::data::sequence_set::SequenceSet,
+        &crate::data::sequence_set::SequenceSet,
+    ) -> Result<(), String>,
+{
     if config.keep_target_id {
-        search_shape_with_seed_loc::<PackedLocId, _>(
-            shape_id,
-            query,
-            reference,
-            config,
-            &mut run_stage1,
-        )
+        search_shape_with_seed_loc::<PackedLocId, _>(shape_id, query, reference, config, run_chunk)
     } else {
-        search_shape_with_seed_loc::<PackedLoc, _>(
-            shape_id,
-            query,
-            reference,
-            config,
-            &mut run_stage1,
-        )
+        search_shape_with_seed_loc::<PackedLoc, _>(shape_id, query, reference, config, run_chunk)
     }
+}
+
+/// `search_shape_with_skip` with upstream's parallel stage 1
+/// (`stage0.cpp:195-200`, one `search_worker` per thread): `process` runs per
+/// seed partition on the Rayon pool and `consume` receives the results in
+/// ascending partition order, so hit order is that of the serial loop.
+pub fn search_shape_with_skip_parallel<T, P, C>(
+    shape_id: u32,
+    query: &mut Block,
+    reference: &mut Block,
+    config: &SearchShapeConfig<'_>,
+    skip: Option<&crate::util::data_structures::BitVector>,
+    process: P,
+    mut consume: C,
+) -> Result<SearchShapeReport, String>
+where
+    T: Send,
+    P: Fn(
+            SearchShapePartition<'_>,
+            &crate::data::sequence_set::SequenceSet,
+            &crate::data::sequence_set::SequenceSet,
+        ) -> Result<T, String>
+        + Sync,
+    C: FnMut(T) -> Result<(), String>,
+{
+    let skip = crate::data::enum_seeds::source_query_skip_vec(
+        skip,
+        config.query_contexts,
+        query.seqs().len(),
+    )?;
+    let mut config = *config;
+    config.query_skip = skip.as_ref().or(config.query_skip);
+    let window = rayon::current_num_threads().max(1) * 16;
+    let mut run_chunk = |partitions: &[SearchShapePartition<'_>],
+                         query: &crate::data::sequence_set::SequenceSet,
+                         reference: &crate::data::sequence_set::SequenceSet| {
+        ordered_parallel_for(
+            partitions.len(),
+            window,
+            |index| process(partitions[index], query, reference),
+            &mut consume,
+        )
+    };
+    search_shape_dispatch(shape_id, query, reference, &config, &mut run_chunk)
 }
 
 /// Iteration adapter retaining full query IDs and the source context grouping.
@@ -846,5 +1009,58 @@ mod tests {
             search_shape(0, &mut query, &mut reference, &config, |_, _, _| Ok(())).unwrap_err(),
             "Stage 0 thread count must be positive."
         );
+    }
+
+    /// PAR-2: stage 1 runs per seed partition on the pool, but the consumer
+    /// must see the results in partition order (hit order = serial order),
+    /// and the first error in that order wins.
+    #[test]
+    fn ordered_parallel_for_consumes_in_index_order() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut seen = Vec::new();
+            ordered_parallel_for(
+                500,
+                7,
+                |index| {
+                    // Uneven work so completions arrive out of order.
+                    let mut x = index as u64;
+                    for _ in 0..(index * 37) % 2000 {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    }
+                    std::hint::black_box(x);
+                    Ok(index)
+                },
+                |index| {
+                    seen.push(index);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, (0..500).collect::<Vec<_>>());
+
+            let mut consumed = Vec::new();
+            let error = ordered_parallel_for(
+                100,
+                8,
+                |index| {
+                    if index == 40 || index == 60 {
+                        Err(format!("fail {index}"))
+                    } else {
+                        Ok(index)
+                    }
+                },
+                |index| {
+                    consumed.push(index);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error, "fail 40");
+            assert_eq!(consumed, (0..40).collect::<Vec<_>>());
+        });
     }
 }

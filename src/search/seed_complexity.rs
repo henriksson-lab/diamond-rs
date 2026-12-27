@@ -122,35 +122,65 @@ where
         return MaskSeedsStats::default();
     }
 
+    use rayon::prelude::*;
     let partition_count = range.size() as usize;
-    let mut stats = MaskSeedsStats::default();
-    for p in 0..partition_count {
-        let mut q_it = query_seed_hits[p].begin_mut_with_elem_size(SeedLoc::ELEM_SIZE);
-        let mut s_it = ref_seed_hits[p].begin_mut_with_elem_size(SeedLoc::ELEM_SIZE);
-        while q_it.good() && s_it.good() {
-            stats.seed_count += 1;
-            let query_count = q_it.count() as usize;
-            let target_count = s_it.count() as usize;
-            let query_pos = {
-                let query_hits = q_it.range_bytes(SeedLoc::ELEM_SIZE);
-                SeedLoc::pos_from_bytes(&query_hits[..SeedLoc::ELEM_SIZE])
-            };
-            if !seed_is_complex(query_seqs.data_at(query_pos), shape, cut, reduction) {
-                stats.masked_seed_count += 1;
-                stats.query_count += query_count;
-                stats.target_count += target_count;
-                let query_hits = q_it.range_bytes(SeedLoc::ELEM_SIZE).to_vec();
-                for hit in query_hits.chunks_exact(SeedLoc::ELEM_SIZE) {
-                    let pos = SeedLoc::pos_from_bytes(hit);
-                    query_seqs.data_mut_at(pos)[0] |= SEED_MASK;
+    // Upstream runs this per partition on `config.threads_` workers
+    // (`seed_complexity.cpp:91-120`). Each partition's joined groups are
+    // owned by that partition; the only shared state is the SEED_MASK bit of
+    // query letters, which `seed_is_complex` strips (`letter_mask`). Decide
+    // and erase in parallel against the unmodified sequences, then set the
+    // mask bits: the outcome is that of the serial loop.
+    let shared_seqs: &SequenceSet = query_seqs;
+    let partials: Vec<(MaskSeedsStats, Vec<u64>)> = query_seed_hits[..partition_count]
+        .par_iter_mut()
+        .zip(ref_seed_hits[..partition_count].par_iter_mut())
+        .map(|(query_hits, ref_hits)| {
+            let mut stats = MaskSeedsStats::default();
+            let mut masked_positions = Vec::new();
+            let mut q_it = query_hits.begin_mut_with_elem_size(SeedLoc::ELEM_SIZE);
+            let mut s_it = ref_hits.begin_mut_with_elem_size(SeedLoc::ELEM_SIZE);
+            while q_it.good() && s_it.good() {
+                stats.seed_count += 1;
+                let query_count = q_it.count() as usize;
+                let target_count = s_it.count() as usize;
+                let query_pos = {
+                    let query_hits = q_it.range_bytes(SeedLoc::ELEM_SIZE);
+                    SeedLoc::pos_from_bytes(&query_hits[..SeedLoc::ELEM_SIZE])
+                };
+                if !seed_is_complex(shared_seqs.data_at(query_pos), shape, cut, reduction) {
+                    stats.masked_seed_count += 1;
+                    stats.query_count += query_count;
+                    stats.target_count += target_count;
+                    for hit in q_it
+                        .range_bytes(SeedLoc::ELEM_SIZE)
+                        .chunks_exact(SeedLoc::ELEM_SIZE)
+                    {
+                        masked_positions.push(SeedLoc::pos_from_bytes(hit));
+                    }
+                    q_it.erase(SeedLoc::ELEM_SIZE);
+                    s_it.erase(SeedLoc::ELEM_SIZE);
+                } else {
+                    q_it.increment(SeedLoc::ELEM_SIZE);
+                    s_it.increment(SeedLoc::ELEM_SIZE);
                 }
-                q_it.erase(SeedLoc::ELEM_SIZE);
-                s_it.erase(SeedLoc::ELEM_SIZE);
-            } else {
-                q_it.increment(SeedLoc::ELEM_SIZE);
-                s_it.increment(SeedLoc::ELEM_SIZE);
+            }
+            (stats, masked_positions)
+        })
+        .collect();
+    let mut stats = MaskSeedsStats::default();
+    if partials.iter().any(|(_, positions)| !positions.is_empty()) {
+        let data = query_seqs.data_mut_at(0);
+        for (_, positions) in &partials {
+            for &pos in positions {
+                data[pos as usize] |= SEED_MASK;
             }
         }
+    }
+    for (partial, _) in partials {
+        stats.seed_count += partial.seed_count;
+        stats.masked_seed_count += partial.masked_seed_count;
+        stats.query_count += partial.query_count;
+        stats.target_count += partial.target_count;
     }
     stats
 }

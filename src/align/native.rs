@@ -188,10 +188,27 @@ where
             return Ok(());
         }
         let count = end - begin;
+        let worker_count = self.pool.map_or_else(
+            rayon::current_num_threads,
+            rayon::ThreadPool::current_num_threads,
+        );
         let partitions = if cfg.swipe_all {
             (0..count).map(|id| id..id + 1).collect()
         } else {
-            grouped_partitions(hits, count, self.contexts, cfg.min_task_trace_pts)
+            // Upstream's `make_partition` cuts a batch every
+            // `min_task_trace_pts` (1024) hits, so a batch below that size is
+            // one task and runs on one thread while the others idle. Queries
+            // are independent and the output sink restores query order, so
+            // split such batches into about four tasks per worker instead.
+            let minimum = if worker_count > 1 && !self.serial {
+                let points: usize = hits.iter().map(Vec::len).sum();
+                cfg.min_task_trace_pts
+                    .min(points.div_ceil(worker_count * 4))
+                    .max(1)
+            } else {
+                cfg.min_task_trace_pts
+            };
+            grouped_partitions(hits, count, self.contexts, minimum)
         };
         let titles: Vec<_> = self.titles[begin..end]
             .iter()
@@ -205,10 +222,6 @@ where
         });
         let contexts = self.contexts;
         let serial = self.serial;
-        let worker_count = pool.map_or_else(
-            rayon::current_num_threads,
-            rayon::ThreadPool::current_num_threads,
-        );
         let execute = || {
             sink.execute_bytes(begin, &titles, || {
                 let process_partition =

@@ -42,6 +42,13 @@ impl EndpointBatch {
             len,
         }
     }
+
+    /// Every lane saturated: the tier cannot represent this request.
+    fn all_overflow(len: usize) -> Self {
+        let mut batch = Self::empty(len);
+        batch.overflow_mask = if len >= 32 { u32::MAX } else { (1u32 << len) - 1 };
+        batch
+    }
 }
 
 #[derive(Default)]
@@ -269,6 +276,9 @@ pub(super) fn endpoint_full_batch_avx2_i8_with_row_counter(
         "Query length exceeds row counter maximum."
     );
     assert!(matrix_scale == 1, "Matrix scale != 1.0 not supported.");
+    if !super::full_matrix_gaps_fit(matrix, 0) {
+        return Some(EndpointBatch::all_overflow(targets.len()));
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -414,6 +424,9 @@ pub(super) fn endpoint_full_batch_avx2_i16_with_row_counter(
         "Query length exceeds row counter maximum."
     );
     assert!(matrix_scale == 1, "Matrix scale != 1.0 not supported.");
+    if !super::full_matrix_gaps_fit(matrix, 1) {
+        return Some(EndpointBatch::all_overflow(targets.len()));
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
@@ -550,6 +563,11 @@ pub(super) fn endpoint_full_many(
             "Query length exceeds row counter maximum."
         );
         assert!(matrix_scale == 1, "Matrix scale != 1.0 not supported.");
+        if !super::full_matrix_gaps_fit(matrix, score_bin) {
+            out.clear();
+            out.resize(targets.len(), (Endpoint::default(), true));
+            return true;
+        }
         neon::full_many(
             query,
             targets,

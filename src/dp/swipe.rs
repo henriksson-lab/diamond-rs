@@ -1260,11 +1260,17 @@ fn full_score_endpoint(
             );
             let bias = p.composition_bias.map_or(0, |bias| i32::from(bias[row]));
             let substitution = substitution.saturating_add(bias).clamp(low, high);
-            let score = diagonal
+            let mut score = diagonal
                 .saturating_add(substitution)
                 .clamp(low, high)
                 .max(scratch.prev_e[row + 1])
                 .max(vertical);
+            if score_bin >= 2 {
+                // `saturate(int32_t&)` (score_vector.h:209): the 32-bit
+                // tier floors every cell at zero, as the byte/word tiers do
+                // through their DELTA = lane minimum encoding.
+                score = score.max(0);
+            }
             scratch.prev_h[row + 1] = score;
             scratch.prev_e[row + 1] = scratch.prev_e[row + 1]
                 .saturating_sub(extend)
@@ -2491,6 +2497,20 @@ pub fn swipe_threads_with_config(
     Ok(output)
 }
 
+/// Whether the full-matrix byte (`score_bin` 0) / word (1) kernels can
+/// represent the gap penalties in a lane without wrapping. The 32-bit tier
+/// always can.
+pub(crate) fn full_matrix_gaps_fit(matrix: &ScoreMatrix, score_bin: usize) -> bool {
+    let max = match score_bin {
+        0 => i8::MAX as i32,
+        1 => i16::MAX as i32,
+        _ => return true,
+    };
+    let open = matrix.gap_open().checked_add(matrix.gap_extend());
+    let extend = matrix.gap_extend();
+    matches!(open, Some(open) if (0..=max).contains(&open)) && (0..=max).contains(&extend)
+}
+
 pub fn swipe_bin(
     bin: usize,
     begin: &mut [DpTarget],
@@ -2499,6 +2519,21 @@ pub fn swipe_bin(
 ) -> (Vec<Hsp>, TargetVec) {
     if begin.is_empty() {
         return (Vec::new(), TargetVec::default());
+    }
+    if p.flags.any(Flags::FULL_MATRIX)
+        && !full_matrix_gaps_fit(p.score_matrix, bin % SCORE_BINS)
+    {
+        // Upstream `full_swipe.h:156` narrows `gap_open + gap_extend` into
+        // the byte/word lane and wraps (garbage scores, spurious hits; see
+        // UPSTREAM_BUGS.md). A penalty that does not fit the tier cannot be
+        // represented by its kernels at all, so skip the tier and promote
+        // every target, as the banded kernel does per lane.
+        let mut overflow = TargetVec::default();
+        overflow.reserve(begin.len() as i64);
+        for target in begin.iter() {
+            overflow.push_back(target.clone());
+        }
+        return (Vec::new(), overflow);
     }
     let timer = Instant::now();
     let extension_stat = match bin % SCORE_BINS {

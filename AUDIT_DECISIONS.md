@@ -762,8 +762,96 @@ accepts go behind the opt-in `validateinput` cargo feature.
   ~50 MB of retained small-block regions from the hash-join hit arrays
   (below the 1 MiB threshold), and seed arrays plus join output at the end
   of each join, which upstream also has.
-- **Cluster runs almost single-threaded.** `cluster -p 2/4` wall time is
+- **Cluster runs almost single-threaded.** (Resolved in Round 7, PAR-2.) `cluster -p 2/4` wall time is
   about equal to CPU time (13-14 s; upstream 5 s wall, 10 s CPU), mostly
   in the Linclust40 round. Not part of P6; needs its own profile.
 - **All-vs-all blastp CPU is ~1.8x upstream** (9.3-10.8 s vs 5.4-5.6 s,
   db.faa -p 2) and unchanged by this round.
+
+## Round 7 (2026-12-27)
+
+### Fixed
+- **R7-RR-1 (High): full-matrix SWIPE wrapped large gap penalties into the
+  8/16-bit lanes.** Upstream `full_swipe.h:156` splats `gap_open+gap_extend`
+  and `gap_extend` into the score lane type. With penalties above
+  `i8::MAX` (or `i16::MAX`), the splat wraps, so the 8/16-bit tiers return
+  wrong scores, and the saturation check misses them. Example: 250/10 gave
+  1334 rows instead of 381, with wrong scores. Fix (`dp/swipe.rs`
+  `full_matrix_gaps_fit`): `swipe_bin` skips a tier whose lanes cannot
+  hold the penalties. Every target goes straight to the next tier's
+  overflow list, before the kernel and before the scalar replay. The x86
+  AVX2 kernels and the arm64 lane-refill kernels also have a defensive
+  guard (`EndpointBatch::all_overflow`). Score-only now equals traceback
+  for 11/1 ... 40000/10. Sampled scores match an independent Gotoh oracle.
+  CPU at 120/10 went from 1.31 s to 0.2 s, because the scalar replay no
+  longer runs. Test: `tests/native_round7_cli.rs`. See UPSTREAM_BUGS.md.
+- **Port bug: the 32-bit score-only tier had no zero floor.** Upstream's
+  `saturate(int32_t&)` (score_vector.h:209) floors cells at 0. The scalar
+  `full_score_endpoint` did not, so scores were too low when penalties
+  were huge (550 vs 553 at 40000/10). Fixed.
+- **PAR-1 / R7-RR-2: one global STATISTICS lock per seed hit.**
+  `filter_query_candidates_impl` merged into the global mutex for every
+  call. Now a thread-local accumulator (`add_pending_stage2`) is flushed
+  once per partition, as in upstream. Statistics counters are identical.
+  Self search: at -p 4, sys time went from 6.9-7.3 s to 0.07 s. At -p 8,
+  sys went from 20.4 s to 0.12 s and wall from 4.3 s to 0.8 s.
+- **PAR-2: stage 0 / cluster was single-threaded.** These steps now run in
+  parallel:
+  - seed enumeration (non-hashed codes, per shape partition);
+  - `mask_seeds` (decide in parallel, set `SEED_MASK` serially);
+  - the hash join (per partition);
+  - per-partition stage 1, through `ordered_parallel_for` (a rayon
+    in-place scope with a reorder buffer, consumed in partition order).
+
+  Output is byte-identical. cluster -p 4 went from 13-14 s to 4.1 s
+  (upstream arm64: 3.7 s). Phases at -p 1 vs -p 4: stage 1 4.7/1.3 s,
+  mask 0.9/0.26 s, seed enumeration 0.96/0.29 s per side, join 0.86/0.27
+  s. cluster, linclust and deepclust at -p 1/2/4 are identical to
+  upstream x86.
+- **Alignment batch partitioning.** Small alignment batches were one task,
+  because the batch had fewer trace points than `min_task_trace_pts`. The
+  minimum is now `min(min_task_trace_pts, points/(4*workers))`, so each
+  worker gets about 4 tasks. The output sink keeps query order. On the
+  cluster tail this saves about 1 s at -p 4.
+- **PAR-3: multi-block self search (`-b 0.0005`).** At -p 4: 10.4-10.7 s
+  wall with 5.4-6.6 s sys before, 4.3 s with 0.27 s sys after (upstream
+  arm64: 7.3-7.5 s). Resolved by PAR-1/PAR-2. No further contention was
+  found.
+
+### Decisions
+- **R7-RR-1: tier skip instead of upstream's wrap.** This is an upstream
+  bug, so the port does not copy it. For gap penalties that fit in 8 bits,
+  nothing changes, so all default and common runs stay identical to
+  upstream.
+- **Alignment partitioning finer than upstream's `min_task_trace_pts`.**
+  Only the scheduling changes. Output is identical at -p 1/2/4 across the
+  verify suite.
+- **XP-2: blastx `-F` `full_sseq` masked X.** Upstream legacy
+  `query_mapper.cpp:275-285` prints the masked subject (1 of 47 rows in
+  the repro). The port prints the unmasked sequence. This is an upstream
+  bug and is documented in UPSTREAM_BUGS.md. No code change.
+- **`--log` wall time.** `MessageStream` opens diamond.log on every write,
+  which adds about 6 s of wall time and no CPU on a cluster run. Upstream
+  `log_stream.h:49` does the same, so it is kept. Benchmarks use
+  `--quiet`.
+- **Verification set:** base vs new (byte-identical output and log
+  statistics counters) for:
+  - at -p 1/2/4: cluster, linclust, self, self_ti, self_fm, bp, bp_sens,
+    bp_ti, bp_fm, bp_sk, bp_lin, bx, bx_ti;
+  - at -p 1/4: deepclust, multi-block self, -f 0/5/6 full, iterate,
+    global, ext full, swipe, realign, recluster, blastx -F 0;
+  - f100 DAA.
+
+### Open
+- **Single-thread efficiency of stage 0 and alignment.** cluster at -p 1
+  takes 12.5-12.9 s (upstream arm64: 7.6 s). deepclust at -p 1 takes
+  21.6-22 s (upstream: 14.8-15.3 s); at -p 4 it takes 6.9-10.6 s with
+  high variance (upstream: 6.1-6.3 s). At -p 4, cluster CPU is about 14 s
+  vs upstream's about 10 s.
+- **Self search CPU at -p 1:** 5.1-5.4 s vs upstream 4.3 s. Wall at -p 4
+  is 1.24 s vs 1.20 s (perf-sweep db.faa).
+- **The 32-bit scalar tier is slow for huge penalties** (gap ≥ 32767:
+  2.8-3 s CPU on the repro). Such penalties are unrealistic, so no SIMD
+  i32 kernel was added.
+- **Hashed seed enumeration stays serial.** It writes `SEED_MASK` while
+  enumerating.
