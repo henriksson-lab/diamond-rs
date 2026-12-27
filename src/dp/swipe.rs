@@ -2353,12 +2353,16 @@ pub fn swipe_threads_with_config(
         };
         let next = AtomicUsize::new(0);
         // Upstream workers pull targets one lane at a time from the shared
-        // counter. The AArch64 endpoint kernels are 32/16 lanes wide and
-        // refill lanes within one call, so hand out a few lane-widths at a
-        // time: with only `channels` (16/8) targets per call half the byte
-        // lanes stayed idle. Worker merge order is scheduling-dependent here
-        // anyway, as upstream's; callers order the results.
-        let fetch = if cfg!(target_arch = "aarch64") && bin % SCORE_BINS < 2 {
+        // counter. The 128-bit endpoint kernels (NEON, and SSE4.1 on x86
+        // hosts without AVX2) are 32/16 lanes wide and refill lanes within
+        // one call, so hand out a few lane-widths at a time: with only
+        // `channels` (16/8) targets per call half the byte lanes stayed idle.
+        // Worker merge order is scheduling-dependent here anyway, as
+        // upstream's; callers order the results.
+        let fetch = if !avx2
+            && cfg!(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+            && bin % SCORE_BINS < 2
+        {
             channels * 4
         } else {
             channels

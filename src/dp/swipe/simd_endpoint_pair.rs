@@ -1,18 +1,30 @@
-//! AArch64 NEON versions of the trace-free SWIPE endpoint kernels.
+//! 128-bit (AArch64 NEON / x86 SSE4.1) versions of the trace-free SWIPE
+//! endpoint kernels.
 //!
 //! These mirror the AVX2 kernels in the parent module operation for
 //! operation: the same 32 byte / 16 word lane counts, the same saturating
 //! recurrence, the same row-counter wrap and tie rules, and the same
 //! overflow mask (a lane whose best score reached the lane maximum).  A
-//! "vector" here is a pair of 128-bit NEON registers so that one call
-//! processes exactly the lane set the x86 kernel would, and promotion of
-//! saturated lanes to the next tier happens for the same targets in the same
-//! order (AUDIT_DECISIONS C-2).
+//! "vector" here is a pair of 128-bit registers so that one call processes
+//! exactly the lane set the AVX2 kernel would, and promotion of saturated
+//! lanes to the next tier happens for the same targets in the same order
+//! (AUDIT_DECISIONS C-2).
+//!
+//! The kernels are generic over [`Vector`]; only the two vector types are
+//! architecture specific.  On x86 the entry points carry
+//! `#[target_feature(enable = "sse4.1")]` (they are `unsafe` and require
+//! [`available`]), so the `#[inline(always)]` kernels and vector methods are
+//! compiled with SSE4.1 inside them.
 
 use super::{geometry, EndpointBatch, EndpointScratch, Endpoint, TraceTarget};
 use crate::basic::value::{Letter, AMINO_ACID_COUNT, LETTER_MASK};
 use crate::stats::score_matrix::ScoreMatrix;
+#[cfg(target_arch = "aarch64")]
 use std::arch::aarch64 as arch;
+#[cfg(target_arch = "x86")]
+use std::arch::x86 as arch;
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64 as arch;
 
 pub(super) trait Lane: Copy + PartialOrd + PartialEq {
     const MIN: Self;
@@ -52,14 +64,28 @@ impl Lane for i16 {
 }
 
 /// Two NEON registers holding 32 signed byte lanes.
+#[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct V8(arch::int8x16_t, arch::int8x16_t);
 
 /// Two NEON registers holding 16 signed word lanes.
+#[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct V16(arch::int16x8_t, arch::int16x8_t);
+
+/// Two SSE registers holding 32 signed byte lanes.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct V8(arch::__m128i, arch::__m128i);
+
+/// Two SSE registers holding 16 signed word lanes.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct V16(arch::__m128i, arch::__m128i);
 
 pub(super) trait Vector: Copy {
     type L: Lane;
@@ -92,6 +118,7 @@ pub(super) trait Vector: Copy {
 
 // SAFETY (all intrinsic calls below): NEON is a mandatory AArch64 feature;
 // pointer loads/stores stay inside the fixed-size arrays they are taken from.
+#[cfg(target_arch = "aarch64")]
 #[allow(unused_unsafe)]
 impl Vector for V8 {
     type L = i8;
@@ -146,7 +173,7 @@ impl Vector for V8 {
     }
     #[inline(always)]
     fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.score8, &mut scratch.hgap8)
+        (&mut scratch.pair_score8, &mut scratch.pair_hgap8)
     }
     #[inline(always)]
     fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
@@ -182,6 +209,7 @@ impl Vector for V8 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[allow(unused_unsafe)]
 impl Vector for V16 {
     type L = i16;
@@ -236,7 +264,7 @@ impl Vector for V16 {
     }
     #[inline(always)]
     fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.score16, &mut scratch.hgap16)
+        (&mut scratch.pair_score16, &mut scratch.pair_hgap16)
     }
     #[inline(always)]
     fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
@@ -257,6 +285,213 @@ impl Vector for V16 {
                 let lo = arch::vreinterpretq_s16_u16(arch::vmovl_u8(arch::vget_low_u8(unsigned)));
                 let hi = arch::vreinterpretq_s16_u16(arch::vmovl_high_u8(unsigned));
                 *slot = V16(arch::vqsubq_s16(lo, bias), arch::vqsubq_s16(hi, bias));
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
+        matrix.matrix16()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i16 {
+        value as i16
+    }
+}
+
+/// SSE `pshufb` profile indices for subject letters `s` (< 32): the low-table
+/// index selects `low[s & 15]` when bit 4 is clear and the high-table index
+/// `high[s & 15]` when it is set (bit 7 zeroes the other lookup), exactly as
+/// the AVX2 `standard_profile_i8` builds them.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn sse_profile_indices(subject: arch::__m128i) -> (arch::__m128i, arch::__m128i) {
+    let high_mask = arch::_mm_slli_epi16(arch::_mm_and_si128(subject, arch::_mm_set1_epi8(16)), 3);
+    let low_index = arch::_mm_or_si128(subject, high_mask);
+    let high_index = arch::_mm_or_si128(
+        subject,
+        arch::_mm_xor_si128(high_mask, arch::_mm_set1_epi8(i8::MIN)),
+    );
+    (low_index, high_index)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn sse_lookup(
+    low: arch::__m128i,
+    high: arch::__m128i,
+    (low_index, high_index): (arch::__m128i, arch::__m128i),
+) -> arch::__m128i {
+    arch::_mm_or_si128(
+        arch::_mm_shuffle_epi8(low, low_index),
+        arch::_mm_shuffle_epi8(high, high_index),
+    )
+}
+
+// SAFETY (all intrinsic calls below): the methods are only reached from the
+// `#[target_feature(enable = "sse4.1")]` entry points, which require
+// `available()`; pointer loads/stores stay inside the fixed-size arrays they
+// are taken from.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl Vector for V8 {
+    type L = i8;
+    const LANES: usize = 32;
+    #[inline(always)]
+    fn splat(value: i8) -> Self {
+        unsafe {
+            let v = arch::_mm_set1_epi8(value);
+            V8(v, v)
+        }
+    }
+    #[inline(always)]
+    fn load(values: &[i8; 32]) -> Self {
+        unsafe {
+            V8(
+                arch::_mm_loadu_si128(values.as_ptr().cast()),
+                arch::_mm_loadu_si128(values.as_ptr().add(16).cast()),
+            )
+        }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i8; 32]) {
+        unsafe {
+            arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0);
+            arch::_mm_storeu_si128(out.as_mut_ptr().add(16).cast(), self.1);
+        }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { V8(arch::_mm_adds_epi8(self.0, o.0), arch::_mm_adds_epi8(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { V8(arch::_mm_subs_epi8(self.0, o.0), arch::_mm_subs_epi8(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { V8(arch::_mm_max_epi8(self.0, o.0), arch::_mm_max_epi8(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { V8(arch::_mm_and_si128(self.0, o.0), arch::_mm_and_si128(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        unsafe {
+            V8(
+                arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi8(a.0, b.0)),
+                arch::_mm_blendv_epi8(current.1, value.1, arch::_mm_cmpeq_epi8(a.1, b.1)),
+            )
+        }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.pair_score8, &mut scratch.pair_hgap8)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        let low = matrix.matrix8_low();
+        let high = matrix.matrix8_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let idx0 = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
+            let idx1 = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().add(16).cast()));
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
+                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
+                *slot = V8(sse_lookup(lo, hi, idx0), sse_lookup(lo, hi, idx1));
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
+        matrix.matrix8()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i8 {
+        value
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl Vector for V16 {
+    type L = i16;
+    const LANES: usize = 16;
+    #[inline(always)]
+    fn splat(value: i16) -> Self {
+        unsafe {
+            let v = arch::_mm_set1_epi16(value);
+            V16(v, v)
+        }
+    }
+    #[inline(always)]
+    fn load(values: &[i16; 32]) -> Self {
+        unsafe {
+            V16(
+                arch::_mm_loadu_si128(values.as_ptr().cast()),
+                arch::_mm_loadu_si128(values.as_ptr().add(8).cast()),
+            )
+        }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i16; 32]) {
+        unsafe {
+            arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0);
+            arch::_mm_storeu_si128(out.as_mut_ptr().add(8).cast(), self.1);
+        }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { V16(arch::_mm_adds_epi16(self.0, o.0), arch::_mm_adds_epi16(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { V16(arch::_mm_subs_epi16(self.0, o.0), arch::_mm_subs_epi16(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { V16(arch::_mm_max_epi16(self.0, o.0), arch::_mm_max_epi16(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { V16(arch::_mm_and_si128(self.0, o.0), arch::_mm_and_si128(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        // Word compares give whole-word masks, so the byte blend selects
+        // whole words.
+        unsafe {
+            V16(
+                arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi16(a.0, b.0)),
+                arch::_mm_blendv_epi8(current.1, value.1, arch::_mm_cmpeq_epi16(a.1, b.1)),
+            )
+        }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.pair_score16, &mut scratch.pair_hgap16)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        // AVX2: pshufb over the biased unsigned tables, keep the low byte of
+        // each word, then `subs_epi16(unsigned, bias)`.
+        let low = matrix.matrix8u_low();
+        let high = matrix.matrix8u_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let bias = arch::_mm_set1_epi16(matrix.bias() as i16);
+            let idx = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
+                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
+                let unsigned = sse_lookup(lo, hi, idx);
+                let words_lo = arch::_mm_cvtepu8_epi16(unsigned);
+                let words_hi = arch::_mm_cvtepu8_epi16(arch::_mm_srli_si128(unsigned, 8));
+                *slot = V16(
+                    arch::_mm_subs_epi16(words_lo, bias),
+                    arch::_mm_subs_epi16(words_hi, bias),
+                );
             }
         }
         profile
@@ -781,7 +1016,10 @@ macro_rules! dispatch16 {
 
 /// Refilling full-matrix kernel over any number of targets (see
 /// [`full_many_impl`]); `wide` selects the 16-bit tier.
-pub(super) fn full_many(
+/// # Safety
+/// [`available`] must have returned `true`.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+pub(super) unsafe fn full_many(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -830,11 +1068,24 @@ macro_rules! dispatch8 {
     };
 }
 
+/// Whether the 128-bit kernels can run (NEON on AArch64; SSE4.1, which
+/// includes SSSE3 `pshufb`, on x86).
 pub(super) fn available() -> bool {
-    std::arch::is_aarch64_feature_detected!("neon")
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+    }
 }
 
-pub(super) fn banded_i8(
+/// # Safety
+/// [`available`] must have returned `true`.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+pub(super) unsafe fn banded_i8(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -853,7 +1104,10 @@ pub(super) fn banded_i8(
     )
 }
 
-pub(super) fn banded_i16(
+/// # Safety
+/// [`available`] must have returned `true`.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+pub(super) unsafe fn banded_i16(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -872,7 +1126,10 @@ pub(super) fn banded_i16(
     )
 }
 
-pub(super) fn full_i8(
+/// # Safety
+/// [`available`] must have returned `true`.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+pub(super) unsafe fn full_i8(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -892,7 +1149,10 @@ pub(super) fn full_i8(
     )
 }
 
-pub(super) fn full_i16(
+/// # Safety
+/// [`available`] must have returned `true`.
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+pub(super) unsafe fn full_i16(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -945,7 +1205,11 @@ mod bench {
         let mut out = Vec::new();
         for (track, wide) in [(false, false), (true, false), (false, true), (false, false), (true, false), (false, true), (true, true)] {
             let t = std::time::Instant::now();
-            full_many(&query, &targets, &matrix, &cbs, false, track, wide, &mut scratch, &mut out);
+            assert!(available());
+            // SAFETY: checked above.
+            unsafe {
+                full_many(&query, &targets, &matrix, &cbs, false, track, wide, &mut scratch, &mut out)
+            };
             let s = t.elapsed().as_secs_f64();
             eprintln!("track={track} wide={wide} {:.2} Gcells/s", cells as f64 / s / 1e9);
         }

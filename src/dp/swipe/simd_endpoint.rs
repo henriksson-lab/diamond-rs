@@ -9,9 +9,9 @@ use super::simd_trace::TraceTarget;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::basic::value::AMINO_ACID_COUNT;
 
-#[cfg(target_arch = "aarch64")]
-#[path = "simd_endpoint_neon.rs"]
-mod neon;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "simd_endpoint_pair.rs"]
+mod pair;
 use crate::basic::value::{Letter, LETTER_MASK};
 use crate::stats::score_matrix::ScoreMatrix;
 
@@ -61,14 +61,14 @@ pub struct EndpointScratch {
     score16: Vec<arch::__m256i>,
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     hgap16: Vec<arch::__m256i>,
-    #[cfg(target_arch = "aarch64")]
-    score8: Vec<neon::V8>,
-    #[cfg(target_arch = "aarch64")]
-    hgap8: Vec<neon::V8>,
-    #[cfg(target_arch = "aarch64")]
-    score16: Vec<neon::V16>,
-    #[cfg(target_arch = "aarch64")]
-    hgap16: Vec<neon::V16>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    pair_score8: Vec<pair::V8>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    pair_hgap8: Vec<pair::V8>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    pair_score16: Vec<pair::V16>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    pair_hgap16: Vec<pair::V16>,
     i32_score: Vec<i32>,
     i32_hgap: Vec<i32>,
 }
@@ -102,7 +102,12 @@ pub fn endpoint_batch_avx2_i8(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
-            return None;
+            if !pair::available() {
+                return None;
+            }
+            // SAFETY: SSE4.1 was detected (AVX2 hosts keep the 256-bit
+            // kernels below).
+            return Some(unsafe { pair::banded_i8(query, targets, matrix, cbs, semi_global, scratch) });
         }
         let has_cbs = !cbs.is_empty();
         let standard = targets.iter().all(|target| target.matrix.is_none());
@@ -139,10 +144,11 @@ pub fn endpoint_batch_avx2_i8(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if !neon::available() {
+        if !pair::available() {
             return None;
         }
-        Some(neon::banded_i8(query, targets, matrix, cbs, semi_global, scratch))
+        // SAFETY: NEON was detected.
+        Some(unsafe { pair::banded_i8(query, targets, matrix, cbs, semi_global, scratch) })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -180,7 +186,12 @@ pub fn endpoint_batch_avx2_i16(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
-            return None;
+            if !pair::available() {
+                return None;
+            }
+            // SAFETY: SSE4.1 was detected (AVX2 hosts keep the 256-bit
+            // kernels below).
+            return Some(unsafe { pair::banded_i16(query, targets, matrix, cbs, semi_global, scratch) });
         }
         let has_cbs = !cbs.is_empty();
         let standard = targets.iter().all(|target| target.matrix.is_none());
@@ -216,10 +227,11 @@ pub fn endpoint_batch_avx2_i16(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if !neon::available() {
+        if !pair::available() {
             return None;
         }
-        Some(neon::banded_i16(query, targets, matrix, cbs, semi_global, scratch))
+        // SAFETY: NEON was detected.
+        Some(unsafe { pair::banded_i16(query, targets, matrix, cbs, semi_global, scratch) })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -282,7 +294,12 @@ pub(super) fn endpoint_full_batch_avx2_i8_with_row_counter(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
-            return None;
+            if !pair::available() {
+                return None;
+            }
+            // SAFETY: SSE4.1 was detected (AVX2 hosts keep the 256-bit
+            // kernels below).
+            return Some(unsafe { pair::full_i8(query, targets, matrix, cbs, semi_global, track_query, scratch) });
         }
         let standard = targets.iter().all(|target| target.matrix.is_none());
         // SAFETY: AVX2 was detected and fixed arrays cover all lanes.
@@ -357,10 +374,11 @@ pub(super) fn endpoint_full_batch_avx2_i8_with_row_counter(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if !neon::available() {
+        if !pair::available() {
             return None;
         }
-        Some(neon::full_i8(query, targets, matrix, cbs, semi_global, track_query, scratch))
+        // SAFETY: NEON was detected.
+        Some(unsafe { pair::full_i8(query, targets, matrix, cbs, semi_global, track_query, scratch) })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -430,7 +448,12 @@ pub(super) fn endpoint_full_batch_avx2_i16_with_row_counter(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if !std::arch::is_x86_feature_detected!("avx2") {
-            return None;
+            if !pair::available() {
+                return None;
+            }
+            // SAFETY: SSE4.1 was detected (AVX2 hosts keep the 256-bit
+            // kernels below).
+            return Some(unsafe { pair::full_i16(query, targets, matrix, cbs, semi_global, track_query, scratch) });
         }
         let standard = targets.iter().all(|target| target.matrix.is_none());
         // SAFETY: AVX2 was detected and fixed arrays cover all lanes.
@@ -505,10 +528,11 @@ pub(super) fn endpoint_full_batch_avx2_i16_with_row_counter(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if !neon::available() {
+        if !pair::available() {
             return None;
         }
-        Some(neon::full_i16(query, targets, matrix, cbs, semi_global, track_query, scratch))
+        // SAFETY: NEON was detected.
+        Some(unsafe { pair::full_i16(query, targets, matrix, cbs, semi_global, track_query, scratch) })
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -547,9 +571,15 @@ pub(super) fn endpoint_full_many(
     if score_bin > 1 || (!cbs.is_empty() && cbs.len() < query.len()) {
         return false;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        if !neon::available() {
+        // AVX2 hosts use the batched 256-bit kernels (callers replay the
+        // refill order); others the 128-bit refilling kernel.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        if !pair::available() {
             return false;
         }
         let max_rows = match (score_bin, semi_global) {
@@ -568,20 +598,23 @@ pub(super) fn endpoint_full_many(
             out.resize(targets.len(), (Endpoint::default(), true));
             return true;
         }
-        neon::full_many(
-            query,
-            targets,
-            matrix,
-            cbs,
-            semi_global,
-            track_query,
-            score_bin == 1,
-            scratch,
-            out,
-        );
+        // SAFETY: `pair::available()` was checked above.
+        unsafe {
+            pair::full_many(
+                query,
+                targets,
+                matrix,
+                cbs,
+                semi_global,
+                track_query,
+                score_bin == 1,
+                scratch,
+                out,
+            )
+        };
         true
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (
             query,
@@ -1527,7 +1560,7 @@ mod tests {
     #[test]
     fn randomized_true_i8_and_i16_match_independent_oracle() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1595,7 +1628,7 @@ mod tests {
     #[test]
     fn mixed_adjusted_lanes_keep_profiles_gaps_and_cbs_separate() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1640,7 +1673,7 @@ mod tests {
     #[test]
     fn shifted_and_unshifted_tiers_promote_at_upstream_limits() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1670,7 +1703,7 @@ mod tests {
     #[test]
     fn semi_global_does_not_add_a_per_cell_zero_clamp() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1701,7 +1734,7 @@ mod tests {
     #[test]
     fn shifted_i8_row_counter_wraps_clipped_offset_above_127() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1726,7 +1759,7 @@ mod tests {
     #[test]
     fn full_matrix_kernels_use_query_rows_and_match_oracle() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1866,7 +1899,7 @@ mod tests {
     #[test]
     fn full_matrix_kernels_match_scalar_model_on_random_and_saturating_input() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2047,7 +2080,7 @@ mod tests {
     #[test]
     fn banded_kernels_saturate_at_tier_limits_on_random_input() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2122,5 +2155,250 @@ mod tests {
             }
         }
         assert!(saturated[0] > 10, "{saturated:?}");
+    }
+
+    /// The 128-bit (NEON / SSE4.1) kernels called directly, so that they are
+    /// also exercised on AVX2 hosts where the dispatchers prefer the 256-bit
+    /// kernels: the refilling and batched full-matrix kernels against the
+    /// scalar saturating model (single-letter queries and subjects, gap
+    /// penalties at the byte limit, mixed adjusted lanes, CBS, saturation),
+    /// and the banded kernels against the public dispatcher (the AVX2
+    /// kernel on AVX2 hosts, the same 128-bit kernel elsewhere) and the
+    /// unbounded oracle on non-saturated lanes.
+    /// BLOSUM62 as a custom matrix: custom matrices accept any gap penalty.
+    fn custom_blosum62(gap_open: i32, gap_extend: i32) -> ScoreMatrix {
+        let standard = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let letters = b"ARNDCQEGHILKMFPSTWYVBZX*";
+        let index = |c: u8| {
+            crate::basic::value::AMINO_ACID_ALPHABET
+                .iter()
+                .position(|&a| a == c)
+                .unwrap() as Letter
+        };
+        let mut text = String::from("  ");
+        for &c in letters {
+            text.push_str(&format!(" {}", c as char));
+        }
+        text.push('\n');
+        for &a in letters {
+            text.push(a as char);
+            for &b in letters {
+                text.push_str(&format!(" {}", standard.score(index(a), index(b))));
+            }
+            text.push('\n');
+        }
+        ScoreMatrix::from_custom_str(&text, gap_open, gap_extend, 1, 10_000).unwrap()
+    }
+
+    #[test]
+    fn pair_kernels_match_scalar_model_directly() {
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        return;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            if !pair::available() {
+                return;
+            }
+            let matrices = [
+                ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap(),
+                // gap_open + gap_extend == i8::MAX: still fits the byte tier.
+                custom_blosum62(120, 7),
+                ScoreMatrix::new("PAM30", 9, 1, 0, 1, 10_000).unwrap(),
+            ];
+            let strong = TargetMatrix::new(
+                (0..1024)
+                    .map(|i| if i / 32 == i % 32 { 110 } else { -9 })
+                    .collect(),
+                -9,
+                110,
+            );
+            let mut state = 0x5eed_0f_5e41_u64;
+            let mut next = move || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) as u32
+            };
+            let mut scratch = EndpointScratch::default();
+            let mut many = Vec::new();
+            let mut saturated_seen = 0usize;
+            for iteration in 0..90 {
+                let matrix = &matrices[iteration % matrices.len()];
+                let semi_global = iteration % 4 == 1;
+                let qlen = if iteration % 9 == 0 {
+                    1
+                } else {
+                    1 + next() as usize % 120
+                };
+                let query = random_letters(&mut next, qlen, 25);
+                let cbs: Vec<i8> = if iteration % 2 == 0 {
+                    Vec::new()
+                } else {
+                    (0..qlen).map(|_| (next() % 7) as i8 - 3).collect()
+                };
+                let count = 1 + next() as usize % 50;
+                let subjects: Vec<Vec<Letter>> = (0..count)
+                    .map(|lane| match lane % 13 {
+                        3 => query.clone(),
+                        7 => random_letters(&mut next, 1, 25),
+                        8 => Vec::new(),
+                        _ => {
+                            let len = 1 + next() as usize % 200;
+                            random_letters(&mut next, len, 25)
+                        }
+                    })
+                    .collect();
+                let targets: Vec<_> = subjects
+                    .iter()
+                    .enumerate()
+                    .map(|(lane, subject)| TraceTarget {
+                        subject,
+                        d_begin: -(subject.len() as i32 - 1),
+                        d_end: qlen as i32,
+                        matrix: if iteration % 3 == 2 && lane % 5 == 1 {
+                            Some(&strong)
+                        } else {
+                            None
+                        },
+                        matrix_scale: 1,
+                    })
+                    .collect();
+                for wide in [false, true] {
+                    let expected: Vec<_> = targets
+                        .iter()
+                        .map(|&target| full_model(&query, target, matrix, &cbs, semi_global, wide))
+                        .collect();
+                    for track in [true, false] {
+                        // SAFETY: `pair::available()` was checked above.
+                        unsafe {
+                            pair::full_many(
+                                &query, &targets, matrix, &cbs, semi_global, track, wide,
+                                &mut scratch, &mut many,
+                            )
+                        };
+                        for (index, &(got, saturated)) in many.iter().enumerate() {
+                            let (mut want, want_saturated) = expected[index];
+                            if !track {
+                                want.query_end = 1;
+                            }
+                            if subjects[index].is_empty() {
+                                want = Endpoint {
+                                    score: 0,
+                                    query_end: if track { 0 } else { 1 },
+                                    subject_end: 0,
+                                };
+                            }
+                            saturated_seen += saturated as usize;
+                            assert_eq!(saturated, want_saturated, "it {iteration} wide {wide} #{index}");
+                            if !saturated {
+                                assert_eq!(got, want, "it {iteration} wide {wide} track {track} #{index}");
+                            }
+                        }
+                        let lanes = if wide { 16 } else { 32 };
+                        let live: Vec<_> = targets
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .filter(|(_, t)| !t.subject.is_empty())
+                            .collect();
+                        for chunk in live.chunks(lanes) {
+                            let chunk_targets: Vec<_> = chunk.iter().map(|&(_, t)| t).collect();
+                            // SAFETY: as above.
+                            let batch = unsafe {
+                                if wide {
+                                    pair::full_i16(
+                                        &query, &chunk_targets, matrix, &cbs, semi_global, track,
+                                        &mut scratch,
+                                    )
+                                } else {
+                                    pair::full_i8(
+                                        &query, &chunk_targets, matrix, &cbs, semi_global, track,
+                                        &mut scratch,
+                                    )
+                                }
+                            };
+                            for (lane, &(index, _)) in chunk.iter().enumerate() {
+                                let (mut want, saturated) = expected[index];
+                                assert_eq!(batch.overflow_mask & (1 << lane) != 0, saturated);
+                                if !saturated {
+                                    if !track {
+                                        want.query_end = 1;
+                                    }
+                                    assert_eq!(batch.endpoints[lane], want, "batch it {iteration}");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Banded: random diagonal windows.
+                let banded: Vec<_> = subjects
+                    .iter()
+                    .filter(|subject| !subject.is_empty())
+                    .take(16)
+                    .map(|subject| {
+                        let d_begin = -(next() as i32 % subject.len() as i32);
+                        let width = 1 + next() as i32 % 40;
+                        ordinary(subject, d_begin, (d_begin + width).min(qlen as i32).max(d_begin + 1))
+                    })
+                    .collect();
+                if banded.is_empty() {
+                    continue;
+                }
+                for wide in [false, true] {
+                    let reference = if wide {
+                        endpoint_batch_avx2_i16(&query, &banded, matrix, &cbs, semi_global, &mut scratch)
+                    } else {
+                        endpoint_batch_avx2_i8(&query, &banded, matrix, &cbs, semi_global, &mut scratch)
+                    }
+                    .unwrap();
+                    // SAFETY: as above.
+                    let got = unsafe {
+                        if wide {
+                            pair::banded_i16(&query, &banded, matrix, &cbs, semi_global, &mut scratch)
+                        } else {
+                            pair::banded_i8(&query, &banded, matrix, &cbs, semi_global, &mut scratch)
+                        }
+                    };
+                    assert_eq!(got, reference, "banded it {iteration} wide {wide}");
+                    if !semi_global {
+                        for (lane, &target) in banded.iter().enumerate() {
+                            if got.overflow_mask & (1 << lane) == 0 {
+                                let want = oracle(&query, target, matrix, &cbs);
+                                assert_eq!(got.endpoints[lane].score, want.score, "oracle it {iteration}");
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(saturated_seen > 10, "{saturated_seen}");
+
+            // Gap penalties beyond the byte tier: the dispatcher promotes every
+            // target of bin 0 and the word tier still matches the model.
+            let matrix = custom_blosum62(300, 2);
+            let query = random_letters(&mut next, 90, 25);
+            let subjects: Vec<_> = (0..40).map(|i| random_letters(&mut next, 1 + i * 3, 25)).collect();
+            let targets: Vec<_> = subjects
+                .iter()
+                .map(|subject| ordinary(subject, -(subject.len() as i32 - 1), query.len() as i32))
+                .collect();
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            let refilling = !std::arch::is_x86_feature_detected!("avx2");
+            #[cfg(target_arch = "aarch64")]
+            let refilling = true;
+            assert_eq!(
+                endpoint_full_many(&query, &targets, &matrix, &[], false, 1, true, 0, &mut scratch, &mut many),
+                refilling
+            );
+            if refilling {
+                assert!(many.iter().all(|&(_, saturated)| saturated));
+            }
+            // SAFETY: as above.
+            unsafe {
+                pair::full_many(&query, &targets, &matrix, &[], false, true, true, &mut scratch, &mut many)
+            };
+            for (index, &target) in targets.iter().enumerate() {
+                let (want, saturated) = full_model(&query, target, &matrix, &[], false, true);
+                assert_eq!(many[index], (want, saturated));
+            }
+        }
     }
 }

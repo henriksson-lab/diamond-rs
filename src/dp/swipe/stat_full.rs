@@ -205,7 +205,7 @@ pub(crate) fn stat_full_sw(
 const LANES: usize = 4;
 type V = [i32; LANES];
 
-/// Four i32 lanes: NEON on AArch64, plain arrays elsewhere.
+/// Four i32 lanes: NEON on AArch64, SSE2 on x86, plain arrays elsewhere.
 mod lane {
     #[cfg(target_arch = "aarch64")]
     mod imp {
@@ -258,7 +258,73 @@ mod lane {
             }
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    /// SSE2 (baseline on x86_64): `max` and `>=` are built from `cmpgt`
+    /// since `pmaxsd` needs SSE4.1. Same wrapping lane arithmetic.
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
+    mod imp {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+        // SAFETY (all intrinsic calls): SSE2 is enabled at compile time;
+        // loads/stores use the fixed-size arrays they are taken from.
+        #[derive(Clone, Copy)]
+        pub struct I4(__m128i);
+        impl I4 {
+            #[inline(always)]
+            pub fn splat(x: i32) -> Self {
+                unsafe { I4(_mm_set1_epi32(x)) }
+            }
+            #[inline(always)]
+            pub fn load(a: &[i32; 4]) -> Self {
+                unsafe { I4(_mm_loadu_si128(a.as_ptr().cast())) }
+            }
+            #[inline(always)]
+            pub fn store(self, a: &mut [i32; 4]) {
+                unsafe { _mm_storeu_si128(a.as_mut_ptr().cast(), self.0) }
+            }
+            #[inline(always)]
+            pub fn add(self, o: Self) -> Self {
+                unsafe { I4(_mm_add_epi32(self.0, o.0)) }
+            }
+            #[inline(always)]
+            pub fn sub(self, o: Self) -> Self {
+                unsafe { I4(_mm_sub_epi32(self.0, o.0)) }
+            }
+            #[inline(always)]
+            pub fn max(self, o: Self) -> Self {
+                Self::select(I4(unsafe { _mm_cmpgt_epi32(o.0, self.0) }), o, self)
+            }
+            /// All-ones where `self >= o`.
+            #[inline(always)]
+            pub fn ge(self, o: Self) -> Self {
+                unsafe { I4(_mm_xor_si128(_mm_cmpgt_epi32(o.0, self.0), _mm_set1_epi32(-1))) }
+            }
+            #[inline(always)]
+            pub fn eq(self, o: Self) -> Self {
+                unsafe { I4(_mm_cmpeq_epi32(self.0, o.0)) }
+            }
+            /// `mask ? a : b` per lane (`mask` all-ones or zero).
+            #[inline(always)]
+            pub fn select(mask: Self, a: Self, b: Self) -> Self {
+                unsafe {
+                    I4(_mm_or_si128(
+                        _mm_and_si128(mask.0, a.0),
+                        _mm_andnot_si128(mask.0, b.0),
+                    ))
+                }
+            }
+            /// 1 where `mask` is set (all-ones mask is -1).
+            #[inline(always)]
+            pub fn mask_to_one(mask: Self) -> Self {
+                unsafe { I4(_mm_sub_epi32(_mm_setzero_si128(), mask.0)) }
+            }
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2")
+    )))]
     mod imp {
         #[derive(Clone, Copy)]
         pub struct I4([i32; 4]);

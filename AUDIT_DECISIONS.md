@@ -654,7 +654,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
   kernels (`dp/swipe/simd_endpoint.rs`) existed only for AVX2, so on arm64
   `--swipe`, `--global-ranking`, `--ext full`, realign and score-only
   output used the scalar fallback (~20x slower than upstream). Added
-  `dp/swipe/simd_endpoint_neon.rs`: a generic kernel over NEON register
+  `dp/swipe/simd_endpoint_neon.rs` (now `simd_endpoint_pair.rs`, XP-1): a generic kernel over NEON register
   pairs (32 x i8 or 16 x i16, the AVX2 lane counts). It copies upstream
   swipe: the DELTA bias, saturating arithmetic, the wrapping row counter,
   "best == lane MAX" overflow (then promotion 8 -> 16 -> 32 bit, C-2), and
@@ -817,6 +817,68 @@ accepts go behind the opt-in `validateinput` cargo feature.
   wall with 5.4-6.6 s sys before, 4.3 s with 0.27 s sys after (upstream
   arm64: 7.3-7.5 s). Resolved by PAR-1/PAR-2. No further contention was
   found.
+- **XP-1 (Medium): `--swipe` on x86 without AVX2 (SSE4.1 only) was 25-55x
+  slower than upstream's SSE4.1 build.** The refilling full-matrix kernel
+  existed only for NEON and the AVX2 kernels return `None` without AVX2,
+  so every target ran the scalar `full_score_endpoint`. The cause and the
+  fix:
+  - The NEON kernel file is now `dp/swipe/simd_endpoint_pair.rs`
+    (`mod pair`). The kernels are generic over a small `Vector` trait
+    (saturating add/sub, max, and, compare-select, profile build, lane
+    set). Only `V8`/`V16`, pairs of 128-bit registers (32 x i8, 16 x i16,
+    the AVX2 lane counts), are per architecture: NEON on AArch64, SSE4.1
+    on x86 (`adds/subs_epi8/16`, `max_epi8/16`, `blendv_epi8`, two
+    `pshufb` lookups like the AVX2 `standard_profile_*`). Tiers, promotion
+    order, lane refill, ties, row counters and the `full_matrix_gaps_fit`
+    guard are shared code.
+  - On x86 the entry points are `unsafe` with
+    `#[target_feature(enable = "sse4.1")]`. All `#[inline(always)]`
+    kernels and methods inline into them. The binary has no out-of-line
+    `core_arch` intrinsic symbols.
+  - Dispatch: AVX2 hosts keep the 256-bit kernels. Without AVX2, when
+    SSE4.1+SSSE3 are detected, `endpoint_full_many` and the batched
+    full/banded `endpoint_*_avx2_*` use the 128-bit kernels. So the
+    banded score-only endpoint (`banded_sw_cbs_endpoint` fallback) is also
+    SIMD on SSE4.1 hosts now.
+  - The target-parallel SWIPE work queue hands out `4 x channels` targets
+    per call on every non-AVX2 host, not just AArch64. With 16 targets per
+    call, half of the 32 byte lanes were idle (blastx `--swipe` 3.8 s ->
+    1.9 s).
+  - `stat_full.rs` `I4` lanes use SSE2 on x86 (`max`/`>=` via `cmpgt`),
+    not plain arrays.
+
+  Results under Rosetta 2 (SSE4.2, no AVX), user CPU, Rust x86 old -> new
+  [upstream x86 SSE4.1 | Rust arm64]:
+  - blastp `--swipe` 10 q: 24.97 -> 0.44 s [0.48 | 0.30];
+  - blastx `--swipe` 20 reads: 66.9 -> 1.94 s [1.97 | 1.31];
+  - set-1 `p_swipe`: 177.4 -> 2.64 s [3.28 | 2.06];
+  - `x_swipe`: >238 s (timeout) -> 8.61 s [8.71 | 6.14];
+  - e1/e2 `--swipe` cbs 0-4: ~30 -> ~17.5 s [~12.5 | ~6.3];
+  - e1/e2 `--ext full` cbs 0/1: 6.1-6.8 -> 4.5-4.7 s [4.5-5.4 | 2.4].
+
+  The kernel benchmark (`bench_full_many`) runs at 11 / 6.3 Gcells/s
+  (byte / word) under Rosetta, vs 17 / 8.3 natively on arm64.
+
+  Verification:
+  - Rust x86 is byte-identical to Rust arm64 on all 146 set-1 runs, run2
+    (makedb/makeidx/view/realign/recluster/blastx variants), set 2, and
+    about 60 extra runs. The extra runs cover length-1 sequences,
+    sequences over 65535 letters, gap penalties at the byte/word limits
+    (120/7, 121/7, 126/1, 127/1, 250/10, 32760/7, 40000/10), custom
+    matrices (b62, x10, lo), and `--swipe` with cbs 0-4, BLOSUM45, PAM30
+    and -p 1/2/4.
+  - Against upstream x86, only the already documented divergences
+    remain: R7-RR-1 gap wrap, cbs 2-4 `--ext full` errors, `--ext global`
+    errors, XP-2, recluster, `-f 101`/`-f 104`, and the `--target-indexed`
+    hang. The former `x_swipe` timeout is now identical.
+  - Unit test `pair_kernels_match_scalar_model_directly` calls the
+    128-bit kernels directly, so it also runs on AVX2 hosts. It covers
+    refilling and batched full-matrix kernels vs the scalar saturating
+    model, with single letters, empty subjects, gap penalties at the byte
+    limit, adjusted lanes, CBS and saturation. It also checks banded vs
+    the dispatcher and the oracle, and that gaps beyond the byte tier
+    promote everything. The existing endpoint tests now also run on
+    SSE4.1-only hosts. All pass under Rosetta.
 
 ### Decisions
 - **R7-RR-1: tier skip instead of upstream's wrap.** This is an upstream
@@ -855,3 +917,21 @@ accepts go behind the opt-in `validateinput` cargo feature.
   i32 kernel was added.
 - **Hashed seed enumeration stays serial.** It writes `SEED_MASK` while
   enumerating.
+- **XP-1 remainder (x86 SSE4.1, few long targets).** e1/e2 `--swipe` is
+  still about 1.4x upstream x86 CPU (17.5 vs 12.5 s). This is not
+  x86-specific SIMD: the arm64 profile is dominated by the scalar
+  lone-target / i32 traceback `banded_sw_table_range` (about 50%), which
+  is the same code on both architectures, and Rosetta translates it about
+  2.5x slower than native. The pair kernel is about 27% of that profile.
+  With few live targets, half-width (16/8-lane) variants of the pair
+  kernel would cut the idle-lane work at the tail. Not done.
+- **Queries over 65535 letters** (round6 `long_q.faa` vs `ldb`,
+  `--swipe`/`--ext full`): Rust x86 takes 62-73 s, Rust arm64 29-33 s,
+  identical output. They run through the scalar path on both
+  architectures. Upstream x86 segfaults on these inputs. Not investigated
+  further here.
+- **Upstream prints nothing for the x10 custom matrix** (`--gapopen 110
+  --gapextend 10`) with `--ext full` or `--global-ranking` (both upstream
+  arm64 and x86; rc 0, 0 rows). The port prints 299 rows, identical on
+  both architectures. Not yet investigated or documented in
+  UPSTREAM_BUGS.md.
