@@ -781,6 +781,63 @@ pub fn mismatch_est(query_len: i32, target_len: i32, aln_len: i32, v: HspValues)
     }
 }
 
+/// Banded score-only batch through the 128-bit pair endpoint kernels, on
+/// hosts where they replace the portable score kernels
+/// (`simd_endpoint::banded_pair_native`). `None` leaves the batch to the
+/// portable kernel: other hosts, zero-width lanes, or a band wider than the
+/// tier's row counter. `WIDE` selects the word tier (at most 16 lanes), else
+/// the byte tier (at most 32 lanes).
+fn banded_score_pair<const WIDE: bool>(
+    query: &[Letter],
+    lanes: &[simd_score::ScoreTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    scratch: &mut simd_endpoint::EndpointScratch,
+) -> Option<([i32; 32], u32)> {
+    // Local alignment only: with SEMI_GLOBAL (DELTA=0) the two kernel
+    // families model different boundary scores, so those batches stay on
+    // the portable kernels.
+    if semi_global
+        || lanes.is_empty()
+        || lanes.len() > if WIDE { 16 } else { 32 }
+        || !simd_endpoint::banded_pair_native()
+    {
+        return None;
+    }
+    let max_band = if WIDE {
+        u16::MAX as i32
+    } else {
+        u8::MAX as i32
+    };
+    let mut targets = [simd_trace::TraceTarget {
+        subject: &[],
+        d_begin: 0,
+        d_end: 0,
+        matrix: None,
+        matrix_scale: 1,
+    }; 32];
+    for (target, lane) in targets.iter_mut().zip(lanes) {
+        if lane.d_end <= lane.d_begin || lane.d_end - lane.d_begin > max_band {
+            return None;
+        }
+        target.subject = lane.subject;
+        target.d_begin = lane.d_begin;
+        target.d_end = lane.d_end;
+    }
+    let targets = &targets[..lanes.len()];
+    let batch = if WIDE {
+        simd_endpoint::endpoint_batch_avx2_i16(query, targets, matrix, cbs, semi_global, scratch)
+    } else {
+        simd_endpoint::endpoint_batch_avx2_i8(query, targets, matrix, cbs, semi_global, scratch)
+    }?;
+    let mut scores = [0i32; 32];
+    for (score, endpoint) in scores.iter_mut().zip(&batch.endpoints[..lanes.len()]) {
+        *score = endpoint.score;
+    }
+    Some((scores, batch.overflow_mask))
+}
+
 fn score_only_hsp(
     target: &DpTarget,
     sw_score: i32,
@@ -1220,6 +1277,9 @@ fn full_score_endpoint(
         p.cbs_matrix_scale == 1,
         "Matrix scale != 1.0 not supported."
     );
+    if score_bin >= 2 {
+        return full_score_endpoint_i32(target, p, scratch);
+    }
     let (low, high) = match score_bin {
         0 => (i8::MIN as i32, i8::MAX as i32),
         1 => (i16::MIN as i32, i16::MAX as i32),
@@ -1293,6 +1353,97 @@ fn full_score_endpoint(
     }
     SwResult {
         score: best - zero,
+        query_end: 1,
+        subject_end,
+        ..Default::default()
+    }
+}
+
+/// `full_score_endpoint` for the 32-bit tier (`score_bin >= 2`): the lane
+/// range is all of `i32`, so the clamps are no-ops and the cell floor is zero.
+/// The matrix/target-matrix choice is hoisted into a per-column 32-entry
+/// score row and the rows are walked with zipped iterators; the cell
+/// arithmetic (saturating adds/subtracts, max order) is unchanged.
+fn full_score_endpoint_i32(
+    target: &DpTarget,
+    p: &Params<'_>,
+    scratch: &mut ScoreScratch,
+) -> SwResult {
+    let open = p.score_matrix.gap_open() + p.score_matrix.gap_extend();
+    let extend = p.score_matrix.gap_extend();
+    let rows = p.query.len();
+    scratch.prev_h.resize(rows + 1, 0);
+    scratch.prev_e.resize(rows + 1, 0);
+    scratch.prev_h.fill(0);
+    scratch.prev_e.fill(0);
+    // Query letters and biases, laid out once per call.
+    scratch.curr_h.clear();
+    scratch
+        .curr_h
+        .extend(p.query.iter().map(|&ql| (ql & LETTER_MASK) as i32));
+    scratch.curr_e.clear();
+    match p.composition_bias {
+        Some(bias) => scratch
+            .curr_e
+            .extend(bias[..rows].iter().map(|&b| i32::from(b))),
+        None => scratch.curr_e.resize(rows, 0),
+    }
+    let query_letters = &scratch.curr_h[..rows];
+    let query_bias = &scratch.curr_e[..rows];
+    let prev_h = &mut scratch.prev_h[1..];
+    let prev_e = &mut scratch.prev_e[1..];
+    let mut best = 0i32;
+    let mut subject_end = 0;
+    let mut score_row = [0i32; 32];
+    for column in 0..target.seq.len() {
+        let sl = target.seq[if p.reverse_targets {
+            target.seq.len() - column - 1
+        } else {
+            column
+        }];
+        match target.matrix.as_deref() {
+            None => {
+                for (ql, entry) in score_row.iter_mut().enumerate() {
+                    *entry = p.score_matrix.score(ql as Letter, sl & LETTER_MASK);
+                }
+            }
+            Some(matrix) => {
+                let base = (sl & LETTER_MASK) as usize * 32;
+                for (entry, &value) in score_row.iter_mut().zip(&matrix.scores[base..base + 32]) {
+                    *entry = i32::from(value);
+                }
+            }
+        }
+        let mut diagonal = 0i32;
+        let mut vertical = 0i32;
+        let mut column_best = 0i32;
+        for (((h, e), &ql), &bias) in prev_h
+            .iter_mut()
+            .zip(prev_e.iter_mut())
+            .zip(query_letters)
+            .zip(query_bias)
+        {
+            let previous = *h;
+            let substitution = score_row[ql as usize & 31].saturating_add(bias);
+            let score = diagonal
+                .saturating_add(substitution)
+                .max(*e)
+                .max(vertical)
+                .max(0);
+            *h = score;
+            let opened = score.saturating_sub(open);
+            *e = e.saturating_sub(extend).max(opened);
+            vertical = vertical.saturating_sub(extend).max(opened);
+            diagonal = previous;
+            column_best = column_best.max(score);
+        }
+        if column_best > best {
+            best = column_best;
+            subject_end = column as i32 + 1;
+        }
+    }
+    SwResult {
+        score: best,
         query_end: 1,
         subject_end,
         ..Default::default()
@@ -1536,6 +1687,21 @@ fn dispatch_swipe_with_scratch(
                     &mut scratch.score8,
                 )
                 .or_else(|| {
+                    banded_score_pair::<false>(
+                        p.query,
+                        &lanes[..count],
+                        p.score_matrix,
+                        bias,
+                        p.flags.any(Flags::SEMI_GLOBAL),
+                        &mut scratch.endpoint,
+                    )
+                    .map(|(scores, overflow_mask)| simd_score8::BatchScores8 {
+                        scores,
+                        overflow_mask,
+                        len: count,
+                    })
+                })
+                .or_else(|| {
                     simd_score8_portable::score_batch_portable_i8(
                         p.query,
                         &lanes[..count],
@@ -1676,6 +1842,25 @@ fn dispatch_swipe_with_scratch(
                     p.flags.any(Flags::SEMI_GLOBAL),
                     &mut scratch.score16,
                 )
+                .or_else(|| {
+                    banded_score_pair::<true>(
+                        p.query,
+                        &lanes[..lane_count],
+                        p.score_matrix,
+                        bias,
+                        p.flags.any(Flags::SEMI_GLOBAL),
+                        &mut scratch.endpoint,
+                    )
+                    .map(|(scores, overflow_mask)| {
+                        let mut wide = [0i32; 16];
+                        wide.copy_from_slice(&scores[..16]);
+                        simd_score::BatchScores {
+                            scores: wide,
+                            overflow_mask: overflow_mask as u16,
+                            len: lane_count,
+                        }
+                    })
+                })
                 .or_else(|| {
                     simd_score_portable::score_batch_portable_i16(
                         p.query,
@@ -3173,6 +3358,9 @@ fn banded_sw_table_range(
                     None => table[ql * 32 + sl],
                 };
             }
+            // Equal-length views, so the row loop indexes without checks.
+            let query_letters = &query_letters[..qlen];
+            let query_bias = &query_bias[..qlen];
             let ph = &prev_h[..qlen];
             let pe = &prev_e[..qlen];
             let ch = &mut curr_h[..qlen];
@@ -3558,6 +3746,159 @@ impl ScoreScratch {
 mod tests {
     use super::*;
     use crate::basic::value::AMINO_ACID_COUNT;
+
+    /// Score-only banded local SWIPE routes to the pair endpoint kernels
+    /// where `banded_pair_native` holds; they must give the portable score
+    /// kernels' scores and overflow lanes for mixed-width batches, with
+    /// bands inside and overhanging the DP matrix.
+    #[test]
+    fn banded_score_pair_matches_portable_score_kernels() {
+        if !simd_endpoint::banded_pair_native() {
+            return;
+        }
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x0bad_5eed_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let mut scratch = simd_endpoint::EndpointScratch::default();
+        let mut s16 = simd_score_portable::PortableSimdScoreScratch::default();
+        let mut s8 = simd_score8_portable::PortableScratch8::default();
+        let mut compared = [0usize; 2];
+        let mut overflowed = [0usize; 2];
+        for case in 0..3000 {
+            let letter = |x: u32| -> Letter {
+                match x % 40 {
+                    0 => crate::basic::value::SUPER_HARD_MASK,
+                    1 => 23,
+                    v => (v % 20) as Letter,
+                }
+            };
+            let qlen = 1 + next() as usize % 120;
+            let query: Vec<Letter> = (0..qlen).map(|_| letter(next())).collect();
+            let wide = case % 2 == 1;
+            let lanes = 1 + next() as usize % if wide { 8 } else { 16 };
+            let subjects: Vec<Vec<Letter>> = (0..lanes)
+                .map(|lane| {
+                    if (case + lane) % 9 == 0 {
+                        let mut s = query.repeat(1 + next() as usize % 6);
+                        s.truncate(1 + next() as usize % s.len());
+                        s
+                    } else {
+                        (0..1 + next() as usize % 150)
+                            .map(|_| letter(next()))
+                            .collect()
+                    }
+                })
+                .collect();
+            let max_width = if case % 5 == 0 { 120 } else { 40 };
+            let targets: Vec<simd_score::ScoreTarget<'_>> = subjects
+                .iter()
+                .map(|subject| {
+                    let width = 1 + next() as i32 % max_width;
+                    if case % 4 < 2 {
+                        // Bands inside the matrix.
+                        let lo = -(subject.len() as i32 - 1);
+                        let hi = qlen as i32;
+                        let d_begin = lo + next() as i32 % (hi - lo);
+                        simd_score::ScoreTarget {
+                            subject,
+                            d_begin,
+                            d_end: (d_begin + width).min(hi),
+                        }
+                    } else {
+                        // Bands overhanging (or outside) the matrix.
+                        let d_begin = next() as i32 % (qlen as i32 + subject.len() as i32 + 20)
+                            - subject.len() as i32
+                            - 10;
+                        simd_score::ScoreTarget {
+                            subject,
+                            d_begin,
+                            d_end: d_begin + width,
+                        }
+                    }
+                })
+                .collect();
+            let cbs: Vec<i8> = if case % 3 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
+            };
+            assert!(banded_score_pair::<false>(
+                &query,
+                &targets,
+                &matrix,
+                &cbs,
+                true,
+                &mut scratch
+            )
+            .is_none());
+            {
+                let semi_global = false;
+                let (pair, portable) = if wide {
+                    let pair = banded_score_pair::<true>(
+                        &query,
+                        &targets,
+                        &matrix,
+                        &cbs,
+                        semi_global,
+                        &mut scratch,
+                    );
+                    let portable = simd_score_portable::score_batch_portable_i16(
+                        &query,
+                        &targets,
+                        &matrix,
+                        &cbs,
+                        semi_global,
+                        &mut s16,
+                    )
+                    .map(|b| {
+                        let mut scores = [0i32; 32];
+                        scores[..16].copy_from_slice(&b.scores);
+                        (scores, b.overflow_mask as u32)
+                    });
+                    (pair, portable)
+                } else {
+                    let pair = banded_score_pair::<false>(
+                        &query,
+                        &targets,
+                        &matrix,
+                        &cbs,
+                        semi_global,
+                        &mut scratch,
+                    );
+                    let portable = simd_score8_portable::score_batch_portable_i8(
+                        &query,
+                        &targets,
+                        &matrix,
+                        &cbs,
+                        semi_global,
+                        &mut s8,
+                    )
+                    .map(|b| (b.scores, b.overflow_mask));
+                    (pair, portable)
+                };
+                let Some((pair_scores, pair_overflow)) = pair else {
+                    continue;
+                };
+                let (scores, overflow) = portable.expect("portable kernel runs");
+                assert_eq!(pair_overflow, overflow, "case {case} semi {semi_global}");
+                for lane in 0..lanes {
+                    if overflow & (1 << lane) == 0 {
+                        assert_eq!(
+                            pair_scores[lane], scores[lane],
+                            "case {case} lane {lane} semi {semi_global}"
+                        );
+                    }
+                }
+                compared[wide as usize] += 1;
+                overflowed[wide as usize] += (overflow != 0) as usize;
+            }
+        }
+        assert!(compared[0] > 1000 && compared[1] > 1000, "{compared:?}");
+        assert!(overflowed[0] > 10, "{overflowed:?}");
+    }
 
     /// The scalar single-target path must reproduce the narrow SIMD tiers,
     /// including which lanes they promote (masked letters with a negative

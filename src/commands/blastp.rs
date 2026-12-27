@@ -103,6 +103,15 @@ fn packed_locs_from_bytes(bytes: &[u8]) -> &[PackedLoc] {
     }
 }
 
+/// Target locations of one joined seed group, as stored by the join. The
+/// `LocId` form carries each location's block id, so the stage-2 self check
+/// reads it instead of searching the sequence limits (upstream `block_id(s)`).
+#[derive(Clone, Copy)]
+enum Stage1TargetSlice<'a> {
+    Loc(&'a [PackedLoc]),
+    LocId(&'a [crate::search::kmer_ranking::PackedLocId]),
+}
+
 /// Adapt the source-faithful `DoubleArray<PackedLoc>` join result to the
 /// native stage-1 worker. Each callback still contains exactly one joined
 /// seed partition. Borrow one natural joined-key group in place, run the
@@ -123,7 +132,7 @@ fn map_target_indexed_partition<F>(
     mut map_matches: F,
 ) -> Result<(Vec<StoredHit>, usize), String>
 where
-    F: FnMut((u32, u32), &[u32], usize, &[PackedLoc], u32, &mut Vec<StoredHit>),
+    F: FnMut((u32, u32), &[u32], usize, Stage1TargetSlice<'_>, u32, &mut Vec<StoredHit>),
 {
     use crate::search::hamming::{
         run_stage1_packed_loc, run_stage1_packed_loc_id, HitField, WorkSet,
@@ -136,98 +145,114 @@ where
     let mut raw = 0usize;
     let mut joined_keys = 0u64;
     let mut hamming_passed = 0u64;
-    while query.good() && target.good() {
-        let stats = if retain_ids {
-            let decode = |bytes: &[u8]| -> Vec<PackedLocId> {
-                bytes
-                    .chunks_exact(9)
-                    .map(|value| {
-                        PackedLocId::new(
-                            packed_locs_from_bytes(&value[..5])[0].as_u64(),
-                            u32::from_ne_bytes(value[5..9].try_into().unwrap()),
-                        )
-                    })
-                    .collect()
-            };
-            let queries = decode(query.range_bytes(width));
-            let targets = decode(target.range_bytes(width));
-            let target_locs: Vec<_> = targets.iter().map(|hit| PackedLoc::new(hit.loc)).collect();
-            let mut work = WorkSet::new(
-                query_seqs,
-                target_seqs,
-                tile_size,
-                hamming_filter_id,
-                ranking,
-                |hits: &mut HitField,
-                 query_begin: usize,
-                 target_begin: usize,
-                 queries: &[PackedLocId],
-                 _: &[PackedLocId]| {
-                    for local in 0..hits.query_count() {
-                        let (id, position) =
-                            query_seqs.local_position(queries[query_begin + local].loc as usize);
-                        let indices = hits.hits(local);
-                        if !indices.is_empty() {
-                            hamming_passed = hamming_passed.wrapping_add(indices.len() as u64);
-                            map_matches(
-                                (id as u32, position as u32),
-                                indices,
-                                target_begin,
-                                &target_locs,
-                                absolute_partition,
-                                &mut output,
-                            );
-                        }
+    // One work set (and so one set of fingerprint/hit buffers) per partition
+    // task, reused for every joined key group, as upstream's per-worker
+    // `WorkSet` is. Per-group statistics are read and reset after each group.
+    if retain_ids {
+        // The 9-byte packed records are decoded into reused buffers.
+        let decode = |bytes: &[u8], out: &mut Vec<PackedLocId>| {
+            out.clear();
+            out.extend(bytes.chunks_exact(9).map(|value| {
+                PackedLocId::new(
+                    packed_locs_from_bytes(&value[..5])[0].as_u64(),
+                    u32::from_ne_bytes(value[5..9].try_into().unwrap()),
+                )
+            }));
+        };
+        let mut queries = Vec::new();
+        let mut targets = Vec::new();
+        let mut work = WorkSet::new(
+            query_seqs,
+            target_seqs,
+            tile_size,
+            hamming_filter_id,
+            ranking,
+            |hits: &mut HitField,
+             query_begin: usize,
+             target_begin: usize,
+             queries: &[PackedLocId],
+             targets: &[PackedLocId]| {
+                for local in 0..hits.query_count() {
+                    let indices = hits.hits(local);
+                    if !indices.is_empty() {
+                        // Upstream `query_data(PackedLocId)` reads the block
+                        // id instead of searching the sequence limits.
+                        let loc = queries[query_begin + local];
+                        let id = loc.block_id as usize;
+                        let position = loc.loc as usize - query_seqs.ptr(id);
+                        debug_assert_eq!(
+                            query_seqs.local_position(loc.loc as usize),
+                            (id, position)
+                        );
+                        hamming_passed = hamming_passed.wrapping_add(indices.len() as u64);
+                        map_matches(
+                            (id as u32, position as u32),
+                            indices,
+                            target_begin,
+                            Stage1TargetSlice::LocId(targets),
+                            absolute_partition,
+                            &mut output,
+                        );
                     }
-                },
-            );
+                }
+            },
+        );
+        while query.good() && target.good() {
+            decode(query.range_bytes(width), &mut queries);
+            decode(target.range_bytes(width), &mut targets);
             run_stage1_packed_loc_id(
                 [(queries.as_slice(), targets.as_slice())],
                 &mut work,
                 dispatch,
             )
             .map_err(|error| error.to_string())?;
-            work.stats
-        } else {
-            let queries = packed_locs_from_bytes(query.range_bytes(width));
-            let targets = packed_locs_from_bytes(target.range_bytes(width));
-            let mut work = WorkSet::new(
-                query_seqs,
-                target_seqs,
-                tile_size,
-                hamming_filter_id,
-                ranking,
-                |hits: &mut HitField,
-                 query_begin: usize,
-                 target_begin: usize,
-                 queries: &[PackedLoc],
-                 targets: &[PackedLoc]| {
-                    for local in 0..hits.query_count() {
+            let stats = std::mem::take(&mut work.stats);
+            raw = raw.saturating_add(stats.seed_hits as usize);
+            joined_keys = joined_keys.wrapping_add(stats.seeds_hit);
+            query.increment(width);
+            target.increment(width);
+        }
+    } else {
+        let mut work = WorkSet::new(
+            query_seqs,
+            target_seqs,
+            tile_size,
+            hamming_filter_id,
+            ranking,
+            |hits: &mut HitField,
+             query_begin: usize,
+             target_begin: usize,
+             queries: &[PackedLoc],
+             targets: &[PackedLoc]| {
+                for local in 0..hits.query_count() {
+                    let indices = hits.hits(local);
+                    if !indices.is_empty() {
                         let (id, position) = query_seqs
                             .local_position(queries[query_begin + local].as_u64() as usize);
-                        let indices = hits.hits(local);
-                        if !indices.is_empty() {
-                            hamming_passed = hamming_passed.wrapping_add(indices.len() as u64);
-                            map_matches(
-                                (id as u32, position as u32),
-                                indices,
-                                target_begin,
-                                targets,
-                                absolute_partition,
-                                &mut output,
-                            );
-                        }
+                        hamming_passed = hamming_passed.wrapping_add(indices.len() as u64);
+                        map_matches(
+                            (id as u32, position as u32),
+                            indices,
+                            target_begin,
+                            Stage1TargetSlice::Loc(targets),
+                            absolute_partition,
+                            &mut output,
+                        );
                     }
-                },
-            );
+                }
+            },
+        );
+        while query.good() && target.good() {
+            let queries = packed_locs_from_bytes(query.range_bytes(width));
+            let targets = packed_locs_from_bytes(target.range_bytes(width));
             run_stage1_packed_loc([(queries, targets)], &mut work, dispatch)
                 .map_err(|error| error.to_string())?;
-            work.stats
-        };
-        raw = raw.saturating_add(stats.seed_hits as usize);
-        joined_keys = joined_keys.wrapping_add(stats.seeds_hit);
-        query.increment(width);
-        target.increment(width);
+            let stats = std::mem::take(&mut work.stats);
+            raw = raw.saturating_add(stats.seed_hits as usize);
+            joined_keys = joined_keys.wrapping_add(stats.seeds_hit);
+            query.increment(width);
+            target.increment(width);
+        }
     }
     if query.good() != target.good() {
         return Err("Mismatched joined seed groups.".into());
@@ -272,11 +297,11 @@ type SubjectIndexPartitionFilter = for<'a> unsafe fn(
     UngappedKernel,
 ) -> usize;
 
-type BorrowedPartitionFilter = for<'a> unsafe fn(
+type BorrowedPartitionFilter = for<'a, 'b> unsafe fn(
     (u32, u32),
     &[u32],
     usize,
-    &[PackedLoc],
+    Stage1TargetSlice<'b>,
     u32,
     &mut Vec<StoredHit>,
     &SequenceSet,
@@ -941,7 +966,7 @@ fn filter_borrowed_partition_to_hits(
     query: (u32, u32),
     target_indices: &[u32],
     target_begin: usize,
-    target_locations: &[PackedLoc],
+    target_locations: Stage1TargetSlice<'_>,
     absolute_partition: u32,
     out: &mut Vec<StoredHit>,
     queries: &SequenceSet,
@@ -959,22 +984,84 @@ fn filter_borrowed_partition_to_hits(
     ungapped_lane_count: usize,
     ungapped_kernel: UngappedKernel,
 ) -> usize {
-    let candidates = BorrowedStage1Targets {
-        indices: target_indices,
-        target_begin,
-        targets: target_locations,
-    };
+    match target_locations {
+        Stage1TargetSlice::Loc(targets_locations) => filter_borrowed_candidates_to_hits(
+            query,
+            &BorrowedStage1Targets {
+                indices: target_indices,
+                target_begin,
+                targets: targets_locations,
+            },
+            absolute_partition,
+            out,
+            queries,
+            targets,
+            cutoffs,
+            score_matrix,
+            shape,
+            left_most_context,
+            first_shape,
+            chunked,
+            use_left_most_range,
+            skip_left_most,
+            index_chunks,
+            min_identities,
+            ungapped_lane_count,
+            ungapped_kernel,
+        ),
+        Stage1TargetSlice::LocId(targets_locations) => filter_borrowed_candidates_to_hits(
+            query,
+            &BorrowedStage1Targets {
+                indices: target_indices,
+                target_begin,
+                targets: targets_locations,
+            },
+            absolute_partition,
+            out,
+            queries,
+            targets,
+            cutoffs,
+            score_matrix,
+            shape,
+            left_most_context,
+            first_shape,
+            chunked,
+            use_left_most_range,
+            skip_left_most,
+            index_chunks,
+            min_identities,
+            ungapped_lane_count,
+            ungapped_kernel,
+        ),
+    }
+}
+
+#[inline(always)]
+fn filter_borrowed_candidates_to_hits<C: Stage2Subject>(
+    query: (u32, u32),
+    candidates: &C,
+    absolute_partition: u32,
+    out: &mut Vec<StoredHit>,
+    queries: &SequenceSet,
+    targets: &SequenceSet,
+    cutoffs: &[Stage2Filter],
+    score_matrix: &ScoreMatrix,
+    shape: &Shape,
+    left_most_context: &LeftMostContext<'_>,
+    first_shape: bool,
+    chunked: bool,
+    use_left_most_range: bool,
+    skip_left_most: bool,
+    index_chunks: usize,
+    min_identities: u32,
+    ungapped_lane_count: usize,
+    ungapped_kernel: UngappedKernel,
+) -> usize {
     macro_rules! run {
         ($first:literal, $chunked:literal, $range:literal, $skip:literal) => {
-            filter_query_candidates_impl::<
-                BorrowedStage1Targets<'_>,
-                $first,
-                $chunked,
-                $range,
-                $skip,
-            >(
+            filter_query_candidates_impl::<C, $first, $chunked, $range, $skip>(
                 query,
-                &candidates,
+                candidates,
                 absolute_partition,
                 out,
                 queries,
@@ -1009,7 +1096,7 @@ unsafe fn filter_borrowed_partition_to_hits_baseline(
     query: (u32, u32),
     target_indices: &[u32],
     target_begin: usize,
-    target_locations: &[PackedLoc],
+    target_locations: Stage1TargetSlice<'_>,
     absolute_partition: u32,
     out: &mut Vec<StoredHit>,
     queries: &SequenceSet,
@@ -1057,7 +1144,7 @@ unsafe fn filter_borrowed_partition_to_hits_avx2(
     query: (u32, u32),
     target_indices: &[u32],
     target_begin: usize,
-    target_locations: &[PackedLoc],
+    target_locations: Stage1TargetSlice<'_>,
     absolute_partition: u32,
     out: &mut Vec<StoredHit>,
     queries: &SequenceSet,
@@ -1102,6 +1189,11 @@ unsafe fn filter_borrowed_partition_to_hits_avx2(
 trait Stage2Subject {
     fn len(&self) -> usize;
     fn absolute_subject(&self, index: usize) -> u64;
+    /// Block id of candidate `index` (whose location is `subject`).
+    #[inline(always)]
+    fn subject_block_id(&self, _index: usize, subject: usize, targets: &SequenceSet) -> usize {
+        targets.local_position(subject).0
+    }
 }
 
 struct BorrowedStage1Subjects<'a> {
@@ -1121,13 +1213,13 @@ impl Stage2Subject for BorrowedStage1Subjects<'_> {
     }
 }
 
-struct BorrowedStage1Targets<'a> {
+struct BorrowedStage1Targets<'a, T> {
     indices: &'a [u32],
     target_begin: usize,
-    targets: &'a [PackedLoc],
+    targets: &'a [T],
 }
 
-impl Stage2Subject for BorrowedStage1Targets<'_> {
+impl<T: crate::search::hamming::SeedLoc> Stage2Subject for BorrowedStage1Targets<'_, T> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.indices.len()
@@ -1135,7 +1227,12 @@ impl Stage2Subject for BorrowedStage1Targets<'_> {
 
     #[inline(always)]
     fn absolute_subject(&self, index: usize) -> u64 {
-        self.targets[self.target_begin + self.indices[index] as usize].as_u64()
+        self.targets[self.target_begin + self.indices[index] as usize].loc() as u64
+    }
+
+    #[inline(always)]
+    fn subject_block_id(&self, index: usize, _subject: usize, targets: &SequenceSet) -> usize {
+        self.targets[self.target_begin + self.indices[index] as usize].block_id(targets)
     }
 }
 
@@ -1209,7 +1306,7 @@ fn filter_query_candidates_impl<
         let subject_storage;
         let mut subject_windows = [&[][..]; 32];
         if subject_starts[..chunk_len].iter().all(|&start| start >= 0) {
-            for (window, &start) in subject_windows.iter_mut().zip(&subject_starts) {
+            for (window, &start) in subject_windows.iter_mut().zip(&subject_starts[..chunk_len]) {
                 *window = &ref_seq_data[start as usize..];
             }
         } else {
@@ -1260,7 +1357,10 @@ fn filter_query_candidates_impl<
             let subject = (subject_starts[hit_index] + window_left as isize) as usize;
             // Source stage2 rejects the aliased query's own target after the
             // strict ungapped cutoff, before TENTATIVE_MATCHES2/left-most.
-            if filter.self_search && targets.local_position(subject).0 as usize == query_id {
+            if filter.self_search
+                && candidates.subject_block_id(chunk_begin + hit_index, subject, targets)
+                    == query_id
+            {
                 continue;
             }
             ungapped_count += 1;

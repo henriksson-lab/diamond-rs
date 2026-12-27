@@ -1051,3 +1051,67 @@ accepts go behind the opt-in `validateinput` cargo feature.
   self search). Log text only; pre-existing.
 - EP-4/EP-5/EP-6 are upstream-only bugs (the port is correct); see
   UPSTREAM_BUGS.md.
+
+### Round 8 performance
+CPU = user+sys (`/usr/bin/time -l`), arm64, `-p 1` unless noted, data in
+`work/perf-sweep/d` and `work/round3-review/e1|e2`. Every touched path
+(blastp default/`--very-sensitive`/`--ext full`/`--ext global`/self search,
+`--swipe` cbs 0/1, blastx with and without `-F 15` on the 10.5k and 70k
+databases, cluster/linclust/deepclust, at `-p 1` and `-p 4`) was diffed
+against the commit-3391e59 binary: all 23 outputs byte-identical. Peak RSS
+unchanged.
+- **ST-1: linclust stage 1 allocated per joined seed key.**
+  `map_target_indexed_partition` now builds one `WorkSet` per partition task
+  and reuses it for every key group. The fingerprint containers, `HitField`
+  and the mutual-cover length vectors live in a `Stage1Scratch` in the
+  work set; every `stage1*` kernel takes `&mut Stage1Scratch`. The 9-byte
+  `PackedLocId` records are decoded into reused Vecs. The query's
+  `(block id, offset)` comes from `PackedLocId.block_id` instead of a binary
+  search over the sequence limits (upstream `query_data(PackedLocId)`). The
+  stage-2 self check reads the target's block id from the group
+  (`Stage1TargetSlice::LocId`, `Stage2Subject::subject_block_id`) instead of
+  a second `local_position`. Statistics are read and reset per group, so
+  the counters are unchanged. Stage-1 subtree: 3992 -> about 1000 samples
+  (upstream 809). cluster 11.87 -> 8.89 s (upstream 7.21), deepclust
+  20.76 -> 15.61 s (11.96), `linclust --approx-id 50 -p 4` 11.83 -> 8.65 s.
+- **ST-2: blastx `-F` rebuilt the OID -> block-id map per query.** The map
+  is now built once per frameshift `NativeBackend` and borrowed by each
+  query's `CollectedOutput`. 70k-sequence db: 2.76 -> 0.94 s (upstream
+  0.79). 10.5k db: 1.02 -> 0.82 s (0.67).
+- **Banded score-only SWIPE on NEON (and SSE4.1 without AVX2)** now goes
+  through the pair endpoint kernels (`pair::banded_i8/i16`, upstream
+  geometry, one profile lookup per cell) instead of the per-lane-gather
+  portable score kernels (`banded_score_pair`, `banded_pair_native`). Only
+  for local alignment: with `SEMI_GLOBAL` the two families give different
+  scores, so those batches stay on the portable kernels. Zero-width lanes
+  and bands wider than the row counter also fall back. The test
+  `banded_score_pair_matches_portable_score_kernels` compares scores and
+  overflow lanes on 3000 random mixed-width batches, with bands inside and
+  overhanging the matrix, masked letters and CBS.
+- **Narrow traceback profile on NEON.** For all-standard-matrix batches the
+  per-column profile is built with `vqtbl2q_s8` (32 lookups) instead of
+  32 x lanes scalar `raw_score` calls. Because it is cheap, it is used
+  from 4 live rows (`TABLE_PROFILE_MIN_ROWS`) instead of 32, which replaces
+  most per-cell gathers. The values are the same.
+- **`full_score_endpoint`, 32-bit tier:** `full_score_endpoint_i32` hoists
+  the matrix/target-matrix choice into a per-column 32-entry row, drops the
+  no-op clamps and walks the rows with zipped iterators. The saturating
+  arithmetic and max order are unchanged. The full-matrix traceback
+  rectangle loop slices its query letter/bias inputs to the loop length so
+  the bounds checks go away.
+- Totals, before -> after (upstream): blastp default 0.89 -> 0.72 (0.77);
+  `--very-sensitive` 3.37 -> 2.58 (2.45); self search, 12 fields
+  6.41 -> 4.88 (4.63); `--ext full` 1.57 -> 1.50 (1.19); `--swipe` e1 cbs 0
+  3.11 -> 2.77 (2.24).
+- *Deferred / revisit:*
+  - The SSE4.1 trace profile is still built with scalar `raw_score` calls.
+    A `pshufb` low/high-table version would match the NEON one.
+  - `trace_batch_i16` itself (the recurrence plus trace-byte stores) is
+    about 1200 samples on the self search, which is the remaining gap there.
+  - The `--ext full` gap (1.26x) is in `pair::full_many` plus the scalar
+    traceback rectangle.
+  - Cluster stage 2 (`filter_borrowed_partition_to_hits_baseline`, about
+    770 samples) is still about 2x upstream's inlined stage 2. It still
+    initializes the three 32-entry lane arrays on every call.
+  - blastx `-F` 3-frame DP (Q4) and `seed_is_complex` (Q5) were not
+    changed.

@@ -83,6 +83,9 @@ pub struct NativeBackend<'a> {
     query_titles: Vec<&'a [u8]>,
     target_titles: Vec<&'a [u8]>,
     target_rank_ids: Option<&'a [Vec<u32>]>,
+    /// OID -> loaded-block id of every target, built once per backend and
+    /// shared by every query's output (it was rebuilt per query).
+    target_ids: HashMap<OId, BlockId>,
     pool: rayon::ThreadPool,
 }
 
@@ -173,6 +176,9 @@ impl<'a> NativeBackend<'a> {
             query_titles,
             target_titles,
             target_rank_ids,
+            target_ids: (0..targets.seqs().len())
+                .map(|id| (targets.block_id2oid(id as BlockId), id as BlockId))
+                .collect(),
             pool,
         })
     }
@@ -257,7 +263,7 @@ impl<'a> NativeBackend<'a> {
                 report_unaligned: false,
             });
         }
-        let mut output = CollectedOutput::new(self.targets, self.config.report_unaligned);
+        let mut output = CollectedOutput::new(&self.target_ids, self.config.report_unaligned);
         let mut output_statistics = Statistics::new();
         let aligned = pipeline.mapper.generate_output(
             &mut output,
@@ -405,27 +411,25 @@ pub struct NativeQueryResult {
 
 /// Collect the exact translated output boundary into the native writer's
 /// ordinary records. The OID map preserves loaded-block IDs across culling.
-struct CollectedOutput {
+struct CollectedOutput<'m> {
     matches: Vec<Match>,
-    target_ids: HashMap<OId, BlockId>,
+    target_ids: &'m HashMap<OId, BlockId>,
     report_unaligned: bool,
     unaligned: bool,
     active_query: Option<(BlockId, usize)>,
 }
-impl CollectedOutput {
-    fn new(targets: &Block, report_unaligned: bool) -> Self {
+impl<'m> CollectedOutput<'m> {
+    fn new(target_ids: &'m HashMap<OId, BlockId>, report_unaligned: bool) -> Self {
         Self {
             matches: Vec::new(),
-            target_ids: (0..targets.seqs().len())
-                .map(|id| (targets.block_id2oid(id as BlockId), id as BlockId))
-                .collect(),
+            target_ids,
             report_unaligned,
             unaligned: false,
             active_query: None,
         }
     }
 }
-impl QueryMapperOutput<[u8]> for CollectedOutput {
+impl QueryMapperOutput<[u8]> for CollectedOutput<'_> {
     fn mode(&self) -> OutputMode {
         OutputMode::Regular
     }

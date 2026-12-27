@@ -608,10 +608,33 @@ fn raw_score(target: &TraceTarget<'_>, matrix: &ScoreMatrix, sl: usize, ql: usiz
     }
 }
 
+/// Column profile of standard-matrix lanes: entry `ql` holds
+/// `matrix8[ql][subject[lane]]` for each lane whose index byte is a letter
+/// (< 32) and zero for index bytes >= 32 (dead or unused lanes), the same
+/// values the per-lane `raw_score` build produces, via one two-register table
+/// lookup per query letter (as the pair kernels' `standard_profile`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn standard_profile_neon(matrix8: &[i8; 32 * 32], index: &[u8; 16]) -> [V8; 32] {
+    let index = arch::vld1q_u8(index.as_ptr());
+    let mut profile = [arch::vdupq_n_s8(0); 32];
+    for (ql, entry) in profile.iter_mut().enumerate() {
+        let table = arch::int8x16x2_t(
+            arch::vld1q_s8(matrix8.as_ptr().add(ql * 32)),
+            arch::vld1q_s8(matrix8.as_ptr().add(ql * 32 + 16)),
+        );
+        *entry = arch::vqtbl2q_s8(table, index);
+    }
+    profile
+}
+
 /// Below this many live rows in a column, gathering substitution scores per
 /// row is cheaper than building the 32-letter column profile.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 const PROFILE_MIN_ROWS: usize = 32;
+/// The same threshold for the NEON table-lookup profile of standard lanes.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+const TABLE_PROFILE_MIN_ROWS: usize = 4;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(
@@ -668,6 +691,7 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
     let mut best_j = [0; LANES];
     let mut overflow = none;
     let mut profile = [none; 32];
+    let all_standard = targets.iter().all(|target| target.matrix.is_none());
 
     for column in 0..cols {
         // Only rows whose query position is inside the query are computed
@@ -688,8 +712,23 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
             }
         }
         let live_v = v8_load(live);
-        let use_profile = r_hi - r_lo >= PROFILE_MIN_ROWS;
-        if use_profile {
+        // The table-lookup profile of standard lanes costs about as much as
+        // gathering a few cells, so it pays from a handful of rows.
+        let use_profile = r_hi - r_lo >= PROFILE_MIN_ROWS
+            || (cfg!(target_arch = "aarch64")
+                && all_standard
+                && r_hi - r_lo >= TABLE_PROFILE_MIN_ROWS);
+        #[cfg(target_arch = "aarch64")]
+        if use_profile && all_standard {
+            let mut index = [u8::MAX; 16];
+            for lane in 0..lanes {
+                if live[lane] != 0 {
+                    index[lane] = subject_letter[lane] as u8;
+                }
+            }
+            profile = standard_profile_neon(matrix.matrix8(), &index);
+        }
+        if use_profile && !(cfg!(target_arch = "aarch64") && all_standard) {
             for (ql, entry) in profile.iter_mut().enumerate() {
                 let mut row = [0i8; LANES];
                 for lane in 0..lanes {
@@ -876,6 +915,7 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
     let mut best_j = [0; LANES];
     let mut overflow = none;
     let mut profile = [none; 32];
+    let all_standard = targets.iter().all(|target| target.matrix.is_none());
 
     for column in 0..cols {
         // Only rows whose query position is inside the query are computed
@@ -896,8 +936,26 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
             }
         }
         let live_v = v16_load(live);
-        let use_profile = r_hi - r_lo >= PROFILE_MIN_ROWS;
-        if use_profile {
+        // The table-lookup profile of standard lanes costs about as much as
+        // gathering a few cells, so it pays from a handful of rows.
+        let use_profile = r_hi - r_lo >= PROFILE_MIN_ROWS
+            || (cfg!(target_arch = "aarch64")
+                && all_standard
+                && r_hi - r_lo >= TABLE_PROFILE_MIN_ROWS);
+        #[cfg(target_arch = "aarch64")]
+        if use_profile && all_standard {
+            let mut index = [u8::MAX; 16];
+            for lane in 0..lanes {
+                if live[lane] != 0 {
+                    index[lane] = subject_letter[lane] as u8;
+                }
+            }
+            let bytes = standard_profile_neon(matrix.matrix8(), &index);
+            for (entry, row) in profile.iter_mut().zip(bytes) {
+                *entry = arch::vmovl_s8(arch::vget_low_s8(row));
+            }
+        }
+        if use_profile && !(cfg!(target_arch = "aarch64") && all_standard) {
             for (ql, entry) in profile.iter_mut().enumerate() {
                 let mut row = [0i16; LANES];
                 for lane in 0..lanes {

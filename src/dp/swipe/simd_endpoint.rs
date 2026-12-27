@@ -76,6 +76,27 @@ pub struct EndpointScratch {
     i32_hgap: Vec<i32>,
 }
 
+/// Whether the banded endpoint dispatchers below run the 128-bit pair
+/// kernels (NEON, or SSE4.1 on an x86 host without AVX2). Score-only banded
+/// SWIPE uses them on those hosts in place of the per-lane-gather portable
+/// score kernels: both compute the same per-lane strict-band maxima, and the
+/// pair kernels use upstream's shared-row geometry with one profile load per
+/// cell.
+pub fn banded_pair_native() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        !std::arch::is_x86_feature_detected!("avx2") && pair::available()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        pair::available()
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
 pub fn endpoint_batch_avx2_i8(
     query: &[Letter],
     targets: &[TraceTarget<'_>],

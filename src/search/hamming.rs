@@ -109,6 +109,25 @@ impl HitField {
     }
 }
 
+/// Per-worker stage-1 buffers, reused across joined seed groups. Upstream
+/// keeps `vq`/`vs` thread-local and the `HitField` in the worker's
+/// `WorkSet` (`kernel_lin.h:64-68`), so a group performs no allocations once
+/// the buffers have grown to the largest group seen.
+#[derive(Debug, Clone, Default)]
+pub struct Stage1Scratch {
+    pub vq: Container,
+    pub vs: Container,
+    pub hits: HitField,
+    q_len: Vec<usize>,
+    s_len: Vec<usize>,
+}
+
+impl Stage1Scratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FingerPrint {
     pub r: [Letter; 48],
@@ -594,6 +613,7 @@ pub fn stage1<L, F>(
     target_seqs: &SequenceSet,
     tile_size: usize,
     hamming_filter_id: u32,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
@@ -601,11 +621,11 @@ where
     F: FnMut(&mut HitField, usize, usize, &[L], &[L]),
 {
     assert!(tile_size > 0);
-    let mut vq = Container::new();
-    let mut vs = Container::new();
-    load_fps(s, target_seqs, &mut vs);
-    load_fps(q, query_seqs, &mut vq);
-    let mut hits = HitField::new();
+    let vq = &mut scratch.vq;
+    let vs = &mut scratch.vs;
+    load_fps(s, target_seqs, vs);
+    load_fps(q, query_seqs, vq);
+    let hits = &mut scratch.hits;
     let qs = vq.len();
     let ss = vs.len();
     let mut i = 0usize;
@@ -615,8 +635,8 @@ where
             let tq = tile_size.min(qs - i);
             let ts = tile_size.min(ss - j);
             hits.init(tq, ts);
-            all_vs_all(&vq[i..i + tq], &vs[j..j + ts], &mut hits, hamming_filter_id);
-            search_tile(&mut hits, i, j, q, s);
+            all_vs_all(&vq[i..i + tq], &vs[j..j + ts], hits, hamming_filter_id);
+            search_tile(hits, i, j, q, s);
             j += tile_size;
         }
         i += tile_size;
@@ -630,6 +650,7 @@ pub fn stage1_self<L, F>(
     target_seqs: &SequenceSet,
     tile_size: usize,
     hamming_filter_id: u32,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
@@ -637,22 +658,22 @@ where
     F: FnMut(&mut HitField, usize, usize, &[L], &[L]),
 {
     assert!(tile_size > 0);
-    let mut vs = Container::new();
-    load_fps(s, target_seqs, &mut vs);
-    let mut hits = HitField::new();
+    let vs = &mut scratch.vs;
+    load_fps(s, target_seqs, vs);
+    let hits = &mut scratch.hits;
     let ss = vs.len();
     let mut i = 0usize;
     while i < ss {
         let tq = tile_size.min(ss - i);
         hits.init(tq, tq);
-        all_vs_all_self(&vs[i..i + tq], &mut hits, hamming_filter_id);
-        search_tile(&mut hits, i, i, s, s);
+        all_vs_all_self(&vs[i..i + tq], hits, hamming_filter_id);
+        search_tile(hits, i, i, s, s);
         let mut j = i + tile_size;
         while j < ss {
             let ts = tile_size.min(ss - j);
             hits.init(tq, ts);
-            all_vs_all(&vs[i..i + tq], &vs[j..j + ts], &mut hits, hamming_filter_id);
-            search_tile(&mut hits, i, j, s, s);
+            all_vs_all(&vs[i..i + tq], &vs[j..j + ts], hits, hamming_filter_id);
+            search_tile(hits, i, j, s, s);
             j += tile_size;
         }
         i += tile_size;
@@ -668,24 +689,25 @@ pub fn stage1_query_lin<F>(
     target_seqs: &SequenceSet,
     tile_size: usize,
     hamming_filter_id: u32,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
     F: FnMut(&mut HitField, usize, usize, &[PackedLoc], &[PackedLoc]),
 {
     assert!(tile_size > 0);
-    let mut vq = Container::new();
-    let mut vs = Container::new();
-    load_fps(&q[..1], query_seqs, &mut vq);
-    load_fps(s, target_seqs, &mut vs);
-    let mut hits = HitField::new();
+    let vq = &mut scratch.vq;
+    let vs = &mut scratch.vs;
+    load_fps(&q[..1], query_seqs, vq);
+    load_fps(s, target_seqs, vs);
+    let hits = &mut scratch.hits;
     let ss = vs.len();
     let mut j = 0usize;
     while j < ss {
         let ts = tile_size.min(ss - j);
         hits.init(1, ts);
-        all_vs_all(&vq, &vs[j..j + ts], &mut hits, hamming_filter_id);
-        search_tile(&mut hits, 0, j, q, s);
+        all_vs_all(&vq, &vs[j..j + ts], hits, hamming_filter_id);
+        search_tile(hits, 0, j, q, s);
         j += tile_size;
     }
     s.len() as u64
@@ -700,6 +722,7 @@ pub fn stage1_query_lin_ranked<F>(
     ranking: &KmerRanking,
     tile_size: usize,
     hamming_filter_id: u32,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
@@ -707,18 +730,18 @@ where
 {
     assert!(tile_size > 0);
     let pivot = ranking.highest_ranking(q) as usize;
-    let mut vq = Container::new();
-    let mut vs = Container::new();
-    load_fps(&q[pivot..pivot + 1], query_seqs, &mut vq);
-    load_fps(s, target_seqs, &mut vs);
-    let mut hits = HitField::new();
+    let vq = &mut scratch.vq;
+    let vs = &mut scratch.vs;
+    load_fps(&q[pivot..pivot + 1], query_seqs, vq);
+    load_fps(s, target_seqs, vs);
+    let hits = &mut scratch.hits;
     let ss = vs.len();
     let mut j = 0usize;
     while j < ss {
         let ts = tile_size.min(ss - j);
         hits.init(1, ts);
-        all_vs_all(&vq, &vs[j..j + ts], &mut hits, hamming_filter_id);
-        search_tile(&mut hits, pivot, j, q, s);
+        all_vs_all(&vq, &vs[j..j + ts], hits, hamming_filter_id);
+        search_tile(hits, pivot, j, q, s);
         j += tile_size;
     }
     s.len() as u64
@@ -732,6 +755,7 @@ pub fn stage1_target_lin<L, F>(
     target_seqs: &SequenceSet,
     tile_size: usize,
     hamming_filter_id: u32,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
@@ -739,18 +763,18 @@ where
     F: FnMut(&mut HitField, usize, usize, &[L], &[L]),
 {
     assert!(tile_size > 0);
-    let mut vq = Container::new();
-    let mut vs = Container::new();
-    load_fps(q, query_seqs, &mut vq);
-    load_fps(&s[..1], target_seqs, &mut vs);
-    let mut hits = HitField::new();
+    let vq = &mut scratch.vq;
+    let vs = &mut scratch.vs;
+    load_fps(q, query_seqs, vq);
+    load_fps(&s[..1], target_seqs, vs);
+    let hits = &mut scratch.hits;
     let qs = vq.len();
     let mut j = 0usize;
     while j < qs {
         let tq = tile_size.min(qs - j);
         hits.init(tq, 1);
-        all_vs_all(&vq[j..j + tq], &vs, &mut hits, hamming_filter_id);
-        search_tile(&mut hits, j, 0, q, s);
+        all_vs_all(&vq[j..j + tq], &vs, hits, hamming_filter_id);
+        search_tile(hits, j, 0, q, s);
         j += tile_size;
     }
     q.len() as u64
@@ -764,6 +788,7 @@ pub fn stage1_longest_combo_lin<F>(
     target_seqs: &SequenceSet,
     tile_size: usize,
     hamming_filter_id: u32,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
@@ -789,34 +814,34 @@ where
         }
     }
     if query_pivot {
-        let mut vq = Container::new();
-        let mut vs = Container::new();
-        load_fps(&q[pivot..pivot + 1], query_seqs, &mut vq);
-        load_fps(s, target_seqs, &mut vs);
-        let mut hits = HitField::new();
+        let vq = &mut scratch.vq;
+        let vs = &mut scratch.vs;
+        load_fps(&q[pivot..pivot + 1], query_seqs, vq);
+        load_fps(s, target_seqs, vs);
+        let hits = &mut scratch.hits;
         let ss = vs.len();
         let mut j = 0usize;
         while j < ss {
             let ts = tile_size.min(ss - j);
             hits.init(1, ts);
-            all_vs_all(&vq, &vs[j..j + ts], &mut hits, hamming_filter_id);
-            search_tile(&mut hits, pivot, j, q, s);
+            all_vs_all(&vq, &vs[j..j + ts], hits, hamming_filter_id);
+            search_tile(hits, pivot, j, q, s);
             j += tile_size;
         }
         s.len() as u64
     } else {
-        let mut vq = Container::new();
-        let mut vs = Container::new();
-        load_fps(q, query_seqs, &mut vq);
-        load_fps(&s[pivot..pivot + 1], target_seqs, &mut vs);
-        let mut hits = HitField::new();
+        let vq = &mut scratch.vq;
+        let vs = &mut scratch.vs;
+        load_fps(q, query_seqs, vq);
+        load_fps(&s[pivot..pivot + 1], target_seqs, vs);
+        let hits = &mut scratch.hits;
         let qs = vq.len();
         let mut j = 0usize;
         while j < qs {
             let tq = tile_size.min(qs - j);
             hits.init(tq, 1);
-            all_vs_all(&vq[j..j + tq], &vs, &mut hits, hamming_filter_id);
-            search_tile(&mut hits, j, pivot, q, s);
+            all_vs_all(&vq[j..j + tq], &vs, hits, hamming_filter_id);
+            search_tile(hits, j, pivot, q, s);
             j += tile_size;
         }
         q.len() as u64
@@ -832,17 +857,20 @@ pub fn stage1_mutual_cov<F>(
     tile_size: usize,
     hamming_filter_id: u32,
     min_length_ratio: f64,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
     F: FnMut(&mut HitField, usize, usize, &[PackedLocId], &[PackedLocId]),
 {
     assert!(tile_size > 0);
-    let mut vq = Container::new();
-    let mut vs = Container::new();
-    load_fps(s, target_seqs, &mut vs);
-    load_fps(q, query_seqs, &mut vq);
-    let mut hits = HitField::new();
+    let vq = &mut scratch.vq;
+    let vs = &mut scratch.vs;
+    load_fps(s, target_seqs, vs);
+    load_fps(q, query_seqs, vq);
+    let hits = &mut scratch.hits;
+    let q_len = &mut scratch.q_len;
+    let s_len = &mut scratch.s_len;
     let qs = vq.len();
     let ss = vs.len();
     let mut i = 0usize;
@@ -852,24 +880,28 @@ where
             let tq = tile_size.min(qs - i);
             let ts = tile_size.min(ss - j);
             hits.init(tq, ts);
-            let q_len: Vec<usize> = q[i..i + tq]
-                .iter()
-                .map(|x| query_seqs.length(x.block_id as usize) as usize)
-                .collect();
-            let s_len: Vec<usize> = s[j..j + ts]
-                .iter()
-                .map(|x| target_seqs.length(x.block_id as usize) as usize)
-                .collect();
+            q_len.clear();
+            q_len.extend(
+                q[i..i + tq]
+                    .iter()
+                    .map(|x| query_seqs.length(x.block_id as usize) as usize),
+            );
+            s_len.clear();
+            s_len.extend(
+                s[j..j + ts]
+                    .iter()
+                    .map(|x| target_seqs.length(x.block_id as usize) as usize),
+            );
             all_vs_all_mutual_cov(
-                &q_len,
-                &s_len,
+                q_len,
+                s_len,
                 &vq[i..i + tq],
                 &vs[j..j + ts],
-                &mut hits,
+                hits,
                 hamming_filter_id,
                 min_length_ratio,
             );
-            search_tile(&mut hits, i, j, q, s);
+            search_tile(hits, i, j, q, s);
             j += tile_size;
         }
         i += tile_size;
@@ -883,27 +915,25 @@ pub fn stage1_self_mutual_cov<F>(
     target_seqs: &SequenceSet,
     hamming_filter_id: u32,
     min_length_ratio: f64,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
     F: FnMut(&mut HitField, usize, usize, &[PackedLocId], &[PackedLocId]),
 {
-    let mut vs = Container::new();
-    load_fps(s, target_seqs, &mut vs);
-    let mut hits = HitField::new();
+    let vs = &mut scratch.vs;
+    load_fps(s, target_seqs, vs);
+    let hits = &mut scratch.hits;
     hits.init(vs.len(), vs.len());
-    let lengths: Vec<usize> = s
-        .iter()
-        .map(|x| target_seqs.length(x.block_id as usize) as usize)
-        .collect();
-    let seed_hits = all_vs_all_self_mutual_cov(
-        &lengths,
-        &vs,
-        &mut hits,
-        hamming_filter_id,
-        min_length_ratio,
+    let lengths = &mut scratch.q_len;
+    lengths.clear();
+    lengths.extend(
+        s.iter()
+            .map(|x| target_seqs.length(x.block_id as usize) as usize),
     );
-    search_tile(&mut hits, 0, 0, s, s);
+    let seed_hits =
+        all_vs_all_self_mutual_cov(lengths, &vs, hits, hamming_filter_id, min_length_ratio);
+    search_tile(hits, 0, 0, s, s);
     seed_hits
 }
 
@@ -916,16 +946,17 @@ pub fn stage1_mutual_cov_query_lin<F>(
     hamming_filter_id: u32,
     min_length_ratio: f64,
     self_search: bool,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
     F: FnMut(&mut HitField, usize, usize, &[PackedLocId], &[PackedLocId]),
 {
-    let mut vq = Container::new();
-    let mut vs = Container::new();
-    load_fps(s, target_seqs, &mut vs);
-    load_fps(q, query_seqs, &mut vq);
-    let mut hits = HitField::new();
+    let vq = &mut scratch.vq;
+    let vs = &mut scratch.vs;
+    load_fps(s, target_seqs, vs);
+    load_fps(q, query_seqs, vq);
+    let hits = &mut scratch.hits;
     let qs = vq.len();
     let ss = vs.len();
     let mut j = 0usize;
@@ -944,13 +975,8 @@ where
         let ts = j1 - j;
         hits.init(1, ts);
         let qpos = if self_search { i + (j1 - j) / 2 } else { i };
-        all_vs_all(
-            &vq[qpos..qpos + 1],
-            &vs[j..j + ts],
-            &mut hits,
-            hamming_filter_id,
-        );
-        search_tile(&mut hits, qpos, j, q, s);
+        all_vs_all(&vq[qpos..qpos + 1], &vs[j..j + ts], hits, hamming_filter_id);
+        search_tile(hits, qpos, j, q, s);
         seed_hits += ts as u64;
         j = j1;
         if j == ss {
@@ -976,16 +1002,17 @@ pub fn stage1_mutual_cov_target_lin<F>(
     target_seqs: &SequenceSet,
     hamming_filter_id: u32,
     min_length_ratio: f64,
+    scratch: &mut Stage1Scratch,
     mut search_tile: F,
 ) -> u64
 where
     F: FnMut(&mut HitField, usize, usize, &[PackedLocId], &[PackedLocId]),
 {
-    let mut vq = Container::new();
-    let mut vs = Container::new();
-    load_fps(s, target_seqs, &mut vs);
-    load_fps(q, query_seqs, &mut vq);
-    let mut hits = HitField::new();
+    let vq = &mut scratch.vq;
+    let vs = &mut scratch.vs;
+    load_fps(s, target_seqs, vs);
+    load_fps(q, query_seqs, vq);
+    let hits = &mut scratch.hits;
     let qs = vq.len();
     let ss = vs.len();
     let mut i = 0usize;
@@ -1003,8 +1030,8 @@ where
         }
         let tq = i1 - i;
         hits.init(tq, 1);
-        all_vs_all(&vq[i..i + tq], &vs[j..j + 1], &mut hits, hamming_filter_id);
-        search_tile(&mut hits, i, j, q, s);
+        all_vs_all(&vq[i..i + tq], &vs[j..j + 1], hits, hamming_filter_id);
+        search_tile(hits, i, j, q, s);
         seed_hits += tq as u64;
         i = i1;
         if i == qs {
@@ -1211,9 +1238,18 @@ mod tests {
         ];
         let s = [target.position(0, 20), target.position(0, 30)];
         let mut calls = Vec::new();
-        let seed_hits = stage1(&q, &s, &query, &target, 2, 48, |hits, i, j, _, _| {
-            calls.push((i, j, hits.query_count()));
-        });
+        let seed_hits = stage1(
+            &q,
+            &s,
+            &query,
+            &target,
+            2,
+            48,
+            &mut Stage1Scratch::new(),
+            |hits, i, j, _, _| {
+                calls.push((i, j, hits.query_count()));
+            },
+        );
         assert_eq!(seed_hits, 6);
         assert_eq!(calls, vec![(0, 0, 2), (2, 0, 1)]);
     }
@@ -1227,9 +1263,16 @@ mod tests {
             target.position(0, 40),
         ];
         let mut calls = Vec::new();
-        let seed_hits = stage1_self(&s, &target, 2, 48, |hits, i, j, _, _| {
-            calls.push((i, j, hits.query_count()));
-        });
+        let seed_hits = stage1_self(
+            &s,
+            &target,
+            2,
+            48,
+            &mut Stage1Scratch::new(),
+            |hits, i, j, _, _| {
+                calls.push((i, j, hits.query_count()));
+            },
+        );
         assert_eq!(seed_hits, 3);
         assert_eq!(calls, vec![(0, 0, 2), (0, 2, 2), (2, 2, 1)]);
     }
@@ -1249,18 +1292,36 @@ mod tests {
         ];
         let mut query_calls = Vec::new();
         assert_eq!(
-            stage1_query_lin(&q, &s, &query, &target, 2, 48, |_, i, j, _, _| {
-                query_calls.push((i, j));
-            }),
+            stage1_query_lin(
+                &q,
+                &s,
+                &query,
+                &target,
+                2,
+                48,
+                &mut Stage1Scratch::new(),
+                |_, i, j, _, _| {
+                    query_calls.push((i, j));
+                }
+            ),
             3
         );
         assert_eq!(query_calls, vec![(0, 0), (0, 2)]);
 
         let mut target_calls = Vec::new();
         assert_eq!(
-            stage1_target_lin(&q, &s, &query, &target, 2, 48, |_, i, j, _, _| {
-                target_calls.push((i, j));
-            }),
+            stage1_target_lin(
+                &q,
+                &s,
+                &query,
+                &target,
+                2,
+                48,
+                &mut Stage1Scratch::new(),
+                |_, i, j, _, _| {
+                    target_calls.push((i, j));
+                }
+            ),
             2
         );
         assert_eq!(target_calls, vec![(0, 0)]);
@@ -1278,10 +1339,19 @@ mod tests {
         let s = [PackedLocId::new(target.position(0, 20) as u64, 0)];
         let ranking = KmerRanking::from_queries(&query);
         let mut calls = Vec::new();
-        let seed_hits =
-            stage1_query_lin_ranked(&q, &s, &query, &target, &ranking, 4, 48, |_, i, j, _, _| {
+        let seed_hits = stage1_query_lin_ranked(
+            &q,
+            &s,
+            &query,
+            &target,
+            &ranking,
+            4,
+            48,
+            &mut Stage1Scratch::new(),
+            |_, i, j, _, _| {
                 calls.push((i, j));
-            });
+            },
+        );
         assert_eq!(seed_hits, 1);
         assert_eq!(calls, vec![(1, 0)]);
     }
@@ -1299,10 +1369,18 @@ mod tests {
             PackedLocId::new(target.position(1, 20) as u64, 1),
         ];
         let mut calls = Vec::new();
-        let seed_hits =
-            stage1_longest_combo_lin(&q, &s, &query, &target, 4, 48, |_, i, j, _, _| {
+        let seed_hits = stage1_longest_combo_lin(
+            &q,
+            &s,
+            &query,
+            &target,
+            4,
+            48,
+            &mut Stage1Scratch::new(),
+            |_, i, j, _, _| {
                 calls.push((i, j));
-            });
+            },
+        );
         assert_eq!(seed_hits, 2);
         assert_eq!(calls, vec![(0, 1)]);
     }
@@ -1316,9 +1394,16 @@ mod tests {
             PackedLocId::new(target.position(2, 20) as u64, 2),
         ];
         let mut calls = Vec::new();
-        let seed_hits = stage1_self_mutual_cov(&s, &target, 48, 0.8, |hits, i, j, _, _| {
-            calls.push((i, j, hits.query_count()));
-        });
+        let seed_hits = stage1_self_mutual_cov(
+            &s,
+            &target,
+            48,
+            0.8,
+            &mut Stage1Scratch::new(),
+            |hits, i, j, _, _| {
+                calls.push((i, j, hits.query_count()));
+            },
+        );
         assert_eq!(seed_hits, 1);
         assert_eq!(calls, vec![(0, 0, 3)]);
     }
@@ -1342,16 +1427,23 @@ mod tests {
             48,
             0.75,
             false,
+            &mut Stage1Scratch::new(),
             |hits, i, j, _, _| query_calls.push((i, j, hits.words_per_query())),
         );
         assert_eq!(query_hits, 4);
         assert_eq!(query_calls, vec![(0, 0, 4), (1, 3, 4)]);
 
         let mut target_calls = Vec::new();
-        let target_hits =
-            stage1_mutual_cov_target_lin(&q, &s, &query, &target, 48, 0.75, |hits, i, j, _, _| {
-                target_calls.push((i, j, hits.query_count()))
-            });
+        let target_hits = stage1_mutual_cov_target_lin(
+            &q,
+            &s,
+            &query,
+            &target,
+            48,
+            0.75,
+            &mut Stage1Scratch::new(),
+            |hits, i, j, _, _| target_calls.push((i, j, hits.query_count())),
+        );
         assert_eq!(target_hits, 3);
         assert_eq!(target_calls, vec![(0, 0, 1), (1, 1, 1), (2, 2, 1)]);
     }

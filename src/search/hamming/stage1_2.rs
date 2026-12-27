@@ -15,7 +15,7 @@ use crate::search::kmer_ranking::{KmerRanking, PackedLocId};
 use super::{
     stage1, stage1_longest_combo_lin, stage1_mutual_cov, stage1_mutual_cov_query_lin,
     stage1_mutual_cov_target_lin, stage1_query_lin, stage1_query_lin_ranked, stage1_self,
-    stage1_self_mutual_cov, stage1_target_lin, HitField,
+    stage1_self_mutual_cov, stage1_target_lin, HitField, Stage1Scratch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +120,8 @@ pub struct WorkSet<'a, L, F> {
     pub kmer_ranking: Option<&'a KmerRanking>,
     pub stats: Stage1Statistics,
     pub search_tile: F,
+    /// Fingerprint and hit buffers reused by every group this work set runs.
+    pub scratch: Stage1Scratch,
     marker: PhantomData<fn(L)>,
 }
 
@@ -140,6 +142,7 @@ impl<'a, L, F> WorkSet<'a, L, F> {
             kmer_ranking,
             stats: Stage1Statistics::default(),
             search_tile,
+            scratch: Stage1Scratch::new(),
             marker: PhantomData,
         }
     }
@@ -201,6 +204,7 @@ where
         tile_size,
         hamming_filter_id,
         search_tile,
+        scratch,
         ..
     } = work_set;
     let count = match kernel {
@@ -211,6 +215,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1Self => stage1_self(
@@ -218,6 +223,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1QueryLin => stage1_query_lin(
@@ -227,6 +233,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1TargetLin => stage1_target_lin(
@@ -236,6 +243,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         invalid => return Err(Stage1RunError::UnsupportedKernel(invalid)),
@@ -279,6 +287,7 @@ where
         hamming_filter_id,
         kmer_ranking,
         search_tile,
+        scratch,
         ..
     } = work_set;
     let count = match kernel {
@@ -289,6 +298,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1Self => stage1_self(
@@ -296,6 +306,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1QueryLinRanked => stage1_query_lin_ranked(
@@ -306,6 +317,7 @@ where
             (*kmer_ranking).ok_or(Stage1RunError::MissingKmerRanking)?,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1TargetLin => stage1_target_lin(
@@ -315,6 +327,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1LongestComboLin => stage1_longest_combo_lin(
@@ -324,6 +337,7 @@ where
             target_sequences,
             *tile_size,
             *hamming_filter_id,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1MutualCov => stage1_mutual_cov(
@@ -334,6 +348,7 @@ where
             *tile_size,
             *hamming_filter_id,
             cfg.min_length_ratio,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1SelfMutualCov => stage1_self_mutual_cov(
@@ -341,6 +356,7 @@ where
             target_sequences,
             *hamming_filter_id,
             cfg.min_length_ratio,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1MutualCovQueryLin => stage1_mutual_cov_query_lin(
@@ -351,6 +367,7 @@ where
             *hamming_filter_id,
             cfg.min_length_ratio,
             cfg.self_search,
+            scratch,
             search_tile,
         ),
         Stage1KernelKind::Stage1MutualCovTargetLin => stage1_mutual_cov_target_lin(
@@ -360,6 +377,7 @@ where
             target_sequences,
             *hamming_filter_id,
             cfg.min_length_ratio,
+            scratch,
             search_tile,
         ),
         invalid => return Err(Stage1RunError::UnsupportedKernel(invalid)),
