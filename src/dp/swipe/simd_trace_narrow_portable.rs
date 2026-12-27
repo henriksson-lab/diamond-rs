@@ -1187,10 +1187,14 @@ pub(crate) fn traceback_needs_promotion<const SEMI_GLOBAL: bool>(
 /// outside the region (`flags_after == 0`: matrix edge, outside the band,
 /// below the lane's band or before its subject) and the score walked so far
 /// matches that cost; the alignment then starts after the gap (it is not
-/// part of the transcript) and the end score is kept. Upstream counts the
-/// gap as opened and stops with "Traceback error."; before round 9 the port
-/// promoted such lanes to the 32-bit tier, which is always local and so
-/// reported a local alignment with a different score.
+/// part of the transcript). Upstream counts the gap as opened and stops with
+/// "Traceback error."; before round 9 the port promoted such lanes to the
+/// 32-bit tier, which is always local and so reported a local alignment with
+/// a different score. Round 9 kept the end score, which is `(n - 1) *
+/// gap_extend` lower than the printed alignment's; since round 10 the walk
+/// reports the printed alignment's score (`traceback_score`), and
+/// semi-global score-only requests run the traceback tiers so every output
+/// field set reports that score (`swipe`, AUDIT_DECISIONS.md round 10).
 #[inline]
 pub(crate) fn semi_global_boundary_gap<const SEMI_GLOBAL: bool>(
     flags_after: u8,
@@ -1329,6 +1333,11 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
             {
                 promote |= 1 << lane;
                 return SwResult::default();
+            }
+            if boundary_gap {
+                // Report the score of the printed alignment (round 10
+                // R10-RR-2); see semi_global_boundary_gap.
+                out.score = traceback_score;
             }
             out.query_begin = i as i32;
             out.subject_begin = j as i32;

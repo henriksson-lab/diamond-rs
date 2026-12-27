@@ -12,6 +12,7 @@ use crate::util::io::{
 };
 
 pub mod greedy_vertex_cover;
+pub mod libcxx_sort;
 pub mod source_sort;
 
 pub use greedy_vertex_cover::{

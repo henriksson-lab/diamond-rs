@@ -103,6 +103,13 @@ impl QueryTarget {
         let Some(first) = hits.first() else {
             return;
         };
+        // Upstream `add_strand` constructs these targets with qlen 0
+        // ("set cols here?"), so `cols = banded_cols(0, ..)` is
+        // `min(-d_begin, slen)` rather than the true column count. `cols`
+        // only feeds the `DpTarget` sort that groups the 3-frame SIMD
+        // batches, and the batch-wide band decides the score-only scores and
+        // query-range estimates used by `--range-culling`, so the port keeps
+        // upstream's value (round 10 BP-2).
         let d_min = -(self.subject.len() as i32 - 1);
         let d_max = query_len - 1;
         let mut d0 = (first.diagonal() - padding).max(d_min);
@@ -117,7 +124,7 @@ impl QueryTarget {
                     d0,
                     d1,
                     target_idx as i64,
-                    query_len,
+                    0,
                     CarryOver::default(),
                     Anchor::default(),
                 ));
@@ -131,7 +138,7 @@ impl QueryTarget {
             d0,
             d1,
             target_idx as i64,
-            query_len,
+            0,
             CarryOver::default(),
             Anchor::default(),
         ));
@@ -574,6 +581,11 @@ mod tests {
         assert_eq!((forward.len(), reverse.len()), (1, 1));
         assert_eq!(forward[0].target_idx, 7);
         assert_eq!((forward[0].d_begin, forward[0].d_end), (-2, 3));
+        // Upstream builds these targets with qlen 0, so `cols` is
+        // `banded_cols(0, 20, -2, 3)` = 2, not the 20 columns a query of
+        // length 20 gives; it orders the 3-frame SIMD batches (round 10 BP-2).
+        assert_eq!(forward[0].cols, 2);
+        assert_eq!(forward[0].cols, DpTarget::banded_cols(0, 20, -2, 3));
 
         target.hsps = vec![{
             let mut h = Hsp::new();

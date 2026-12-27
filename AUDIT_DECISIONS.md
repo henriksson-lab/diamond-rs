@@ -1360,3 +1360,170 @@ match the arm64 reference.
     Rosetta has no AVX2, so it has not run here.
   - The narrow adjusted traceback cores still build the per-lane profile
     with scalar loads (`adjusted.scores[sl * 32 + ql]` per lane and row).
+
+## Round 10 (2026-12-27)
+
+Findings in `findings10/blastx-parity.md` (BP-1, BP-2) and
+`findings10/round9-review.md` (R10-RR-1, R10-RR-2). Every affected case
+below was compared against upstream arm64 and upstream x86_64 (Rosetta);
+the two upstream builds agree on all of them.
+
+### Fixed
+- **BP-1 (High): `-F`/`--long-reads` broke score ties between HSPs of one
+  target differently from upstream.** `banded_3frame::traceback_to_hsp_with_estimate`
+  copied the DP target's `d_begin`/`d_end` into the HSP. Upstream's 3-frame
+  traceback never sets them (they stay 0 from `Hsp(bool)`), so
+  `Hsp::operator<` (score desc, `d_begin`, query source begin) orders
+  equal-score HSPs by their query start. The minus/minus read of
+  `tie_1000.fna` against t146 reported its second copy (5686-3494, frame
+  -1); it now reports 2493-301 (frame -2) like upstream, with `-F 15`,
+  `-F 15 --max-hsps 0` and `--long-reads`.
+- **BP-2 (High): `--long-reads` and `-F 15 --range-culling --top 10`
+  dropped t3_12 (3192) on `mb_1000000.fna` against `four.faa`.** Root cause:
+  upstream's legacy `add_strand` builds the 3-frame `DpTarget`s with qlen 0
+  (`// set cols here?`), so `cols = banded_cols(0, ..)`; the port passed
+  the real query length. `cols` is a key of the `DpTarget` sort
+  (band/24, cols/400, left_i1) that groups the 3-frame SIMD batches, and the
+  batch shares one band (`d_begin = d_end - band`). With the other grouping
+  t3_15's HSP was scored next to band-78 lanes: 907 instead of upstream's
+  863, and its score-only query range moved by about 11 aa. That raised
+  t3_12's coverage by stronger ranges from 0.457 to 0.578, above the
+  `--range-culling` cut, so it was culled. `QueryTarget::add_strand` now
+  passes qlen 0 for both targets; `d_max` still uses the query length. The
+  score-only HSP dumps (`score_only_culling`) are now identical to an
+  instrumented upstream build, and the 4-target and full-database runs
+  (198 rows) match upstream.
+- **R10-RR-1 (High): tandem repeats reported a different (equal-score)
+  copy.** Root cause: chaining. `Aligner::backtrace` sorted `top_nodes` by
+  `rel_score` with a stable sort; upstream uses libc++ `std::sort`, which
+  leaves nodes of equal `rel_score` (every copy of a perfect repeat) in a
+  different order, and the first traced node decides the reported copy.
+  An instrumented upstream build traced nodes 8, 75, 23, 38, 53 on rq3/rt3;
+  the port traced them in index order. New `util::algo::libcxx_sort`
+  replays libc++ 22's `std::sort` for user comparators (`__introsort`,
+  `__partition_with_equals_on_right/left`, insertion sorts, sort3/4/5, the
+  heap fallback); the reference binaries are built against Apple libc++
+  `_LIBCPP_VERSION` 220106. It is used for `top_nodes`, the two
+  `cmp_score` node sorts in `greedy_align::run_with_config` and
+  `DiagGraph::sort` (`cmp_subject`). rq3/rt3 now give 17884 1 3000 6701
+  9700 (upstream) with all nine option sets of `rep3.sh`
+  (`--ultra-sensitive`: 6601); `rep.sh` on p0, p0 truncated to 10k/20k/30k
+  and rep50x: 45/45 identical to upstream.
+- **R10-RR-2 (Medium): `--ext global` reported a score below the printed
+  alignment's** (about 20% of rows; see the decision below). The walk
+  (`simd_trace_narrow_portable::finish_results`, AVX2
+  `simd_trace_upstream::finish_i8`/`finish_i16`) now reports
+  `traceback_score` when it stops at a leading boundary gap
+  (`semi_global_boundary_gap`), and `swipe::swipe` runs semi-global
+  score-only requests (`HspValues::NONE`) with `HspValues::COORDS`, which
+  `semi_global_traceback_bins` sends to the traceback tiers. bg (q6/t6_5):
+  97 for every field set (was 81; the alignment scores 97). q20_0/t20_7: 246
+  (was 237). `sg.sh` on the round 9 review families (seeds 1-4, and 5 with
+  `--very-sensitive`): 0 rows whose score differs from the BLOSUM62 11/1
+  score of the printed alignment (was 23/54/58/54/80); score-only,
+  coordinate and traceback field sets agree, and `-p 1` = `-p 2`.
+- Tests:
+  - `tests/native_round10_cli.rs`: BP-1 (`-F 15` and `--long-reads`), BP-2
+    (`--long-reads` rows and the `--range-culling` t3_12 row), the rq3/rt3
+    tandem repeat (default, `--ultra-sensitive`, `--ext full`), the bg
+    score = printed alignment for three field sets, and two targets where
+    upstream's walk succeeds (q1/t1_0 128, q14/t14_0 75).
+    Data in `tests/data/round10` (the 1 Mb read is gzipped).
+  - `util::algo::libcxx_sort` unit tests, including the 87-node tie order
+    traced from upstream on rq3/rt3.
+  - `banded_swipe_pipeline` test: `add_strand` targets carry
+    `cols = banded_cols(0, ..)`.
+  - `tests/native_round9_cli.rs`: the q20_0 boundary-gap test now expects
+    246.
+
+### Decisions
+- **Semi-global score = score of the printed alignment; the DP stays
+  upstream's (supersedes the round 9 "the reported score is the DP score"
+  part of the boundary-gap fix).** Requirements: the reported score equals
+  the printed alignment's score, does not depend on the batch or on the
+  output fields, and equals upstream's wherever upstream (run on the target
+  alone) does not throw.
+  - Upstream semantics: semi-global cells have no zero floor (DELTA = 0),
+    and the gap states (E/F) outside the computed region are 0. A path can
+    therefore enter the region through a gap that is never opened: 1 letter
+    costs 0, `n` letters cost `(n - 1) * gap_extend`. Upstream's walk adds
+    up the path from the end and stops when the sum reaches the end score;
+    it throws "Traceback error." when the sum misses it. For `n = 1` the
+    walk stops at the cell where the gap enters (its prefix is 0) and the
+    output is self-consistent. For `n >= 2` the prefix is negative, so the
+    walk normally overshoots and throws, but when the rest of the prefix
+    happens to total zero it stops early and prints a consistent alignment
+    (q14/t14_0: 75).
+  - The unpriced `n >= 2` entry is the upstream bug, and the obvious
+    principled fix is in the DP: gap states outside the region at the lane
+    minimum, plus a zero floor on the cells next to the region boundary
+    (which reproduces the `n = 1` entry). That model ("S3") was implemented
+    in every kernel family and checked against a Python model of both DPs.
+    It met the first two requirements but changed 34 of the 250 rows
+    (14%) where upstream's walk succeeds (sg_1/2/3, targets alone; q57,
+    below, differs either way). All 34 are the zero-prefix kind above: the
+    Python model of upstream's DP gives upstream's score in every case, and
+    S3 is 1 to 11 lower. So it fails the third requirement
+    and was not kept (patch: `work/fix16/s3_kernels.patch`).
+  - Kept instead: the DP is upstream's, so every target where upstream
+    succeeds gets upstream's score and alignment (sg_1/2/3 target-alone
+    runs: 40/40, 103/104 and 106/106 rows identical, the remaining row is
+    q57/t57_4, see Open). Where upstream throws, the walk still stops at
+    the boundary gap (round 9) and the hit is reported with the score of
+    the alignment it prints (the substitution and gap scores the walk adds
+    up; with `--comp-based-stats 0` that is the BLOSUM62 11/1 rescore of
+    the printed alignment). That score is up to `(n - 1) * gap_extend` above the
+    DP end score, so the score-only kernels cannot produce it; score-only
+    requests take the traceback tiers instead. Targets above
+    `max_swipe_dp` (1M cells) keep the score-only kernels, as in round 9.
+  - Hits are still ranked and filtered on the DP score before the
+    traceback round where the pipeline does that (as upstream), so in
+    throwing cases the final score can exceed the score that ranked it.
+  - *Revisitable:* S3 is the alternative if exact parity with upstream's
+    lucky zero-prefix cases is dropped; then the forced traceback for
+    score-only requests can go as well.
+- **libc++ tie order is replayed, not treated as an upstream bug.** C++
+  leaves the order of equivalent elements unspecified, and upstream's
+  results are equal-score alternatives (the same alignment of another
+  repeat copy). The port matches the reference binaries. Only the four
+  chaining sorts above use it; other `std::sort` call sites keep their
+  Rust sorts unless a finding shows their tie order reaches the output.
+- **BP-1/BP-2 follow upstream.** Neither is an upstream bug in the owner's
+  sense: BP-1 is a tie order, and in BP-2 upstream's qlen 0 only changes
+  which targets share a 3-frame batch. The batch-wide band does make
+  3-frame score-only scores depend on the batch (t3_15: 863 or 907), the
+  same class as the round 9 semi-global batch effect; the round 9 policy
+  was applied to `--ext global` only, so the port keeps upstream's
+  batching here. *Revisitable* if the owner extends the batch-independence
+  policy to the local 3-frame path (BP-3, the 3-frame row window, touches
+  the same kernels).
+
+### Verification
+- Against the round 9 binary (a114bf8 tree), 56 bench outputs: blastp
+  default/`--very-sensitive`/`--ext full`/self, `--swipe` (cbs 0/1),
+  cbs 0-4 with and without `--max-hsps 0`, blastx with and without `-F 15`
+  (10.5k and 60k databases, long reads, `--long-reads`, frameshift reads),
+  cluster/linclust/deepclust, and the resource-limit inputs. All are
+  byte-identical except the `--ext global` run (q200, btop fields): 66 of
+  434 rows have a higher score (same alignments; two rows swap places). On
+  perf-sweep q.faa, 647 of 4405 `--ext global` rows changed, identically
+  for score-only, coordinate and traceback fields. CPU is unchanged within
+  noise (q.faa `--ext global` score-only 0.80 -> 0.76 s, traceback fields
+  1.00 -> 1.01 s).
+- The chaining sort change and BP-1/BP-2 did not change any of the bench
+  outputs; they only matter for exact ties and the legacy `-F` batching.
+- x86_64 build (Rosetta, SSE4.1): the affected cases (BP-1, BP-2, rq3/rt3,
+  bg, q20_0, q1/t1_0) give the same output as the arm64 build and as
+  upstream where upstream succeeds; `sg.sh` seeds 1 and 2 are identical to
+  arm64 (0 rescore mismatches); `native_round9_cli`, `native_round10_cli`
+  and the semi-global, `libcxx_sort` and `banded_swipe_pipeline` unit tests
+  pass.
+
+### Open
+- **q57/t57_4 (`work/round9-review/sg_2`, `--ext global`, target alone):**
+  upstream reports 87 at 88-105/333-350, the port (round 9 and round 10)
+  101 at 55-130/38-116. With `--max-hsps 0` upstream throws and the port
+  reports 125 at 81-105/326-350 and 101; local mode gives 125 in both. The
+  port's single `--max-hsps 1` band is [-45, 76), which does not contain
+  upstream's diagonal (-245), so upstream builds or picks a different band
+  for this target. Not investigated further in this round.

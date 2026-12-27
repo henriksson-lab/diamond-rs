@@ -1543,8 +1543,11 @@ fn traceback_to_hsp_with_estimate(
     hsp.subject_source_range = hsp.subject_range;
     hsp.target_seq = target.seq.clone();
     hsp.swipe_target = target.target_idx as i32;
-    hsp.d_begin = target.d_begin;
-    hsp.d_end = target.d_end;
+    // Upstream's 3-frame traceback (`banded_3frame_swipe.cpp` `traceback`)
+    // never sets `Hsp::d_begin`/`d_end`: they stay 0 from `Hsp(bool)`. The
+    // HSP sort (`Hsp::operator<`: score desc, d_begin, query source begin)
+    // then breaks score ties by the query source start, not by the DP
+    // target's diagonal (round 10 BP-1).
     if !score_only {
         let mut query_pos = TranslatedPosition::new(
             result.sw.query_begin,

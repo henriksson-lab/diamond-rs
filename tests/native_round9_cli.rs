@@ -118,7 +118,9 @@ fn ext_global_scores_do_not_depend_on_the_batch_or_the_fields() {
 /// computed region (no opening penalty in the DP).  The walk used to fail
 /// and promote the lane to the 32-bit tier, which is local, so identity
 /// fields reported the local score 246 while score-only fields reported the
-/// semi-global 237 (upstream: "Traceback error.").
+/// semi-global 237 (upstream: "Traceback error.").  Round 9 kept the DP end
+/// score 237 for the printed alignment; since round 10 (R10-RR-2) every
+/// field set reports 246, the score of the printed alignment.
 #[test]
 fn ext_global_traceback_accepts_a_leading_boundary_gap() {
     let dir = WorkDir::new("ext-global-boundary-gap");
@@ -137,7 +139,7 @@ fn ext_global_traceback_accepts_a_leading_boundary_gap() {
         "--evalue", "10", "--comp-based-stats", "0",
     ];
     let rows = rows_by_fields(dir.path(), &common, "t20_7");
-    assert!(rows.iter().all(|row| row.split('\t').nth(2) == Some("237")), "{rows:?}");
+    assert!(rows.iter().all(|row| row.split('\t').nth(2) == Some("246")), "{rows:?}");
     assert_eq!(rows[1], rows[2].rsplit_once('\t').unwrap().0);
 }
 

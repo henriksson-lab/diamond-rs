@@ -2959,7 +2959,46 @@ fn semi_global_traceback_bins(targets: &Targets, p: &Params<'_>) -> Option<Targe
     Some(out)
 }
 
+/// Semi-global (`--ext global`) score-only requests (round 10, R10-RR-2):
+/// the reported score of a semi-global hit is the score of the alignment
+/// the traceback walk prints, which exceeds the DP end score when the walk
+/// stops at a leading boundary gap (`semi_global_boundary_gap`). Score-only
+/// requests therefore run with `HspValues::COORDS`, which
+/// `semi_global_traceback_bins` sends to the traceback tiers, so every
+/// output field set reports the same score. Targets whose DP exceeds
+/// `max_swipe_dp` keep the memory-light score-only kernels.
 pub fn swipe(targets: &Targets, p: &mut Params<'_>) -> Vec<Hsp> {
+    if p.v == HspValues::NONE
+        && p.flags.any(Flags::SEMI_GLOBAL)
+        && !p.flags.any(Flags::FULL_MATRIX)
+    {
+        let qlen = p.query.len() as i32;
+        let movable = |t: &DpTarget| t.cells(p.flags, qlen) <= p.max_swipe_dp;
+        if (0..BINS).any(|bin| targets[bin].as_slice().iter().any(movable)) {
+            let mut traced = self::targets();
+            let mut rest = self::targets();
+            for bin in 0..BINS {
+                for target in targets[bin].as_slice() {
+                    if movable(target) {
+                        traced[bin].push_back(target.clone());
+                    } else {
+                        rest[bin].push_back(target.clone());
+                    }
+                }
+            }
+            p.v = HspValues::COORDS;
+            let mut out = swipe_bins(&traced, p);
+            p.v = HspValues::NONE;
+            if (0..BINS).any(|bin| !rest[bin].empty()) {
+                out.extend(swipe_bins(&rest, p));
+            }
+            return out;
+        }
+    }
+    swipe_bins(targets, p)
+}
+
+fn swipe_bins(targets: &Targets, p: &mut Params<'_>) -> Vec<Hsp> {
     let remapped = semi_global_traceback_bins(targets, p);
     let targets = remapped.as_ref().unwrap_or(targets);
     let mut result: (Vec<Hsp>, TargetVec) = (Vec::new(), TargetVec::default());
@@ -4155,7 +4194,12 @@ mod tests {
                         *checked.entry("trace-walked").or_default() += fits as usize;
                     }
                 }
+                // The DP families agree; the traceback families agree with
+                // each other and report the printed alignment's score, which
+                // exceeds the DP score when the walk stops at a leading
+                // boundary gap (round 10 R10-RR-2).
                 let mut reference: Option<(&str, i32)> = None;
+                let mut trace_reference: Option<(&str, i32)> = None;
                 for (k, (name, run)) in batch.iter().enumerate() {
                     let (Some(run), Some(single)) = (run, &alone[lane][k].1) else {
                         continue;
@@ -4170,19 +4214,65 @@ mod tests {
                         continue;
                     }
                     *checked.entry(name).or_default() += 1;
-                    match reference {
-                        None => reference = Some((name, score)),
+                    let slot =
+                        if name.starts_with("trace") { &mut trace_reference } else { &mut reference };
+                    match *slot {
+                        None => *slot = Some((name, score)),
                         Some((first, want)) => {
                             assert_eq!(score, want, "{name} vs {first} it {iteration} lane {lane}")
                         }
                     }
                 }
+                if let (Some((dp_name, dp)), Some((trace_name, traced))) = (reference, trace_reference) {
+                    assert!(traced >= dp, "{trace_name} {traced} < {dp_name} {dp} it {iteration} lane {lane}");
+                    *checked.entry("trace-above-dp").or_default() += (traced > dp) as usize;
+                }
+            }
+            // The reported traceback score is the score of the transcript.
+            let traced = if wide {
+                simd_trace_narrow_portable::trace_batch_i16(&query, &targets, &matrix, &cbs, true)
+            } else {
+                simd_trace_narrow_portable::trace_batch_i8(&query, &targets, &matrix, &cbs, true)
+            };
+            for (lane, result) in traced.iter().flat_map(|b| {
+                let mask = b.overflow_mask;
+                b.results.iter().enumerate().filter(move |(l, _)| mask & (1 << l) == 0)
+            }) {
+                if result.score == 0 {
+                    continue;
+                }
+                let subject = targets[lane].subject;
+                let (mut i, mut j, mut rescored) =
+                    (result.query_begin as usize, result.subject_begin as usize, 0i32);
+                for &(op, n) in &result.operations {
+                    match op {
+                        EditOperation::Match | EditOperation::Substitution => {
+                            rescored += matrix.score(query[i], subject[j])
+                                + cbs.get(i).copied().unwrap_or(0) as i32;
+                            i += 1;
+                            j += 1;
+                        }
+                        EditOperation::Insertion => {
+                            rescored -= matrix.gap_open() + n * matrix.gap_extend();
+                            i += n as usize;
+                        }
+                        EditOperation::Deletion => {
+                            rescored -= matrix.gap_open() + n * matrix.gap_extend();
+                            j += n as usize;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(rescored, result.score, "transcript score it {iteration} lane {lane}");
+                assert_eq!((i, j), (result.query_end as usize, result.subject_end as usize));
+                *checked.entry("trace-rescored").or_default() += 1;
             }
         }
         assert!(delayed > 300, "{delayed}");
-        for name in ["score8-portable", "score16-portable", "endpoint8", "endpoint16", "trace-walked"] {
+        for name in ["score8-portable", "score16-portable", "endpoint8", "endpoint16", "trace-walked", "trace-rescored"] {
             assert!(checked.get(name).copied().unwrap_or(0) > 300, "{name}: {checked:?}");
         }
+        assert!(checked.get("trace-above-dp").copied().unwrap_or(0) > 5, "{checked:?}");
     }
 
     /// The scalar single-target path must reproduce the narrow SIMD tiers,

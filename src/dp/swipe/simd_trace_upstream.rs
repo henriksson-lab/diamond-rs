@@ -1224,6 +1224,11 @@ fn finish_i16<const SEMI_GLOBAL: bool, const SPARSE_TRACE: bool, const PLANES: b
                 promote |= 1 << lane;
                 return SwResult::default();
             }
+            if boundary_gap {
+                // Report the score of the printed alignment (round 10
+                // R10-RR-2); see semi_global_boundary_gap.
+                result.score = traceback_score;
+            }
             result.query_begin = i;
             result.subject_begin = j;
             operations.reverse();
@@ -1412,6 +1417,11 @@ fn finish_i8<const SEMI_GLOBAL: bool>(
             {
                 promote |= 1 << lane;
                 return SwResult::default();
+            }
+            if boundary_gap {
+                // Report the score of the printed alignment (round 10
+                // R10-RR-2); see semi_global_boundary_gap.
+                result.score = traceback_score;
             }
             result.query_begin = i;
             result.subject_begin = j;
