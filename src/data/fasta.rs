@@ -42,6 +42,144 @@ impl TryFrom<ByteFastaRecord> for FastaRecord {
     }
 }
 
+/// A block of byte records held in two contiguous arenas (IDs and letters),
+/// like upstream's `Block` string sets. A `Vec<ByteFastaRecord>` costs a
+/// 72-byte header plus two heap allocations per record, which dominates for
+/// databases of many short sequences; this layout costs two offsets.
+#[derive(Debug, Clone, Default)]
+pub struct ByteRecordBlock {
+    ids: Vec<u8>,
+    id_ends: Vec<usize>,
+    letters: Vec<Letter>,
+    letter_ends: Vec<usize>,
+}
+
+impl ByteRecordBlock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_records(records: &[ByteFastaRecord]) -> Self {
+        let mut block = Self::new();
+        block.reserve(
+            records.len(),
+            records.iter().map(|r| r.id.len()).sum(),
+            records.iter().map(|r| r.sequence.len()).sum(),
+        );
+        for record in records {
+            block.push(&record.id, &record.sequence);
+        }
+        block
+    }
+
+    pub fn reserve(&mut self, records: usize, id_bytes: usize, letters: usize) {
+        self.ids.reserve(id_bytes);
+        self.id_ends.reserve(records);
+        self.letters.reserve(letters);
+        self.letter_ends.reserve(records);
+    }
+
+    pub fn push(&mut self, id: &[u8], sequence: &[Letter]) {
+        self.ids.extend_from_slice(id);
+        self.id_ends.push(self.ids.len());
+        self.letters.extend_from_slice(sequence);
+        self.letter_ends.push(self.letters.len());
+    }
+
+    /// Release the arenas' growth slack once loading is complete.
+    pub fn shrink_to_fit(&mut self) {
+        self.ids.shrink_to_fit();
+        self.id_ends.shrink_to_fit();
+        self.letters.shrink_to_fit();
+        self.letter_ends.shrink_to_fit();
+    }
+
+    pub fn len(&self) -> usize {
+        self.letter_ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.letter_ends.is_empty()
+    }
+
+    pub fn id(&self, index: usize) -> &[u8] {
+        let begin = if index == 0 { 0 } else { self.id_ends[index - 1] };
+        &self.ids[begin..self.id_ends[index]]
+    }
+
+    pub fn sequence(&self, index: usize) -> &[Letter] {
+        let begin = if index == 0 {
+            0
+        } else {
+            self.letter_ends[index - 1]
+        };
+        &self.letters[begin..self.letter_ends[index]]
+    }
+
+    pub fn sequences(&self) -> impl Iterator<Item = &[Letter]> + '_ {
+        (0..self.len()).map(move |index| self.sequence(index))
+    }
+
+    pub fn total_letters(&self) -> usize {
+        self.letters.len()
+    }
+
+    pub fn record(&self, index: usize) -> ByteFastaRecord {
+        ByteFastaRecord {
+            id: self.id(index).to_vec(),
+            sequence: self.sequence(index).to_vec(),
+            quality: None,
+        }
+    }
+
+    pub fn to_records(&self) -> Vec<ByteFastaRecord> {
+        (0..self.len()).map(|index| self.record(index)).collect()
+    }
+}
+
+/// Read access shared by record vectors and [`ByteRecordBlock`].
+pub trait ByteRecords {
+    fn record_count(&self) -> usize;
+    fn record_id(&self, index: usize) -> &[u8];
+    fn record_sequence(&self, index: usize) -> &[Letter];
+}
+
+impl ByteRecords for [ByteFastaRecord] {
+    fn record_count(&self) -> usize {
+        self.len()
+    }
+    fn record_id(&self, index: usize) -> &[u8] {
+        &self[index].id
+    }
+    fn record_sequence(&self, index: usize) -> &[Letter] {
+        &self[index].sequence
+    }
+}
+
+impl ByteRecords for Vec<ByteFastaRecord> {
+    fn record_count(&self) -> usize {
+        self.len()
+    }
+    fn record_id(&self, index: usize) -> &[u8] {
+        &self[index].id
+    }
+    fn record_sequence(&self, index: usize) -> &[Letter] {
+        &self[index].sequence
+    }
+}
+
+impl ByteRecords for ByteRecordBlock {
+    fn record_count(&self) -> usize {
+        self.len()
+    }
+    fn record_id(&self, index: usize) -> &[u8] {
+        self.id(index)
+    }
+    fn record_sequence(&self, index: usize) -> &[Letter] {
+        self.sequence(index)
+    }
+}
+
 /// Sequence file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeqFileFormat {

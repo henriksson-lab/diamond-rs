@@ -382,15 +382,66 @@ struct PackedRetainedHit {
     score: u16,
 }
 
+/// One query bin of packed retained hits, stored as fixed-size chunks in
+/// insertion order. Unlike one growing `Vec`, appending never holds a
+/// doubled copy (or doubling slack) of the whole bin, and grouping a bin for
+/// alignment releases each chunk as soon as it has been distributed, so the
+/// packed and grouped copies of a bin are not resident together.
+#[derive(Default)]
+struct PackedHitBin {
+    chunks: Vec<Vec<PackedRetainedHit>>,
+    len: usize,
+}
+
+impl PackedHitBin {
+    const CHUNK_HITS: usize = 1 << 20;
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn capacity(&self) -> usize {
+        self.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    #[inline]
+    fn push(&mut self, hit: PackedRetainedHit) {
+        match self.chunks.last_mut() {
+            Some(chunk) if chunk.len() < chunk.capacity() => chunk.push(hit),
+            _ => {
+                let mut chunk = Vec::with_capacity(Self::CHUNK_HITS);
+                chunk.push(hit);
+                self.chunks.push(chunk);
+            }
+        }
+        self.len += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &PackedRetainedHit> + '_ {
+        self.chunks.iter().flatten()
+    }
+}
+
+/// Free a query's packed hits once they have been copied into `Hit`s, so the
+/// two copies are not resident together during the extension. Small vectors
+/// keep their storage for the batch recycler.
+fn release_copied_hits(hits: &mut Vec<CompactHit>) {
+    if hits.capacity() > 1 << 16 {
+        *hits = Vec::new();
+    }
+}
+
 struct PackedHitBins {
-    bins: Vec<Vec<PackedRetainedHit>>,
+    bins: Vec<PackedHitBin>,
     key_partition: Vec<u32>,
 }
 
 impl PackedHitBins {
     fn new(key_partition: Vec<u32>) -> Self {
         Self {
-            bins: (0..key_partition.len()).map(|_| Vec::new()).collect(),
+            bins: (0..key_partition.len())
+                .map(|_| PackedHitBin::default())
+                .collect(),
             key_partition,
         }
     }
@@ -403,8 +454,12 @@ impl PackedHitBins {
 
     fn reserve_source_memory(&mut self) -> io::Result<()> {
         for bin in &mut self.bins {
-            bin.try_reserve_exact(Self::source_memory_reserve_hits())
+            // The reservation becomes the bin's first chunk.
+            let mut chunk = Vec::new();
+            chunk
+                .try_reserve_exact(Self::source_memory_reserve_hits())
                 .map_err(|_| crate::util::io::BadAllocError::default().into_io())?;
+            bin.chunks.push(chunk);
         }
         Ok(())
     }
@@ -425,7 +480,7 @@ impl PackedHitBins {
     }
 
     fn total_hits(&self) -> usize {
-        self.bins.iter().map(Vec::len).sum()
+        self.bins.iter().map(PackedHitBin::len).sum()
     }
 
     fn take_grouped_bin(&mut self, bin: usize) -> (Vec<Vec<CompactHit>>, u32, u32) {
@@ -437,7 +492,7 @@ impl PackedHitBins {
         let end = self.key_partition[bin];
         let packed = std::mem::take(&mut self.bins[bin]);
         let mut counts = vec![0usize; end.saturating_sub(begin) as usize];
-        for hit in &packed {
+        for hit in packed.iter() {
             let query = hit.query;
             if let Some(count) = counts.get_mut(query.saturating_sub(begin) as usize) {
                 *count += 1;
@@ -445,15 +500,18 @@ impl PackedHitBins {
         }
         let mut grouped: Vec<Vec<CompactHit>> =
             counts.into_iter().map(Vec::with_capacity).collect();
-        for hit in packed {
-            let query = hit.query;
-            if let Some(query_hits) = grouped.get_mut(query.saturating_sub(begin) as usize) {
-                query_hits.push(CompactHit {
-                    subject: hit.subject.as_u64(),
-                    seed_offset: hit.seed_offset,
-                    score: hit.score,
-                });
+        for chunk in packed.chunks {
+            for hit in chunk {
+                let query = hit.query;
+                if let Some(query_hits) = grouped.get_mut(query.saturating_sub(begin) as usize) {
+                    query_hits.push(CompactHit {
+                        subject: hit.subject.as_u64(),
+                        seed_offset: hit.seed_offset,
+                        score: hit.score,
+                    });
+                }
             }
+            // `chunk` is released here, before the next one is distributed.
         }
         (grouped, begin, end)
     }
@@ -582,7 +640,7 @@ impl AdaptiveHitStore {
             memory
                 .bins
                 .iter_mut()
-                .flat_map(std::mem::take)
+                .flat_map(|bin| std::mem::take(bin).chunks.into_iter().flatten())
                 .map(|hit| {
                     Hit::with_score(hit.query, hit.subject.as_u64(), hit.seed_offset, hit.score)
                 })
@@ -5670,7 +5728,12 @@ fn run_impl(
                         }
                     };
                 let chunk_raw_seed_matches = if config.memory_limit.is_none() {
-                    let mut partitions = Vec::new();
+                    // Ingest each ordered prefix of completed partitions as it
+                    // is released (the push order is the partition order, as
+                    // before), instead of buffering a complete shape's
+                    // unpacked 24-byte hits next to the packed retained
+                    // store. The window still keeps every worker busy.
+                    let mut ingest_error = None;
                     let raw =
                         parallel::visit_prepared_seed_hits_streaming_hamming_mode_with_options(
                             &query_fingerprint_seqs,
@@ -5678,7 +5741,7 @@ fn run_impl(
                             Some((&stage2_query_set, db_block.seqs())),
                             prepared,
                             hamming_filter_id,
-                            usize::MAX,
+                            rayon::current_num_threads().max(1) * 64,
                             linear_stage1_query,
                             linear_stage1_target,
                             min_length_ratio,
@@ -5689,9 +5752,18 @@ fn run_impl(
                                 tile_size: config.tuning.tile_size,
                             },
                             map_candidates,
-                            |batch| partitions.extend(batch),
+                            |partitions| {
+                                if ingest_error.is_none() {
+                                    match hit_store.ingest_partitions(partitions) {
+                                        Ok(count) => retained_hit_count += count,
+                                        Err(error) => ingest_error = Some(error),
+                                    }
+                                }
+                            },
                         );
-                    retained_hit_count += hit_store.ingest_partitions(partitions)?;
+                    if let Some(error) = ingest_error {
+                        return Err(error);
+                    }
                     raw
                 } else {
                     let mut spill_error = None;
@@ -6111,7 +6183,7 @@ fn run_impl(
     let process_query = |(query_idx, query_rec, query_hits): (
         usize,
         &fasta::ByteFastaRecord,
-        &[CompactHit],
+        &mut Vec<CompactHit>,
     )|
      -> io::Result<QueryOutput> {
         if !config.swipe_all && query_hits.is_empty() {
@@ -6230,6 +6302,8 @@ fn run_impl(
                 .iter()
                 .map(|hit| Hit::with_score(0, hit.subject, hit.seed_offset, hit.score)),
         );
+        let seeded = !query_hits.is_empty();
+        release_copied_hits(query_hits);
         let mut stat = Statistics::new();
         let output_hsp_values = if edge_output.is_some() {
             // Output::Format::Edge::hsp_values() requests coordinates only.
@@ -6308,7 +6382,7 @@ fn run_impl(
             let rows = matches.iter().map(|target| target.hsps.len() as u64).sum();
             return Ok(QueryOutput::Stream {
                 matches,
-                seeded: config.swipe_all || !query_hits.is_empty(),
+                seeded: config.swipe_all || seeded,
                 rows,
             });
         }
@@ -6318,7 +6392,7 @@ fn run_impl(
                 .map_err(|_| io::Error::other("native search capture poisoned"))?;
             let rows = matches.iter().map(|target| target.hsps.len() as u64).sum();
             output.matches[query_idx] = matches;
-            output.seeded[query_idx] = config.swipe_all || !query_hits.is_empty();
+            output.seeded[query_idx] = config.swipe_all || seeded;
             return Ok(QueryOutput::Tabular {
                 bytes: Vec::new(),
                 rows,
@@ -6490,11 +6564,15 @@ fn run_impl(
     };
 
     let process_translated_query =
-        |(query_idx, group, query_hits): (usize, &TranslatedExtensionGroup, &[Vec<CompactHit>]),
+        |(query_idx, group, query_hits): (
+            usize,
+            &TranslatedExtensionGroup,
+            &mut [Vec<CompactHit>],
+        ),
          scratch: &mut ExtensionWorkerScratch|
          -> io::Result<QueryOutput> {
-            if config.frame_shift == 0 && !config.swipe_all && query_hits.iter().all(Vec::is_empty)
-            {
+            let any_hits = query_hits.iter().any(|hits| !hits.is_empty());
+            if config.frame_shift == 0 && !config.swipe_all && !any_hits {
                 return Ok(QueryOutput::Skip);
             }
             if swipe_round_skips(query_idx) {
@@ -6503,7 +6581,7 @@ fn run_impl(
             debug_assert_eq!(query_hits.len(), 6);
             let matches = if let Some(backend) = frameshift_backend.as_ref() {
                 let mut source_hits = Vec::new();
-                for (frame, hits) in query_hits.iter().enumerate() {
+                for (frame, hits) in query_hits.iter_mut().enumerate() {
                     source_hits.extend(hits.iter().map(|hit| {
                         Hit::with_score(
                             query_idx as u32 * 6 + frame as u32,
@@ -6512,6 +6590,7 @@ fn run_impl(
                             hit.score,
                         )
                     }));
+                    release_copied_hits(hits);
                 }
                 let mut statistics = Statistics::new();
                 let mut dp_stat = crate::dp::banded_3frame::DpStat::default();
@@ -6635,10 +6714,11 @@ fn run_impl(
                 let total_hits = query_hits.iter().map(Vec::len).sum();
                 hits.clear();
                 hits.reserve(total_hits);
-                for (frame, frame_hits) in query_hits.iter().enumerate() {
+                for (frame, frame_hits) in query_hits.iter_mut().enumerate() {
                     hits.extend(frame_hits.iter().map(|hit| {
                         Hit::with_score(frame as u32, hit.subject, hit.seed_offset, hit.score)
                     }));
+                    release_copied_hits(frame_hits);
                 }
                 let mut stat = Statistics::new();
                 let output_hsp_values = if let Some(format) = context_format {
@@ -6700,9 +6780,7 @@ fn run_impl(
                     .lock()
                     .map_err(|_| io::Error::other("native search capture poisoned"))?;
                 output.matches[query_idx] = matches;
-                output.seeded[query_idx] = config.frame_shift != 0
-                    || config.swipe_all
-                    || query_hits.iter().any(|hits| !hits.is_empty());
+                output.seeded[query_idx] = config.frame_shift != 0 || config.swipe_all || any_hits;
                 return Ok(QueryOutput::Tabular {
                     bytes: Vec::new(),
                     rows: 0,
@@ -6801,7 +6879,7 @@ fn run_impl(
     let mut total_alignments = 0u64;
     if let Some(groups) = translated_groups.as_ref() {
         let process =
-            |query: usize, hits: &[Vec<CompactHit>], scratch: &mut ExtensionWorkerScratch| {
+            |query: usize, hits: &mut [Vec<CompactHit>], scratch: &mut ExtensionWorkerScratch| {
                 process_translated_query((query, &groups[query], hits), scratch)
             };
         let emit = |query: usize, output: QueryOutput| -> io::Result<()> {
@@ -6861,8 +6939,8 @@ fn run_impl(
         crate::align::align::align_queries(&alignment_config, &mut backend, &mut alignment_state)
             .map_err(io::Error::other)?;
     } else {
-        let process = |query: usize, hits: &[Vec<CompactHit>], _: &mut ()| {
-            process_query((query, &query_records[query], &hits[0]))
+        let process = |query: usize, hits: &mut [Vec<CompactHit>], _: &mut ()| {
+            process_query((query, &query_records[query], &mut hits[0]))
         };
         let emit = |query: usize, output: QueryOutput| -> io::Result<()> {
             let record = &query_records[query];

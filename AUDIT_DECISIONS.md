@@ -1239,3 +1239,124 @@ unchanged.
   needs semi-global 32-bit score/endpoint/traceback paths (scalar
   `banded_sw_table_range`, `full_score_endpoint_i32`). Not seen in the
   test data (the long synthetic cases 4500/4700 aa gave equal scores).
+
+### Round 9 performance
+Findings in `findings9/resource-limits.md` (RL-1..RL-4). CPU = user+sys
+(`/usr/bin/time -l`), arm64; RSS = peak resident. Format: before -> after
+(upstream). Inputs are in `work/resource-limits/in`, `work/perf-sweep/d` and
+`work/fix13/db`. Every case was diffed against the commit-a34e950 binary:
+blastp default, `--very-sensitive`, `--ext full`, `--ext global`, self
+search, `--swipe` (cbs 0/1, both query sets), cbs 0-4 (with and without
+`--max-hsps 0`), blastx with and without `-F 15` (10.5k and 70k databases,
+`--long-reads`), cluster, linclust and deepclust, all at `-p 1` and `-p 4`.
+Also the auditor's tiny/repeat/identical/random inputs, `-M 50M` (disk hit
+buffer, blastp and blastx), `-b`/`-c` blocks and DAA. 72 outputs are
+byte-identical. Three long-read runs timed out with the old binary (`-F`
+300 kb and 1 Mb, `--long-reads` 300 kb); their new outputs are identical
+to upstream. The x86_64 build (Rosetta, SSE4.1, no
+AVX2) passes the new kernel tests, and its outputs for blastx `-F`
+(`-p 1`/`-p 4`, 300 kb long reads), cbs 2/3 `--max-hsps 0`, `-M` and `-b`
+match the arm64 reference.
+- **RL-1: blastx `-F` / `--long-reads` 3-frame SIMD kernels were
+  O(qlen x slen).** `banded_3frame_simd::score_batch_{neon,sse2,avx2}_impl`
+  looped over every query row of every column and masked outside the band.
+  They now keep H/E only for the batch's band window (`BatchBand`: rows
+  `min_d - band + j - 1 .. max_d + j`, ring-relative indexing), and loop
+  over the rows of that window only. Lane validity is a per-lane relative
+  row range [klo, khi], tested with i16 vector compares. Bands wider than
+  i16 use a scalar validity mask. The per-column profile is built once per
+  column (`column_profile`). The scalar `banded_3frame_swipe_range` and
+  the 3-frame traceback were already band-limited. Tests
+  `randomized_simd_scores_and_endpoints_match_scalar` (all backends; on
+  x86 the SSE2 kernel is called explicitly as well) and
+  `wide_band_uses_scalar_row_validity` compare against the scalar kernel.
+  Long reads with `-F 15`: 30 kb 1.86 -> 0.04 s (0.03); 300 kb timeout
+  (>100 s) -> 0.31 s, 28 MB (0.29 s, 46 MB); 1 Mb timeout -> 0.77 s, 67 MB
+  (1.01 s, 159 MB). `--long-reads` without `-F`: 100 kb 21.15 -> 0.25 s
+  (0.12). The frameshift reads (`fs_30000`) take 0.86 -> 0.02 s (0.03).
+  The 10.5k-read blastx `-F` runs are unchanged (0.78/0.80 s at `-p 1`).
+- **RL-3: cbs 2/3/4 with `--max-hsps 0` on long queries.** The profile
+  showed the time is not in the banded adjusted-matrix kernels but in the
+  alt-HSP full-matrix recompute (`FULL_MATRIX`, DP > `max_swipe_dp`,
+  statistics bins): `full_matrix_stat_swipe` ran every target with its own
+  composition-adjusted matrix through the scalar one-target
+  `stat_full_sw`. Only standard-matrix targets used the 4-lane i32 kernel.
+  `stat_full_sw_lane_jobs` now takes per-lane jobs (subject, optional
+  target matrix, scaled gap penalties). The lane profile reads the job's
+  matrix, and the query bias is masked off for adjusted lanes, as in
+  `stat_full_sw`. Every target now goes through the lane kernel. The
+  arithmetic per lane is unchanged; the test
+  `lane_kernel_with_target_matrices_matches_scalar_kernel` checks it
+  against `stat_full_sw` (random matrices, scales 1/2, all three
+  statistics kinds, with and without bias). Default format, `-p 1`, query
+  `rep_N` vs `db200`, cbs 2: 10k 0.30 -> 0.09 s (0.07); 30k 0.80 -> 0.20
+  (0.15); 50k 1.33 -> 0.31 (0.24); 70k 1.84 -> 0.44 (1.25). Also, the
+  narrow adjusted traceback score cores (`score_i8_core`/`score_i16_core`
+  in `simd_trace_narrow_portable`) now compute the lane masks, bias and
+  overflow in vectors instead of per lane. This is a small gain: FULL
+  format 50k 0.85 -> 0.76. The test
+  `vectorized_score_tiers_match_scalar_row_reference` keeps the old row
+  cores as the reference.
+- **RL-4: seed-hit-heavy searches.** The hit store and the extension each
+  kept a full copy of a query's hits, and the stable sort in `load_hits`
+  allocated half of the `Hit` array again. Changes:
+  - The query's packed `CompactHit`s are freed once they are copied into
+    `Hit`s. The native backend now passes the query's hit vectors as
+    `&mut` (each partition gets a disjoint slice), and
+    `release_copied_hits` frees vectors above 64k entries. Small ones keep
+    their storage for the disk recycler.
+  - `extend` takes `&mut Vec<Hit>` and frees the array after `load_hits`
+    (`RELEASE_LOADED_HITS`), since nothing reads it afterwards.
+  - `load_hits` sorts in place (`sort_unstable_by`, upstream
+    `std::sort`). The key adds the score as a tie-break, so equal keys mean
+    equal hits and the order is the same as the stable sort's. This relies
+    on a seed position's ungapped score depending only on the position. All
+    diffs above agree.
+  - The in-memory packed bins are stored in 1M-hit chunks
+    (`PackedHitBin`), so a bin never holds a doubled copy while it grows,
+    and grouping frees each chunk once it is distributed. 64k-hit chunks
+    raised the peak (allocator retention), so the chunk is 16 MB.
+  - With no memory limit, stage-1 partitions are ingested as they stream
+    (`threads * 64` per batch) instead of all being collected first.
+
+  Results: self search, 300k-aa repeat: 759 -> 402 MB (377), CPU 27.1 ->
+  25.3 s (33.6). 200k repeat: 350 -> 192 MB (180). 1000 identical
+  sequences: 201 -> 177 MB (99). cbs `--max-hsps 0 -p 4`: 33 -> 32-33 MB.
+  Other cases are unchanged within noise.
+- **RL-2: many short sequences.** Reference chunks are now loaded into a
+  contiguous `ByteRecordBlock` (ids, letters and end offsets in four
+  arrays) instead of a `Vec<ByteFastaRecord>` with two heap blocks per
+  record. The BLAST-db path no longer copies each decoded record with
+  `to_vec()`. Consumers read through the `ByteRecords` trait. The
+  `ReferenceDictionary` takes `&[u8]`/`&[Letter]`. Paths that still need
+  owned records (query-side database chunks, dna_search, the alias case)
+  convert with `to_records()`. 300k tiny sequences: self search 190 ->
+  168 MB (50); 10 queries vs a 300k-sequence .dmnd 120 -> 98 MB (38);
+  `-p 4 --very-sensitive` 89 -> 71 MB. Query-only (86 MB) and cluster
+  (242 MB) are unchanged.
+- *Deferred / revisit:*
+  - RL-2 is only partly fixed. After the reference block is loaded, the
+    .dmnd case is still about 47 MB for 300k sequences (about 156 B per
+    sequence), against upstream's contiguous `SequenceSet`/`StringSet`.
+    Remaining per-sequence costs:
+    - IDs are kept twice (`ByteRecordBlock` for output and the block's
+      `StringSet`).
+    - `SequenceSet.shared` holds one `OnceLock<Arc<[Letter]>>` (24 B) per
+      sequence. It is used per (query, target) in `ungapped_stage_target`,
+      so making it sparse needs a concurrent map.
+    - Query blocks (`QueryChunk.records`) and the cluster paths still use
+      `Vec<FastaRecord>`.
+    - The 300k-query case also spends about 0.6 s of system time (upstream
+      0.22 s CPU in total).
+  - RL-4: 1000/2000 identical sequences peak at the end of the seed
+    search (10M / 40M retained hits x 15 B in memory: 177/680 MB vs
+    99/327). Upstream's default hit buffer writes hits in a 6-byte form
+    (score + 32-bit subject, query once per group) to temporary files. A
+    query-grouped in-memory encoding, or spilling by default, would close
+    this gap. `-M` already spills.
+  - The single 1M-aa random self search peaks at 264 MB (141), most of it
+    after the extension. This is the known long-sequence case (F2/F2-1).
+  - The AVX2 3-frame kernel is compiled and shares the SSE2 template, but
+    Rosetta has no AVX2, so it has not run here.
+  - The narrow adjusted traceback cores still build the per-lane profile
+    with scalar loads (`adjusted.scores[sl * 32 + ql]` per lane and row).

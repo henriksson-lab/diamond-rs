@@ -1150,7 +1150,6 @@ struct DispatchScratch {
     score8_portable: simd_score8_portable::PortableScratch8,
     score16: simd_score::SimdScoreScratch,
     score16_portable: simd_score_portable::PortableSimdScoreScratch,
-    stat: stat_full::StatScratch,
     stat_lanes: stat_full::LaneScratch,
 }
 
@@ -3104,11 +3103,14 @@ fn full_matrix_stat_swipe(
             std::borrow::Cow::Borrowed(target.seq.as_ref())
         }
     }
-    // Ordinary lanes share one table and run in the lane kernel; targets with
-    // their own (composition-adjusted) matrix run one at a time.
+    // All targets run in the lane kernel. Ordinary lanes share one table;
+    // a target with its own (composition-adjusted) matrix brings its matrix
+    // and scaled gap penalties into its lane, as `stat_full_sw` would get
+    // them (upstream's per-lane target-matrix profile).
     let mut results: Vec<Option<stat_full::StatResult>> = vec![None; subject_begin.len()];
     let mut lane_jobs = Vec::new();
     let mut lane_seqs = Vec::new();
+    let mut lane_matrices = Vec::new();
     let mut shared_table: Option<&[i32; 32 * 32]> = None;
     for (index, (target, plan)) in subject_begin.iter().zip(&plans).enumerate() {
         let table = match plan {
@@ -3116,34 +3118,37 @@ fn full_matrix_stat_swipe(
             Some(ScalarLane::Run(ScalarTable::Byte)) => &byte_table,
             Some(ScalarLane::Run(ScalarTable::Word)) => p.score_matrix.matrix32(),
         };
-        if target.matrix.is_some() {
-            let scale = target.matrix_scale();
-            results[index] = Some(stat_full::stat_full_sw(
-                p.query,
-                &oriented(target, p.reverse_targets),
-                table,
-                go * scale,
-                ge * scale,
-                bias,
-                target.matrix.as_deref(),
-                kind,
-                &mut scratch.stat,
-            ));
-        } else {
+        if target.matrix.is_none() {
             debug_assert!(shared_table.is_none_or(|t| std::ptr::eq(t, table)));
             shared_table = Some(table);
-            lane_jobs.push(index);
-            lane_seqs.push(oriented(target, p.reverse_targets));
         }
+        lane_jobs.push(index);
+        lane_seqs.push(oriented(target, p.reverse_targets));
+        lane_matrices.push(target.matrix.as_deref().map(|m| (m, target.matrix_scale())));
     }
-    if let Some(table) = shared_table {
-        let subjects: Vec<&[Letter]> = lane_seqs.iter().map(|s| s.as_ref()).collect();
-        let lane_results = stat_full::stat_full_sw_lanes(
+    if !lane_jobs.is_empty() {
+        let jobs: Vec<stat_full::LaneJob<'_>> = lane_seqs
+            .iter()
+            .zip(&lane_matrices)
+            .map(|(subject, matrix)| match *matrix {
+                Some((matrix, scale)) => stat_full::LaneJob {
+                    subject: subject.as_ref(),
+                    matrix: Some(matrix),
+                    gap_open: go * scale,
+                    gap_extend: ge * scale,
+                },
+                None => stat_full::LaneJob {
+                    subject: subject.as_ref(),
+                    matrix: None,
+                    gap_open: go,
+                    gap_extend: ge,
+                },
+            })
+            .collect();
+        let lane_results = stat_full::stat_full_sw_lane_jobs(
             p.query,
-            &subjects,
-            table,
-            go,
-            ge,
+            &jobs,
+            shared_table.unwrap_or(&byte_table),
             bias,
             kind,
             &mut scratch.stat_lanes,

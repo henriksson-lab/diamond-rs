@@ -135,7 +135,10 @@ impl<S, P, E, Scratch, O, T> AlignBackend for NativeAlignBackend<'_, S, P, E, Sc
 where
     S: GroupedHitSource,
     T: QueryTitle + Sync,
-    P: Fn(usize, &[Vec<CompactHit>], &mut Scratch) -> io::Result<O> + Sync,
+    // A query's hit vectors are handed over mutably so that `process` can
+    // take them and free them as soon as it has copied them into its own
+    // representation (the batch only recycles their storage afterwards).
+    P: Fn(usize, &mut [Vec<CompactHit>], &mut Scratch) -> io::Result<O> + Sync,
     E: FnMut(usize, O) -> io::Result<()> + Send,
     Scratch: Default + Send,
     O: QueryOutput,
@@ -183,7 +186,7 @@ where
         if end < begin || batch.hits.len() < (end - begin) * self.contexts {
             return Err("Invalid grouped alignment query range".into());
         }
-        let hits = &batch.hits[..(end - begin) * self.contexts];
+        let hits = &mut batch.hits[..(end - begin) * self.contexts];
         if !cfg.swipe_all && hits.iter().all(Vec::is_empty) {
             return Ok(());
         }
@@ -214,6 +217,22 @@ where
             .iter()
             .map(QueryTitle::query_title_bytes)
             .collect();
+        // `partitions` cover `0..count` in order; give each one its own
+        // mutable slice of the batch.
+        let mut partition_hits = Vec::with_capacity(partitions.len());
+        {
+            let mut rest = &mut *hits;
+            let mut next_query = 0usize;
+            for range in &partitions {
+                if range.start != next_query || range.end < range.start {
+                    return Err("Alignment partitions do not tile the batch".into());
+                }
+                let (head, tail) = rest.split_at_mut((range.end - range.start) * self.contexts);
+                partition_hits.push(Mutex::new(head));
+                rest = tail;
+                next_query = range.end;
+            }
+        }
         let pool = self.pool;
         let process = &self.process;
         let emit = &mut self.emit;
@@ -227,10 +246,13 @@ where
                 let process_partition =
                     |partition: usize, scratch: &mut Scratch| -> io::Result<()> {
                         let _progress = sink.task_scope();
+                        let mut slice = partition_hits[partition].lock().unwrap();
+                        let first = partitions[partition].start;
                         for offset in partitions[partition].clone() {
+                            let local = offset - first;
                             let output = process(
                                 begin + offset,
-                                &hits[offset * contexts..(offset + 1) * contexts],
+                                &mut slice[local * contexts..(local + 1) * contexts],
                                 scratch,
                             )?;
                             let bytes = output.buffered_size();

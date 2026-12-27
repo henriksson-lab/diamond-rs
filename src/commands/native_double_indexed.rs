@@ -317,7 +317,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
                 references.seek_oid(q.query_oid_end);
             }
             ReferenceChunk {
-                records: q.chunk.records.clone(),
+                records: crate::data::fasta::ByteRecordBlock::from_records(&q.chunk.records),
                 oids: q.chunk.protein_oids.clone(),
             }
         } else {
@@ -332,7 +332,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
             && oids.first() == Some(&0)
         {
             crate::data::sequence_file::check_protein_input(
-                records.iter().map(|record| record.sequence.as_slice()),
+                records.sequences(),
                 config.tuning.ignore_warnings,
             )
             .map_err(io::Error::other)?;
@@ -479,7 +479,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
             };
             super::super::blastp::search_block(
                 &q.block_config,
-                records.clone(),
+                records.to_records(),
                 query_records,
                 None,
                 letters,
@@ -491,7 +491,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
         } else {
             super::super::blastp::search_block(
                 &q.block_config,
-                records.clone(),
+                records.to_records(),
                 std::mem::take(&mut q.chunk.records),
                 q.chunk.translated.take(),
                 letters,

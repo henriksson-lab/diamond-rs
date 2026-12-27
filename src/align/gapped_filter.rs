@@ -158,7 +158,12 @@ pub fn count_targets(hits: &[Hit]) -> i64 {
 
 /// Matches C++ `Extension::load_hits`.
 pub fn load_hits(hits: &mut [Hit], ref_seqs: &SequenceSet, query_contexts: u32) -> SeedHitList {
-    hits.sort_by(Hit::cmp_subject);
+    // In place (upstream `std::sort`): a stable sort would allocate half the
+    // hit array again at the extension's memory peak. The score breaks the
+    // remaining ties, so equal keys are equal hits and the order is the one
+    // the stable sort gave (a seed position's ungapped score is a function
+    // of the position).
+    hits.sort_unstable_by(|a, b| Hit::cmp_subject(a, b).then_with(|| a.score.cmp(&b.score)));
     let targets = count_targets(hits);
     let mut list = SeedHitList::default();
     list.seed_hits.reserve(targets as u64, hits.len() as u64);

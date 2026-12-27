@@ -582,7 +582,7 @@ impl GlobalRankingBackend for NativeRankingBackend<'_> {
                 .record(oid)
                 .map_err(|error| self.io_errors.capture::<()>(Err(error)).unwrap_err())?;
             crate::masking::remove_bit_mask(&mut record.sequence);
-            self.dictionary.insert(oid, &record, None, false);
+            self.dictionary.insert(oid, &record.id, &record.sequence, None, false);
             self.targets.push_back_bytes(
                 &record.sequence,
                 Some(&record.id),
@@ -617,7 +617,7 @@ impl GlobalRankingBackend for NativeRankingBackend<'_> {
                         .to_vec(),
                     quality: None,
                 };
-                let id = dictionary.insert(entry.oid, &record, entry.self_aln_score, false);
+                let id = dictionary.insert(entry.oid, &record.id, &record.sequence, entry.self_aln_score, false);
                 dictionary.entries[id].taxids = entry.taxids.clone();
                 self.intermediate_ids.push(id as u32);
             }

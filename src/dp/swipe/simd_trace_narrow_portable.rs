@@ -308,6 +308,17 @@ unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
     }
     let go = v8_load(go);
     let ge = v8_load(ge);
+    let lanes = targets.len();
+    let mut cbs_lanes = [0i8; LANES];
+    for lane in 0..lanes {
+        if targets[lane].matrix.is_none() {
+            cbs_lanes[lane] = -1;
+        }
+    }
+    let cbs_mask = v8_load(cbs_lanes);
+    let offset_masks = band_offset_masks::<i8, LANES>(band, lanes, &offsets, -1);
+    let saturated = v8_splat(i8::MAX);
+    let mut overflow_v = v8_splat(0);
     for col in 0..cols {
         // Only rows whose query position is inside the query are computed
         // (at most qlen per column, even for FULL_MATRIX bands of
@@ -315,23 +326,26 @@ unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
         let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
         clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
-        let mut live = [false; LANES];
+        let mut live = [0i8; LANES];
         let mut profile = [[0i8; LANES]; 32];
-        for lane in 0..targets.len() {
+        for lane in 0..lanes {
             let p = starts[lane] + col as i32;
             if p < 0 || p >= targets[lane].subject.len() as i32 {
                 continue;
             }
-            live[lane] = true;
-            let sl = targets[lane].subject[p as usize];
-            for ql in 0..32 {
-                profile[ql][lane] = if let Some(adjusted) = targets[lane].matrix {
-                    adjusted.scores[(sl & LETTER_MASK) as usize * 32 + ql]
-                } else {
-                    matrix.matrix8()[ql * 32 + (sl & LETTER_MASK) as usize]
-                };
+            live[lane] = -1;
+            let sl = (targets[lane].subject[p as usize] & LETTER_MASK) as usize;
+            if let Some(adjusted) = targets[lane].matrix {
+                for (ql, entry) in profile.iter_mut().enumerate() {
+                    entry[lane] = adjusted.scores[sl * 32 + ql];
+                }
+            } else {
+                for (ql, entry) in profile.iter_mut().enumerate() {
+                    entry[lane] = matrix.matrix8()[ql * 32 + sl];
+                }
             }
         }
+        let live_v = v8_load(live);
         for r in r_lo..r_hi {
             let q = i0 + col as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
@@ -339,23 +353,22 @@ unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
                 continue;
             }
             let qpos = q as usize;
-            let mut mask = [0i8; LANES];
-            let mut subst = profile[(query[qpos] & LETTER_MASK) as usize];
-            for lane in 0..targets.len() {
-                if live[lane] && r >= offsets[lane] {
-                    mask[lane] = -1;
-                    if targets[lane].matrix.is_none() {
-                        let value =
-                            i16::from(subst[lane]) + i16::from(cbs.get(qpos).copied().unwrap_or(0));
-                        if !(i8::MIN as i16..=i8::MAX as i16).contains(&value) {
-                            overflow |= 1 << lane;
-                        }
-                        subst[lane] = value.clamp(i8::MIN as i16, i8::MAX as i16) as i8;
-                    }
-                }
-            }
-            let maskv = v8_load(mask);
-            let diag = v8_adds(ph[r], v8_load(subst));
+            let maskv = v8_and(live_v, v8_load(offset_masks[r]));
+            let raw = v8_load(profile[(query[qpos] & LETTER_MASK) as usize]);
+            // Standard lanes add the query bias; a sum outside the i8 range
+            // saturates and promotes the lane, as the scalar clamp did.
+            let subst = if cbs.is_empty() {
+                raw
+            } else {
+                let bias = v8_and(v8_splat(cbs[qpos]), cbs_mask);
+                let sum = v8_adds(raw, bias);
+                overflow_v = v8_or(
+                    overflow_v,
+                    v8_andnot(v8_cmpeq(sum, v8_add(raw, bias)), maskv),
+                );
+                sum
+            };
+            let diag = v8_adds(ph[r], subst);
             let horizontal = pe[r + 1];
             let mut h = v8_max(v8_max(diag, horizontal), vertical);
             if !SEMI_GLOBAL {
@@ -369,14 +382,15 @@ unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
             ce[r] = v8_select(maskv, nh, zero);
             vertical = v8_select(maskv, nv, zero);
             best = v8_max(best, h);
-            for (lane, &x) in v8_store(h)[..targets.len()].iter().enumerate() {
-                if x == i8::MAX {
-                    overflow |= 1 << lane;
-                }
-            }
+            overflow_v = v8_or(overflow_v, v8_cmpeq(h, saturated));
         }
         std::mem::swap(&mut ph, &mut ch);
         std::mem::swap(&mut pe, &mut ce);
+    }
+    for (lane, &x) in v8_store(overflow_v)[..lanes].iter().enumerate() {
+        if x != 0 {
+            overflow |= 1 << lane;
+        }
     }
     NarrowScores {
         scores: v8_store(best)[..targets.len()]
@@ -423,6 +437,17 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
     }
     let go = v16_load(go);
     let ge = v16_load(ge);
+    let lanes = targets.len();
+    let mut cbs_lanes = [0i16; LANES];
+    for lane in 0..lanes {
+        if targets[lane].matrix.is_none() {
+            cbs_lanes[lane] = -1;
+        }
+    }
+    let cbs_mask = v16_load(cbs_lanes);
+    let offset_masks = band_offset_masks::<i16, LANES>(band, lanes, &offsets, -1);
+    let saturated = v16_splat(i16::MAX);
+    let mut overflow_v = v16_splat(0);
     for col in 0..cols {
         // Only rows whose query position is inside the query are computed
         // (at most qlen per column, even for FULL_MATRIX bands of
@@ -430,23 +455,26 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
         let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
         clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
-        let mut live = [false; LANES];
+        let mut live = [0i16; LANES];
         let mut profile = [[0i16; LANES]; 32];
-        for lane in 0..targets.len() {
+        for lane in 0..lanes {
             let p = starts[lane] + col as i32;
             if p < 0 || p >= targets[lane].subject.len() as i32 {
                 continue;
             }
-            live[lane] = true;
-            let sl = targets[lane].subject[p as usize];
-            for ql in 0..32 {
-                profile[ql][lane] = if let Some(adjusted) = targets[lane].matrix {
-                    i16::from(adjusted.scores[(sl & LETTER_MASK) as usize * 32 + ql])
-                } else {
-                    i16::from(matrix.matrix8()[ql * 32 + (sl & LETTER_MASK) as usize])
-                };
+            live[lane] = -1;
+            let sl = (targets[lane].subject[p as usize] & LETTER_MASK) as usize;
+            if let Some(adjusted) = targets[lane].matrix {
+                for (ql, entry) in profile.iter_mut().enumerate() {
+                    entry[lane] = i16::from(adjusted.scores[sl * 32 + ql]);
+                }
+            } else {
+                for (ql, entry) in profile.iter_mut().enumerate() {
+                    entry[lane] = i16::from(matrix.matrix8()[ql * 32 + sl]);
+                }
             }
         }
+        let live_v = v16_load(live);
         for r in r_lo..r_hi {
             let q = i0 + col as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
@@ -454,18 +482,15 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
                 continue;
             }
             let qpos = q as usize;
-            let mut mask = [0i16; LANES];
-            let mut subst = profile[(query[qpos] & LETTER_MASK) as usize];
-            for lane in 0..targets.len() {
-                if live[lane] && r >= offsets[lane] {
-                    mask[lane] = -1;
-                    if targets[lane].matrix.is_none() {
-                        subst[lane] += i16::from(cbs.get(qpos).copied().unwrap_or(0));
-                    }
-                }
-            }
-            let maskv = v16_load(mask);
-            let diag = v16_adds(ph[r], v16_load(subst));
+            let maskv = v16_and(live_v, v16_load(offset_masks[r]));
+            let raw = v16_load(profile[(query[qpos] & LETTER_MASK) as usize]);
+            // An i8 score plus an i8 bias cannot leave the i16 range.
+            let subst = if cbs.is_empty() {
+                raw
+            } else {
+                v16_adds(raw, v16_and(v16_splat(i16::from(cbs[qpos])), cbs_mask))
+            };
+            let diag = v16_adds(ph[r], subst);
             let horizontal = pe[r + 1];
             let mut h = v16_max(v16_max(diag, horizontal), vertical);
             if !SEMI_GLOBAL {
@@ -479,14 +504,15 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
             ce[r] = v16_select(maskv, nh, zero);
             vertical = v16_select(maskv, nv, zero);
             best = v16_max(best, h);
-            for (lane, &x) in v16_store(h)[..targets.len()].iter().enumerate() {
-                if x == i16::MAX {
-                    overflow |= 1 << lane;
-                }
-            }
+            overflow_v = v16_or(overflow_v, v16_cmpeq(h, saturated));
         }
         std::mem::swap(&mut ph, &mut ch);
         std::mem::swap(&mut pe, &mut ce);
+    }
+    for (lane, &x) in v16_store(overflow_v)[..lanes].iter().enumerate() {
+        if x != 0 {
+            overflow |= 1 << lane;
+        }
     }
     NarrowScores {
         scores: v16_store(best)[..targets.len()]
@@ -1788,5 +1814,329 @@ mod tests {
         assert_eq!(word.overflow_mask, 1);
         assert_eq!(word.results[0].score, 0);
         assert!(word.results[0].operations.is_empty());
+    }
+
+    /// The Round 9 score kernels before row vectorization (scalar per-row
+    /// masks, bias and overflow scan): the vectorized kernels must return
+    /// exactly the same scores and overflow masks.
+    mod reference {
+        use super::super::*;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg_attr(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature(enable = "sse4.1,ssse3")
+        )]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        pub(super) unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
+            query: &[Letter],
+            targets: &[TraceTarget<'_>],
+            matrix: &ScoreMatrix,
+            cbs: &[i8],
+        ) -> NarrowScores {
+            const LANES: usize = 16;
+            let (band, i0, starts, offsets, cols) = geometry::<LANES>(query.len(), targets);
+            let delta = if SEMI_GLOBAL { 0 } else { i8::MIN };
+            let zero = v8_splat(delta);
+            let mut ph = vec![zero; band];
+            let mut ch = vec![zero; band];
+            let mut pe = vec![zero; band + 1];
+            let mut ce = vec![zero; band + 1];
+            let mut best = zero;
+            let mut overflow = 0u32;
+            let mut go = [0i8; LANES];
+            let mut ge = [0i8; LANES];
+            for lane in 0..targets.len() {
+                let scale = targets[lane].matrix_scale.max(1);
+                let xgo = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
+                let xge = matrix.gap_extend().saturating_mul(scale);
+                if !(0..=63).contains(&xgo) || !(0..=63).contains(&xge) {
+                    overflow |= 1 << lane;
+                }
+                go[lane] = xgo.clamp(0, 63) as i8;
+                ge[lane] = xge.clamp(0, 63) as i8;
+            }
+            let go = v8_load(go);
+            let ge = v8_load(ge);
+            for col in 0..cols {
+                // Only rows whose query position is inside the query are computed
+                // (at most qlen per column, even for FULL_MATRIX bands of
+                // qlen + tlen diagonals); see `live_rows`.
+                let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
+                clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
+                let mut vertical = zero;
+                let mut live = [false; LANES];
+                let mut profile = [[0i8; LANES]; 32];
+                for lane in 0..targets.len() {
+                    let p = starts[lane] + col as i32;
+                    if p < 0 || p >= targets[lane].subject.len() as i32 {
+                        continue;
+                    }
+                    live[lane] = true;
+                    let sl = targets[lane].subject[p as usize];
+                    for ql in 0..32 {
+                        profile[ql][lane] = if let Some(adjusted) = targets[lane].matrix {
+                            adjusted.scores[(sl & LETTER_MASK) as usize * 32 + ql]
+                        } else {
+                            matrix.matrix8()[ql * 32 + (sl & LETTER_MASK) as usize]
+                        };
+                    }
+                }
+                for r in r_lo..r_hi {
+                    let q = i0 + col as i32 + r as i32;
+                    if q < 0 || q >= query.len() as i32 {
+                        vertical = zero;
+                        continue;
+                    }
+                    let qpos = q as usize;
+                    let mut mask = [0i8; LANES];
+                    let mut subst = profile[(query[qpos] & LETTER_MASK) as usize];
+                    for lane in 0..targets.len() {
+                        if live[lane] && r >= offsets[lane] {
+                            mask[lane] = -1;
+                            if targets[lane].matrix.is_none() {
+                                let value =
+                                    i16::from(subst[lane]) + i16::from(cbs.get(qpos).copied().unwrap_or(0));
+                                if !(i8::MIN as i16..=i8::MAX as i16).contains(&value) {
+                                    overflow |= 1 << lane;
+                                }
+                                subst[lane] = value.clamp(i8::MIN as i16, i8::MAX as i16) as i8;
+                            }
+                        }
+                    }
+                    let maskv = v8_load(mask);
+                    let diag = v8_adds(ph[r], v8_load(subst));
+                    let horizontal = pe[r + 1];
+                    let mut h = v8_max(v8_max(diag, horizontal), vertical);
+                    if !SEMI_GLOBAL {
+                        h = v8_max(h, zero);
+                    }
+                    let h = v8_select(maskv, h, zero);
+                    let open = v8_subs(h, go);
+                    let nh = v8_max(v8_subs(horizontal, ge), open);
+                    let nv = v8_max(v8_subs(vertical, ge), open);
+                    ch[r] = h;
+                    ce[r] = v8_select(maskv, nh, zero);
+                    vertical = v8_select(maskv, nv, zero);
+                    best = v8_max(best, h);
+                    for (lane, &x) in v8_store(h)[..targets.len()].iter().enumerate() {
+                        if x == i8::MAX {
+                            overflow |= 1 << lane;
+                        }
+                    }
+                }
+                std::mem::swap(&mut ph, &mut ch);
+                std::mem::swap(&mut pe, &mut ce);
+            }
+            NarrowScores {
+                scores: v8_store(best)[..targets.len()]
+                    .iter()
+                    .map(|&x| i32::from(x) - i32::from(delta))
+                    .collect(),
+                overflow_mask: overflow,
+            }
+        }
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg_attr(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature(enable = "sse2")
+        )]
+        #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+        pub(super) unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
+            query: &[Letter],
+            targets: &[TraceTarget<'_>],
+            matrix: &ScoreMatrix,
+            cbs: &[i8],
+        ) -> NarrowScores {
+            const LANES: usize = 8;
+            let (band, i0, starts, offsets, cols) = geometry::<LANES>(query.len(), targets);
+            let delta = if SEMI_GLOBAL { 0 } else { i16::MIN };
+            let zero = v16_splat(delta);
+            let mut ph = vec![zero; band];
+            let mut ch = vec![zero; band];
+            let mut pe = vec![zero; band + 1];
+            let mut ce = vec![zero; band + 1];
+            let mut best = zero;
+            let mut overflow = 0u32;
+            let mut go = [0i16; LANES];
+            let mut ge = [0i16; LANES];
+            for lane in 0..targets.len() {
+                let scale = targets[lane].matrix_scale.max(1);
+                let xgo = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
+                let xge = matrix.gap_extend().saturating_mul(scale);
+                if !(0..=16_000).contains(&xgo) || !(0..=16_000).contains(&xge) {
+                    overflow |= 1 << lane;
+                }
+                go[lane] = xgo.clamp(0, 16_000) as i16;
+                ge[lane] = xge.clamp(0, 16_000) as i16;
+            }
+            let go = v16_load(go);
+            let ge = v16_load(ge);
+            for col in 0..cols {
+                // Only rows whose query position is inside the query are computed
+                // (at most qlen per column, even for FULL_MATRIX bands of
+                // qlen + tlen diagonals); see `live_rows`.
+                let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
+                clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
+                let mut vertical = zero;
+                let mut live = [false; LANES];
+                let mut profile = [[0i16; LANES]; 32];
+                for lane in 0..targets.len() {
+                    let p = starts[lane] + col as i32;
+                    if p < 0 || p >= targets[lane].subject.len() as i32 {
+                        continue;
+                    }
+                    live[lane] = true;
+                    let sl = targets[lane].subject[p as usize];
+                    for ql in 0..32 {
+                        profile[ql][lane] = if let Some(adjusted) = targets[lane].matrix {
+                            i16::from(adjusted.scores[(sl & LETTER_MASK) as usize * 32 + ql])
+                        } else {
+                            i16::from(matrix.matrix8()[ql * 32 + (sl & LETTER_MASK) as usize])
+                        };
+                    }
+                }
+                for r in r_lo..r_hi {
+                    let q = i0 + col as i32 + r as i32;
+                    if q < 0 || q >= query.len() as i32 {
+                        vertical = zero;
+                        continue;
+                    }
+                    let qpos = q as usize;
+                    let mut mask = [0i16; LANES];
+                    let mut subst = profile[(query[qpos] & LETTER_MASK) as usize];
+                    for lane in 0..targets.len() {
+                        if live[lane] && r >= offsets[lane] {
+                            mask[lane] = -1;
+                            if targets[lane].matrix.is_none() {
+                                subst[lane] += i16::from(cbs.get(qpos).copied().unwrap_or(0));
+                            }
+                        }
+                    }
+                    let maskv = v16_load(mask);
+                    let diag = v16_adds(ph[r], v16_load(subst));
+                    let horizontal = pe[r + 1];
+                    let mut h = v16_max(v16_max(diag, horizontal), vertical);
+                    if !SEMI_GLOBAL {
+                        h = v16_max(h, zero);
+                    }
+                    let h = v16_select(maskv, h, zero);
+                    let open = v16_subs(h, go);
+                    let nh = v16_max(v16_subs(horizontal, ge), open);
+                    let nv = v16_max(v16_subs(vertical, ge), open);
+                    ch[r] = h;
+                    ce[r] = v16_select(maskv, nh, zero);
+                    vertical = v16_select(maskv, nv, zero);
+                    best = v16_max(best, h);
+                    for (lane, &x) in v16_store(h)[..targets.len()].iter().enumerate() {
+                        if x == i16::MAX {
+                            overflow |= 1 << lane;
+                        }
+                    }
+                }
+                std::mem::swap(&mut ph, &mut ch);
+                std::mem::swap(&mut pe, &mut ce);
+            }
+            NarrowScores {
+                scores: v16_store(best)[..targets.len()]
+                    .iter()
+                    .map(|&x| i32::from(x) - i32::from(delta))
+                    .collect(),
+                overflow_mask: overflow,
+            }
+        }
+    }
+
+    #[test]
+    fn vectorized_score_tiers_match_scalar_row_reference() {
+        use crate::stats::cbs::TargetMatrix;
+        if !byte_tier_available() {
+            return;
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..400 {
+            // Default and near-saturating (strong) gap/score ranges.
+            let matrix = if case % 3 == 0 {
+                ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap()
+            } else {
+                ScoreMatrix::new("BLOSUM62", 6 + (next() % 6) as i32, 1 + (next() % 2) as i32, 0, 1, 0)
+                    .unwrap_or_else(|_| ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap())
+            };
+            let qlen = 1 + (next() % 300) as usize;
+            let query: Vec<Letter> = (0..qlen)
+                .map(|_| {
+                    let l = (next() % 24) as Letter;
+                    if next() % 9 == 0 { l | crate::basic::value::SEED_MASK } else { l }
+                })
+                .collect();
+            let cbs: Vec<i8> = if case % 2 == 0 {
+                Vec::new()
+            } else {
+                let span = 1 + (next() % 128) as i32;
+                (0..qlen).map(|_| ((next() % (2 * span as u64 + 1)) as i32 - span) as i8).collect()
+            };
+            let matrices: Vec<TargetMatrix> = (0..4)
+                .map(|_| {
+                    let hi = 1 + (next() % 127) as i32;
+                    TargetMatrix::new(
+                        (0..1024).map(|_| ((next() % (hi as u64 + 9)) as i32 - 8) as i8).collect(),
+                        -8,
+                        hi,
+                    )
+                })
+                .collect();
+            let subjects: Vec<Vec<Letter>> = (0..16)
+                .map(|_| {
+                    let len = 1 + (next() % 300) as usize;
+                    (0..len).map(|_| (next() % 24) as Letter).collect()
+                })
+                .collect();
+            let targets: Vec<TraceTarget<'_>> = subjects
+                .iter()
+                .map(|subject| {
+                    let d_begin = (next() % 200) as i32 - 120;
+                    let width = 1 + (next() % 60) as i32;
+                    let pick = next() % 6;
+                    TraceTarget {
+                        subject,
+                        d_begin,
+                        d_end: d_begin + width,
+                        matrix: (pick < 4).then(|| &matrices[pick as usize]),
+                        matrix_scale: 1 + (next() % 2) as i32,
+                    }
+                })
+                .collect();
+            for semi in [false, true] {
+                for lanes in [1usize, 5, 8, 16] {
+                    let t = &targets[..lanes];
+                    let got = score_batch_i8(&query, t, &matrix, &cbs, semi).unwrap();
+                    let want = unsafe {
+                        if semi {
+                            reference::score_i8_core::<true>(&query, t, &matrix, &cbs)
+                        } else {
+                            reference::score_i8_core::<false>(&query, t, &matrix, &cbs)
+                        }
+                    };
+                    assert_eq!(got, want, "i8 case {case} semi {semi} lanes {lanes}");
+                    if lanes <= 8 {
+                        let got = score_batch_i16(&query, t, &matrix, &cbs, semi).unwrap();
+                        let want = unsafe {
+                            if semi {
+                                reference::score_i16_core::<true>(&query, t, &matrix, &cbs)
+                            } else {
+                                reference::score_i16_core::<false>(&query, t, &matrix, &cbs)
+                            }
+                        };
+                        assert_eq!(got, want, "i16 case {case} semi {semi} lanes {lanes}");
+                    }
+                }
+            }
+        }
     }
 }

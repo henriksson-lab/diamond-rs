@@ -47,6 +47,7 @@ pub(crate) struct StatResult {
     pub b: i32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct StatScratch {
     s_v: Vec<i32>,
@@ -58,6 +59,7 @@ pub(crate) struct StatScratch {
     bias: Vec<i32>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct Cell {
     v: i32,
@@ -81,6 +83,10 @@ impl Cell {
 /// orientation the DP visits it). `table` is indexed `[query * 32 + subject]`;
 /// `target_matrix`, if given, replaces it (indexed `[subject * 32 + query]`)
 /// and disables the query composition bias, as in the traceback kernels.
+///
+/// Production runs every target through [`stat_full_sw_lane_jobs`]; this
+/// single-target recurrence is its reference in the tests.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stat_full_sw(
     query: &[Letter],
@@ -396,11 +402,24 @@ pub(crate) struct LaneScratch {
 /// Substitution score of an idle lane: drives every cell to zero.
 const IDLE_SCORE: i32 = -(1 << 20);
 
+/// One subject of [`stat_full_sw_lane_jobs`] with the arguments
+/// `stat_full_sw` would get for it.
+#[derive(Clone, Copy)]
+pub(crate) struct LaneJob<'a> {
+    pub subject: &'a [Letter],
+    /// Replaces the shared table and disables the query bias for this
+    /// subject, as `stat_full_sw`'s `target_matrix`.
+    pub matrix: Option<&'a TargetMatrix>,
+    pub gap_open: i32,
+    pub gap_extend: i32,
+}
+
 /// `stat_full_sw` for many subjects sharing one substitution table and gap
 /// penalties (no target matrices). Subjects are streamed through `LANES`
 /// vector lanes; a lane is refilled with the next subject as soon as its
 /// current one ends. The arithmetic is the per-lane `stat_full_sw`
 /// recurrence, so each result equals `stat_full_sw` on that subject.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stat_full_sw_lanes(
     query: &[Letter],
@@ -412,33 +431,50 @@ pub(crate) fn stat_full_sw_lanes(
     kind: StatKind,
     scratch: &mut LaneScratch,
 ) -> Vec<StatResult> {
+    let jobs: Vec<LaneJob<'_>> = subjects
+        .iter()
+        .map(|&subject| LaneJob {
+            subject,
+            matrix: None,
+            gap_open,
+            gap_extend,
+        })
+        .collect();
+    stat_full_sw_lane_jobs(query, &jobs, table, query_cbs, kind, scratch)
+}
+
+/// [`stat_full_sw_lanes`] where each subject may carry its own
+/// (composition-adjusted) matrix and gap penalties; each result equals
+/// `stat_full_sw` on that subject with those arguments. `table` is used for
+/// subjects without a matrix.
+pub(crate) fn stat_full_sw_lane_jobs(
+    query: &[Letter],
+    jobs: &[LaneJob<'_>],
+    table: &[i32; 32 * 32],
+    query_cbs: &[i8],
+    kind: StatKind,
+    scratch: &mut LaneScratch,
+) -> Vec<StatResult> {
     match kind {
-        StatKind::None => {
-            lanes_impl::<0>(query, subjects, table, gap_open, gap_extend, query_cbs, scratch)
-        }
-        StatKind::Forward => {
-            lanes_impl::<1>(query, subjects, table, gap_open, gap_extend, query_cbs, scratch)
-        }
-        StatKind::Backward => {
-            lanes_impl::<2>(query, subjects, table, gap_open, gap_extend, query_cbs, scratch)
-        }
+        StatKind::None => lanes_impl::<0>(query, jobs, table, query_cbs, scratch),
+        StatKind::Forward => lanes_impl::<1>(query, jobs, table, query_cbs, scratch),
+        StatKind::Backward => lanes_impl::<2>(query, jobs, table, query_cbs, scratch),
     }
 }
 
 fn lanes_impl<const K: u8>(
     query: &[Letter],
-    subjects: &[&[Letter]],
+    jobs: &[LaneJob<'_>],
     table: &[i32; 32 * 32],
-    gap_open: i32,
-    gap_extend: i32,
     query_cbs: &[i8],
     scratch: &mut LaneScratch,
 ) -> Vec<StatResult> {
     let qlen = query.len();
-    let mut results = vec![StatResult::default(); subjects.len()];
-    if qlen == 0 || subjects.is_empty() {
+    let mut results = vec![StatResult::default(); jobs.len()];
+    if qlen == 0 || jobs.is_empty() {
         return results;
     }
+    let all_standard = jobs.iter().all(|job| job.matrix.is_none());
     let LaneScratch { rows, profile } = scratch;
     rows.clear();
     rows.resize(qlen + 1, Row::default());
@@ -455,11 +491,11 @@ fn lanes_impl<const K: u8>(
     let mut lane_pos = [0usize; LANES];
     let mut best = [0i32; LANES];
     let mut next = 0usize;
-    let mut take_next = |next: &mut usize| -> usize {
-        while *next < subjects.len() && subjects[*next].is_empty() {
+    let take_next = |next: &mut usize| -> usize {
+        while *next < jobs.len() && jobs[*next].subject.is_empty() {
             *next += 1;
         }
-        if *next < subjects.len() {
+        if *next < jobs.len() {
             *next += 1;
             *next - 1
         } else {
@@ -469,26 +505,40 @@ fn lanes_impl<const K: u8>(
     for job in lane_job.iter_mut() {
         *job = take_next(&mut next);
     }
-    let go = I4::splat(gap_open);
-    let ge = I4::splat(gap_extend);
     let zero = I4::splat(0);
     let one = I4::splat(1);
     while lane_job.iter().any(|&j| j != usize::MAX) {
         let mut letter = [i32::MIN; LANES];
+        let mut lane_go = [0i32; LANES];
+        let mut lane_ge = [0i32; LANES];
+        let mut lane_cbs = [-1i32; LANES];
         for l in 0..LANES {
             if lane_job[l] == usize::MAX {
                 for p in profile.iter_mut() {
                     p[l] = IDLE_SCORE;
                 }
             } else {
-                let s = subjects[lane_job[l]][lane_pos[l]];
+                let job = &jobs[lane_job[l]];
+                let s = job.subject[lane_pos[l]];
                 letter[l] = i32::from(s);
+                lane_go[l] = job.gap_open;
+                lane_ge[l] = job.gap_extend;
                 let sl = (s & LETTER_MASK) as usize;
-                for (ql, p) in profile.iter_mut().enumerate() {
-                    p[l] = table[ql * 32 + sl];
+                if let Some(matrix) = job.matrix {
+                    lane_cbs[l] = 0;
+                    for (ql, p) in profile.iter_mut().enumerate() {
+                        p[l] = i32::from(matrix.scores[sl * 32 + ql]);
+                    }
+                } else {
+                    for (ql, p) in profile.iter_mut().enumerate() {
+                        p[l] = table[ql * 32 + sl];
+                    }
                 }
             }
         }
+        let go = I4::load(&lane_go);
+        let ge = I4::load(&lane_ge);
+        let cbs_lanes = I4::load(&lane_cbs);
         let letter = I4::load(&letter);
         let (mut vv, mut va, mut vb) = (zero, zero, zero);
         let (mut lv, mut la, mut lb) = (zero, zero, zero);
@@ -498,7 +548,12 @@ fn lanes_impl<const K: u8>(
         for i in 0..qlen {
             let row = &mut rows[i];
             let prof = I4::load(&profile[qidx[i] as usize & 31]);
-            let mut cv = I4::load(&row.sv).add(prof).add(I4::splat(bias[i]));
+            let row_bias = if all_standard {
+                I4::splat(bias[i])
+            } else {
+                I4::select(cbs_lanes, I4::splat(bias[i]), zero)
+            };
+            let mut cv = I4::load(&row.sv).add(prof).add(row_bias);
             let mut ca = I4::load(&row.sa);
             let mut cb = I4::load(&row.sb);
             let mut hv = I4::load(&row.hv);
@@ -592,7 +647,7 @@ fn lanes_impl<const K: u8>(
                 };
             }
             lane_pos[l] += 1;
-            if lane_pos[l] == subjects[job].len() {
+            if lane_pos[l] == jobs[job].subject.len() {
                 lane_job[l] = take_next(&mut next);
                 lane_pos[l] = 0;
                 best[l] = 0;
@@ -704,6 +759,80 @@ mod lane_tests {
                         m.gap_extend(),
                         bias,
                         None,
+                        kind,
+                        &mut StatScratch::default(),
+                    );
+                    assert_eq!(got, want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lane_kernel_with_target_matrices_matches_scalar_kernel() {
+        let m = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let go = m.gap_open() + m.gap_extend();
+        let mut state = 987_654_321u64;
+        let mut rnd = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let matrices: Vec<TargetMatrix> = (0..3)
+            .map(|_| {
+                TargetMatrix::new((0..1024).map(|_| rnd(17) as i8 - 8).collect(), -8, 8)
+            })
+            .collect();
+        let query: Vec<Letter> = (0..211).map(|_| [0, 17, 4, 9, 13][rnd(5) as usize]).collect();
+        let cbs: Vec<i8> = (0..query.len()).map(|_| rnd(5) as i8 - 2).collect();
+        let subjects: Vec<Vec<Letter>> = (0..23)
+            .map(|k| {
+                let len = if k == 7 { 0 } else { 1 + rnd(250) as usize };
+                (0..len).map(|_| [0, 17, 4, 9, 13, 2][rnd(6) as usize]).collect()
+            })
+            .collect();
+        let jobs: Vec<LaneJob<'_>> = subjects
+            .iter()
+            .enumerate()
+            .map(|(k, subject)| {
+                let pick = rnd(5) as usize;
+                let scale = 1 + rnd(2) as i32;
+                if pick < 3 {
+                    LaneJob {
+                        subject,
+                        matrix: Some(&matrices[pick]),
+                        gap_open: go * scale,
+                        gap_extend: m.gap_extend() * scale,
+                    }
+                } else {
+                    let _ = k;
+                    LaneJob {
+                        subject,
+                        matrix: None,
+                        gap_open: go,
+                        gap_extend: m.gap_extend(),
+                    }
+                }
+            })
+            .collect();
+        for kind in [StatKind::None, StatKind::Forward, StatKind::Backward] {
+            for bias in [&[][..], &cbs[..]] {
+                let got = stat_full_sw_lane_jobs(
+                    &query,
+                    &jobs,
+                    m.matrix32(),
+                    bias,
+                    kind,
+                    &mut LaneScratch::default(),
+                );
+                for (job, got) in jobs.iter().zip(got) {
+                    let want = stat_full_sw(
+                        &query,
+                        job.subject,
+                        m.matrix32(),
+                        job.gap_open,
+                        job.gap_extend,
+                        bias,
+                        job.matrix,
                         kind,
                         &mut StatScratch::default(),
                     );

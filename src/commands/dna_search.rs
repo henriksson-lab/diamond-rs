@@ -406,7 +406,7 @@ impl DoubleIndexedBackend for DnaBackend<'_> {
                 references.seek_oid(query_oid_end);
             }
             ReferenceChunk {
-                records: queries.clone(),
+                records: crate::data::fasta::ByteRecordBlock::from_records(queries),
                 oids: query_oids.clone(),
             }
         } else {
@@ -427,10 +427,8 @@ impl DoubleIndexedBackend for DnaBackend<'_> {
         round_state: &mut DnaRound,
         reference: ReferenceChunk,
     ) -> io::Result<ReferenceFlow> {
-        let ReferenceChunk {
-            mut records,
-            mut oids,
-        } = reference;
+        let ReferenceChunk { records, mut oids } = reference;
+        let mut records = records.to_records();
         let config = self.config;
         let options = self.options;
         let search_setup = &self.setup;

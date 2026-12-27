@@ -263,6 +263,121 @@ unsafe fn blend_neon(a: NeonVector, b: NeonVector, mask: neon::uint16x8_t) -> Ne
     neon::vbslq_s16(mask, b, a)
 }
 
+/// Row window shared by every lane of one batch.
+///
+/// Lane `l` is valid at 1-based query row `i` of subject column `j` when
+/// `i - 1` lies in `[d_end_l - band + j, d_end_l + j)` (and `j` is inside its
+/// subject). Upstream `Banded3FrameSwipeMatrix` stores only the band rows of
+/// each column; here the union of the lane windows is stored in a buffer
+/// whose row 0 is `base(j) = min_d - band + j - 1`, so the cost per column is
+/// O(band + d_end spread) instead of O(query length). Rows of the union that
+/// are outside a given lane's window are masked exactly as before (H = 0,
+/// E = NEG), so scores and end points are unchanged.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+struct BatchBand {
+    min_d: isize,
+    max_d: isize,
+    band: isize,
+    /// Rows per column buffer.
+    rows: usize,
+    /// Per-lane valid relative-row range `[klo, khi]` (row index minus `base(j)`).
+    klo: [isize; 16],
+    khi: [isize; 16],
+    /// `klo`/`khi` narrowed to i16 when `rows` fits; unused lanes are empty.
+    klo16: [i16; 16],
+    khi16: [i16; 16],
+    narrow: bool,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl BatchBand {
+    fn new(targets: &[DpTarget]) -> Self {
+        let band = targets.iter().map(DpTarget::band).max().unwrap_or(0).max(0) as isize;
+        let min_d = targets.iter().map(|t| t.d_end).min().unwrap_or(0) as isize;
+        let max_d = targets.iter().map(|t| t.d_end).max().unwrap_or(0) as isize;
+        let rows = (max_d - min_d + band + 3) as usize;
+        let narrow = rows <= i16::MAX as usize;
+        let mut out = Self {
+            min_d,
+            max_d,
+            band,
+            rows,
+            klo: [isize::MAX; 16],
+            khi: [isize::MIN; 16],
+            klo16: [i16::MAX; 16],
+            khi16: [i16::MIN; 16],
+            narrow,
+        };
+        for (lane, target) in targets.iter().enumerate() {
+            let klo = target.d_end as isize - min_d + 2;
+            let khi = klo + band - 1;
+            out.klo[lane] = klo;
+            out.khi[lane] = khi;
+            if narrow {
+                out.klo16[lane] = klo as i16;
+                // An empty band (khi < klo) stays empty after narrowing.
+                out.khi16[lane] = khi.max(i16::MIN as isize) as i16;
+            }
+        }
+        out
+    }
+
+    /// `(base, first row, last row)` of column `j` (rows are 1-based query
+    /// positions; the window may be empty).
+    #[inline]
+    fn window(&self, j: isize, qlen: isize) -> (isize, isize, isize) {
+        let base = self.min_d - self.band + j - 1;
+        (base, (base + 2).max(1), (self.max_d + j).min(qlen))
+    }
+
+    /// Rows outside the computed window that the next column may read:
+    /// they must hold the out-of-band values (H = 0, E = NEG).
+    #[inline]
+    fn boundary_rows(&self, base: isize, i_lo: isize, i_hi: isize, qlen: isize) -> impl Iterator<Item = usize> {
+        let rows = self.rows as isize;
+        [i_lo - 2, i_lo - 1, i_hi + 1]
+            .into_iter()
+            .filter(move |&r| r >= 0 && r <= qlen && r - base >= 0 && r - base < rows)
+            .map(move |r| (r - base) as usize)
+    }
+
+    /// Scalar validity of relative row `k` (used when `rows` exceeds i16).
+    #[inline]
+    fn row_validity(&self, k: isize, column_active: &[bool; 16], out: &mut [i16; 16]) {
+        for lane in 0..16 {
+            out[lane] = if column_active[lane] && k >= self.klo[lane] && k <= self.khi[lane] {
+                -1
+            } else {
+                0
+            };
+        }
+    }
+}
+
+/// Per-column substitution profile: `profile[q][lane]` is the score of query
+/// letter `q` against the lane's subject letter at this column.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn column_profile(
+    targets: &[DpTarget],
+    subject_pos: usize,
+    matrix: &[i16; 32 * 32],
+    profile: &mut [[i16; 16]; 32],
+    column_active: &mut [bool; 16],
+) {
+    for (lane, target) in targets.iter().enumerate() {
+        if subject_pos < target.seq.len() {
+            column_active[lane] = true;
+            let s = (target.seq[subject_pos] & LETTER_MASK) as usize;
+            for (q, row) in profile.iter_mut().enumerate() {
+                row[lane] = matrix[q * 32 + s];
+            }
+        } else {
+            column_active[lane] = false;
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn score_batch_neon_impl(
@@ -275,21 +390,26 @@ unsafe fn score_batch_neon_impl(
     scratch: &mut Scratch,
 ) -> BatchScores {
     const NEG: i16 = -16_384;
-    let qlen = query[0].len();
-    let shared_band = targets.iter().map(DpTarget::band).max().unwrap_or(0);
-    let cells = (qlen + 1) * 3;
+    let qlen = query[0].len() as isize;
+    let frame_len = [query[0].len() as isize, query[1].len() as isize, query[2].len() as isize];
+    let layout = BatchBand::new(targets);
+    let cells = layout.rows * 3;
     let zero = neon::vdupq_n_s16(0);
     let neg = neon::vdupq_n_s16(NEG);
+    // The initial previous column is the virtual column -1: all out of band.
+    scratch.prev_h_neon.clear();
     scratch.prev_h_neon.resize(cells, zero);
-    scratch.curr_h_neon.resize(cells, zero);
+    scratch.prev_e_neon.clear();
     scratch.prev_e_neon.resize(cells, neg);
+    scratch.curr_h_neon.resize(cells, zero);
     scratch.curr_e_neon.resize(cells, neg);
-    scratch.prev_h_neon.fill(zero);
-    scratch.prev_e_neon.fill(neg);
     let go = neon::vdupq_n_s16(gap_open);
     let ge = neon::vdupq_n_s16(gap_extend);
     let fs = neon::vdupq_n_s16(frame_shift);
     let max_i16 = neon::vdupq_n_s16(i16::MAX);
+    let no_lanes = neon::vdupq_n_u16(0);
+    let klo = neon::vld1q_s16(layout.klo16.as_ptr());
+    let khi = neon::vld1q_s16(layout.khi16.as_ptr());
     let mut best = zero;
     let mut overflow = neon::vdupq_n_u16(0);
     let mut result = BatchScores {
@@ -297,78 +417,112 @@ unsafe fn score_batch_neon_impl(
         ..Default::default()
     };
     let max_subject_len = targets.iter().map(|t| t.seq.len()).max().unwrap_or(0);
+    let mut profile_scalar = [[0i16; 16]; 32];
+    let mut profile = [zero; 32];
+    let mut column_active = [false; 16];
+    let mut active_mask = [0i16; 16];
+    let mut validity = [0i16; 16];
 
     for subject_pos in 0..max_subject_len {
-        scratch.curr_h_neon.fill(zero);
-        scratch.curr_e_neon.fill(neg);
-        let mut vgap = [neg; 3];
-        for i in 1..=qlen {
-            for frame in 0..3 {
-                let cell = i * 3 + frame;
-                let mut substitutions = [0i16; 8];
-                let mut validity = [0i16; 8];
-                for lane in 0..targets.len() {
-                    let target = &targets[lane];
-                    let qpos = i as i32 - 1;
-                    let target_pos = subject_pos as i32;
-                    if subject_pos < target.seq.len()
-                        && i <= query[frame].len()
-                        && qpos >= target.d_end - shared_band + target_pos
-                        && qpos < target.d_end + target_pos
-                    {
-                        validity[lane] = -1;
-                        let q = (query[frame][i - 1] & LETTER_MASK) as usize;
-                        let s = (target.seq[subject_pos] & LETTER_MASK) as usize;
-                        substitutions[lane] = matrix[q * 32 + s];
-                    }
+        let (base, i_lo, i_hi) = layout.window(subject_pos as isize, qlen);
+        {
+            let ch = scratch.curr_h_neon.as_mut_ptr();
+            let ce = scratch.curr_e_neon.as_mut_ptr();
+            for k in layout.boundary_rows(base, i_lo, i_hi, qlen) {
+                for frame in 0..3 {
+                    *ch.add(k * 3 + frame) = zero;
+                    *ce.add(k * 3 + frame) = neg;
                 }
-                let valid = neon::vreinterpretq_u16_s16(neon::vld1q_s16(validity.as_ptr()));
-                let subst = neon::vld1q_s16(substitutions.as_ptr());
-                let diag = scratch.prev_h_neon[(i - 1) * 3 + frame];
-                let fwd = if frame == 0 {
-                    if i >= 2 {
-                        scratch.prev_h_neon[(i - 2) * 3 + 2]
+            }
+        }
+        if i_lo <= i_hi {
+            column_profile(
+                targets,
+                subject_pos,
+                matrix,
+                &mut profile_scalar,
+                &mut column_active,
+            );
+            for (q, row) in profile_scalar.iter().enumerate() {
+                profile[q] = neon::vld1q_s16(row.as_ptr());
+            }
+            for lane in 0..8 {
+                active_mask[lane] = if column_active[lane] { -1 } else { 0 };
+            }
+            let active = neon::vreinterpretq_u16_s16(neon::vld1q_s16(active_mask.as_ptr()));
+            let ph = scratch.prev_h_neon.as_ptr();
+            let pe = scratch.prev_e_neon.as_ptr();
+            let ch = scratch.curr_h_neon.as_mut_ptr();
+            let ce = scratch.curr_e_neon.as_mut_ptr();
+            let mut vgap = [neg; 3];
+            for i in i_lo..=i_hi {
+                let k = (i - base) as usize;
+                let row_valid = if layout.narrow {
+                    let vk = neon::vdupq_n_s16(k as i16);
+                    neon::vandq_u16(
+                        neon::vandq_u16(neon::vcgeq_s16(vk, klo), neon::vcleq_s16(vk, khi)),
+                        active,
+                    )
+                } else {
+                    layout.row_validity(k as isize, &column_active, &mut validity);
+                    neon::vreinterpretq_u16_s16(neon::vld1q_s16(validity.as_ptr()))
+                };
+                let iu = i as usize;
+                for frame in 0..3 {
+                    let cell = k * 3 + frame;
+                    let (valid, subst) = if i <= frame_len[frame] {
+                        let q = (*query[frame].get_unchecked(iu - 1) & LETTER_MASK) as usize;
+                        (row_valid, profile[q])
                     } else {
-                        zero
-                    }
-                } else {
-                    scratch.prev_h_neon[(i - 1) * 3 + frame - 1]
-                };
-                let rev = if frame == 2 {
-                    scratch.prev_h_neon[i * 3]
-                } else {
-                    scratch.prev_h_neon[(i - 1) * 3 + frame + 1]
-                };
-                let mut current = neon::vqaddq_s16(diag, subst);
-                let shifted = neon::vqsubq_s16(subst, fs);
-                current = neon::vmaxq_s16(current, neon::vqaddq_s16(fwd, shifted));
-                current = neon::vmaxq_s16(current, neon::vqaddq_s16(rev, shifted));
-                current = neon::vmaxq_s16(current, scratch.prev_e_neon[cell]);
-                current = neon::vmaxq_s16(current, vgap[frame]);
-                current = neon::vmaxq_s16(current, zero);
-                current = blend_neon(zero, current, valid);
-                let mut hgap = neon::vqsubq_s16(scratch.prev_e_neon[cell], ge);
-                let mut next_vgap = neon::vqsubq_s16(vgap[frame], ge);
-                let opened = neon::vqsubq_s16(current, go);
-                hgap = neon::vmaxq_s16(hgap, opened);
-                next_vgap = neon::vmaxq_s16(next_vgap, opened);
-                scratch.curr_e_neon[cell] = blend_neon(neg, hgap, valid);
-                vgap[frame] = blend_neon(neg, next_vgap, valid);
-                scratch.curr_h_neon[cell] = current;
-                let improves = neon::vcgtq_s16(current, best);
-                let mut improved_lanes = [0u16; 8];
-                neon::vst1q_u16(improved_lanes.as_mut_ptr(), improves);
-                if improved_lanes.iter().any(|&lane| lane != 0) {
-                    for lane in 0..targets.len() {
-                        if improved_lanes[lane] != 0 {
-                            result.lanes[lane].query_end = i as i32;
-                            result.lanes[lane].subject_end = subject_pos as i32 + 1;
-                            result.lanes[lane].frame_end = frame;
+                        (no_lanes, zero)
+                    };
+                    let diag = *ph.add(k * 3 + frame);
+                    let fwd = if frame == 0 {
+                        if iu >= 2 {
+                            *ph.add((k - 1) * 3 + 2)
+                        } else {
+                            zero
                         }
+                    } else {
+                        *ph.add(k * 3 + frame - 1)
+                    };
+                    let rev = if frame == 2 {
+                        *ph.add((k + 1) * 3)
+                    } else {
+                        *ph.add(k * 3 + frame + 1)
+                    };
+                    let prev_e = *pe.add((k + 1) * 3 + frame);
+                    let mut current = neon::vqaddq_s16(diag, subst);
+                    let shifted = neon::vqsubq_s16(subst, fs);
+                    current = neon::vmaxq_s16(current, neon::vqaddq_s16(fwd, shifted));
+                    current = neon::vmaxq_s16(current, neon::vqaddq_s16(rev, shifted));
+                    current = neon::vmaxq_s16(current, prev_e);
+                    current = neon::vmaxq_s16(current, vgap[frame]);
+                    current = neon::vmaxq_s16(current, zero);
+                    current = blend_neon(zero, current, valid);
+                    let mut hgap = neon::vqsubq_s16(prev_e, ge);
+                    let mut next_vgap = neon::vqsubq_s16(vgap[frame], ge);
+                    let opened = neon::vqsubq_s16(current, go);
+                    hgap = neon::vmaxq_s16(hgap, opened);
+                    next_vgap = neon::vmaxq_s16(next_vgap, opened);
+                    *ce.add(cell) = blend_neon(neg, hgap, valid);
+                    vgap[frame] = blend_neon(neg, next_vgap, valid);
+                    *ch.add(cell) = current;
+                    let improves = neon::vcgtq_s16(current, best);
+                    if neon::vmaxvq_u16(improves) != 0 {
+                        let mut improved_lanes = [0u16; 8];
+                        neon::vst1q_u16(improved_lanes.as_mut_ptr(), improves);
+                        for lane in 0..targets.len() {
+                            if improved_lanes[lane] != 0 {
+                                result.lanes[lane].query_end = i as i32;
+                                result.lanes[lane].subject_end = subject_pos as i32 + 1;
+                                result.lanes[lane].frame_end = frame;
+                            }
+                        }
+                        best = neon::vmaxq_s16(best, current);
                     }
-                    best = neon::vmaxq_s16(best, current);
+                    overflow = neon::vorrq_u16(overflow, neon::vceqq_s16(current, max_i16));
                 }
-                overflow = neon::vorrq_u16(overflow, neon::vceqq_s16(current, max_i16));
             }
         }
         std::mem::swap(&mut scratch.prev_h_neon, &mut scratch.curr_h_neon);
@@ -408,21 +562,26 @@ unsafe fn score_batch_sse2_impl(
     scratch: &mut Scratch,
 ) -> BatchScores {
     const NEG: i16 = -16_384;
-    let qlen = query[0].len();
-    let shared_band = targets.iter().map(DpTarget::band).max().unwrap_or(0);
-    let cells = (qlen + 1) * 3;
+    const LANES: usize = 8;
+    let qlen = query[0].len() as isize;
+    let frame_len = [query[0].len() as isize, query[1].len() as isize, query[2].len() as isize];
+    let layout = BatchBand::new(targets);
+    let cells = layout.rows * 3;
     let zero = arch::_mm_setzero_si128();
     let neg = arch::_mm_set1_epi16(NEG);
+    // The initial previous column is the virtual column -1: all out of band.
+    scratch.prev_h128.clear();
     scratch.prev_h128.resize(cells, zero);
-    scratch.curr_h128.resize(cells, zero);
+    scratch.prev_e128.clear();
     scratch.prev_e128.resize(cells, neg);
+    scratch.curr_h128.resize(cells, zero);
     scratch.curr_e128.resize(cells, neg);
-    scratch.prev_h128.fill(zero);
-    scratch.prev_e128.fill(neg);
     let go = arch::_mm_set1_epi16(gap_open);
     let ge = arch::_mm_set1_epi16(gap_extend);
     let fs = arch::_mm_set1_epi16(frame_shift);
     let max_i16 = arch::_mm_set1_epi16(i16::MAX);
+    let klo = arch::_mm_loadu_si128(layout.klo16.as_ptr().cast());
+    let khi = arch::_mm_loadu_si128(layout.khi16.as_ptr().cast());
     let mut best = zero;
     let mut overflow = zero;
     let mut result = BatchScores {
@@ -430,85 +589,117 @@ unsafe fn score_batch_sse2_impl(
         ..Default::default()
     };
     let max_subject_len = targets.iter().map(|t| t.seq.len()).max().unwrap_or(0);
+    let mut profile_scalar = [[0i16; 16]; 32];
+    let mut profile = [zero; 32];
+    let mut column_active = [false; 16];
+    let mut active_mask = [0i16; 16];
+    let mut validity = [0i16; 16];
 
     for subject_pos in 0..max_subject_len {
-        scratch.curr_h128.fill(zero);
-        scratch.curr_e128.fill(neg);
-        let mut vgap = [neg; 3];
-        for i in 1..=qlen {
-            for frame in 0..3 {
-                let cell = i * 3 + frame;
-                let mut substitutions = [0i16; 8];
-                let mut validity = [0i16; 8];
-                for lane in 0..targets.len() {
-                    let target = &targets[lane];
-                    let qpos = i as i32 - 1;
-                    let target_pos = subject_pos as i32;
-                    if subject_pos < target.seq.len()
-                        && i <= query[frame].len()
-                        && qpos >= target.d_end - shared_band + target_pos
-                        && qpos < target.d_end + target_pos
-                    {
-                        validity[lane] = -1;
-                        let q = (query[frame][i - 1] & LETTER_MASK) as usize;
-                        let s = (target.seq[subject_pos] & LETTER_MASK) as usize;
-                        substitutions[lane] = matrix[q * 32 + s];
-                    }
+        let (base, i_lo, i_hi) = layout.window(subject_pos as isize, qlen);
+        {
+            let ch = scratch.curr_h128.as_mut_ptr();
+            let ce = scratch.curr_e128.as_mut_ptr();
+            for k in layout.boundary_rows(base, i_lo, i_hi, qlen) {
+                for frame in 0..3 {
+                    *ch.add(k * 3 + frame) = zero;
+                    *ce.add(k * 3 + frame) = neg;
                 }
-                let valid = arch::_mm_loadu_si128(validity.as_ptr().cast());
-                let subst = arch::_mm_loadu_si128(substitutions.as_ptr().cast());
-                let diag = scratch.prev_h128[(i - 1) * 3 + frame];
-                let fwd = if frame == 0 {
-                    if i >= 2 {
-                        scratch.prev_h128[(i - 2) * 3 + 2]
+            }
+        }
+        if i_lo <= i_hi {
+            column_profile(
+                targets,
+                subject_pos,
+                matrix,
+                &mut profile_scalar,
+                &mut column_active,
+            );
+            for (q, row) in profile_scalar.iter().enumerate() {
+                profile[q] = arch::_mm_loadu_si128(row.as_ptr().cast());
+            }
+            for lane in 0..LANES {
+                active_mask[lane] = if column_active[lane] { -1 } else { 0 };
+            }
+            let active = arch::_mm_loadu_si128(active_mask.as_ptr().cast());
+            let ph = scratch.prev_h128.as_ptr();
+            let pe = scratch.prev_e128.as_ptr();
+            let ch = scratch.curr_h128.as_mut_ptr();
+            let ce = scratch.curr_e128.as_mut_ptr();
+            let mut vgap = [neg; 3];
+            for i in i_lo..=i_hi {
+                let k = (i - base) as usize;
+                let row_valid = if layout.narrow {
+                    let vk = arch::_mm_set1_epi16(k as i16);
+                    arch::_mm_andnot_si128(arch::_mm_or_si128(arch::_mm_cmpgt_epi16(klo, vk), arch::_mm_cmpgt_epi16(vk, khi)), active)
+                } else {
+                    layout.row_validity(k as isize, &column_active, &mut validity);
+                    arch::_mm_loadu_si128(validity.as_ptr().cast())
+                };
+                let iu = i as usize;
+                for frame in 0..3 {
+                    let cell = k * 3 + frame;
+                    let (valid, subst) = if i <= frame_len[frame] {
+                        let q = (*query[frame].get_unchecked(iu - 1) & LETTER_MASK) as usize;
+                        (row_valid, profile[q])
                     } else {
-                        zero
-                    }
-                } else {
-                    scratch.prev_h128[(i - 1) * 3 + frame - 1]
-                };
-                let rev = if frame == 2 {
-                    scratch.prev_h128[i * 3]
-                } else {
-                    scratch.prev_h128[(i - 1) * 3 + frame + 1]
-                };
-                let mut current = arch::_mm_adds_epi16(diag, subst);
-                let shifted = arch::_mm_subs_epi16(subst, fs);
-                current = arch::_mm_max_epi16(current, arch::_mm_adds_epi16(fwd, shifted));
-                current = arch::_mm_max_epi16(current, arch::_mm_adds_epi16(rev, shifted));
-                current = arch::_mm_max_epi16(current, scratch.prev_e128[cell]);
-                current = arch::_mm_max_epi16(current, vgap[frame]);
-                current = arch::_mm_max_epi16(current, zero);
-                current = blend128(zero, current, valid);
-                let mut hgap = arch::_mm_subs_epi16(scratch.prev_e128[cell], ge);
-                let mut next_vgap = arch::_mm_subs_epi16(vgap[frame], ge);
-                let opened = arch::_mm_subs_epi16(current, go);
-                hgap = arch::_mm_max_epi16(hgap, opened);
-                next_vgap = arch::_mm_max_epi16(next_vgap, opened);
-                scratch.curr_e128[cell] = blend128(neg, hgap, valid);
-                vgap[frame] = blend128(neg, next_vgap, valid);
-                scratch.curr_h128[cell] = current;
-                let improves = arch::_mm_cmpgt_epi16(current, best);
-                if arch::_mm_movemask_epi8(improves) != 0 {
-                    let mut improved_lanes = [0i16; 8];
-                    arch::_mm_storeu_si128(improved_lanes.as_mut_ptr().cast(), improves);
-                    for lane in 0..targets.len() {
-                        if improved_lanes[lane] != 0 {
-                            result.lanes[lane].query_end = i as i32;
-                            result.lanes[lane].subject_end = subject_pos as i32 + 1;
-                            result.lanes[lane].frame_end = frame;
+                        (zero, zero)
+                    };
+                    let diag = *ph.add(k * 3 + frame);
+                    let fwd = if frame == 0 {
+                        if iu >= 2 {
+                            *ph.add((k - 1) * 3 + 2)
+                        } else {
+                            zero
                         }
+                    } else {
+                        *ph.add(k * 3 + frame - 1)
+                    };
+                    let rev = if frame == 2 {
+                        *ph.add((k + 1) * 3)
+                    } else {
+                        *ph.add(k * 3 + frame + 1)
+                    };
+                    let prev_e = *pe.add((k + 1) * 3 + frame);
+                    let mut current = arch::_mm_adds_epi16(diag, subst);
+                    let shifted = arch::_mm_subs_epi16(subst, fs);
+                    current = arch::_mm_max_epi16(current, arch::_mm_adds_epi16(fwd, shifted));
+                    current = arch::_mm_max_epi16(current, arch::_mm_adds_epi16(rev, shifted));
+                    current = arch::_mm_max_epi16(current, prev_e);
+                    current = arch::_mm_max_epi16(current, vgap[frame]);
+                    current = arch::_mm_max_epi16(current, zero);
+                    current = blend128(zero, current, valid);
+                    let mut hgap = arch::_mm_subs_epi16(prev_e, ge);
+                    let mut next_vgap = arch::_mm_subs_epi16(vgap[frame], ge);
+                    let opened = arch::_mm_subs_epi16(current, go);
+                    hgap = arch::_mm_max_epi16(hgap, opened);
+                    next_vgap = arch::_mm_max_epi16(next_vgap, opened);
+                    *ce.add(cell) = blend128(neg, hgap, valid);
+                    vgap[frame] = blend128(neg, next_vgap, valid);
+                    *ch.add(cell) = current;
+                    let improves = arch::_mm_cmpgt_epi16(current, best);
+                    if arch::_mm_movemask_epi8(improves) != 0 {
+                        let mut improved_lanes = [0i16; LANES];
+                        arch::_mm_storeu_si128(improved_lanes.as_mut_ptr().cast(), improves);
+                        for lane in 0..targets.len() {
+                            if improved_lanes[lane] != 0 {
+                                result.lanes[lane].query_end = i as i32;
+                                result.lanes[lane].subject_end = subject_pos as i32 + 1;
+                                result.lanes[lane].frame_end = frame;
+                            }
+                        }
+                        best = arch::_mm_max_epi16(best, current);
                     }
-                    best = arch::_mm_max_epi16(best, current);
+                    overflow = arch::_mm_or_si128(overflow, arch::_mm_cmpeq_epi16(current, max_i16));
                 }
-                overflow = arch::_mm_or_si128(overflow, arch::_mm_cmpeq_epi16(current, max_i16));
             }
         }
         std::mem::swap(&mut scratch.prev_h128, &mut scratch.curr_h128);
         std::mem::swap(&mut scratch.prev_e128, &mut scratch.curr_e128);
     }
-    let mut best_lanes = [0i16; 8];
-    let mut overflow_lanes = [0i16; 8];
+
+    let mut best_lanes = [0i16; LANES];
+    let mut overflow_lanes = [0i16; LANES];
     arch::_mm_storeu_si128(best_lanes.as_mut_ptr().cast(), best);
     arch::_mm_storeu_si128(overflow_lanes.as_mut_ptr().cast(), overflow);
     for lane in 0..targets.len() {
@@ -532,22 +723,26 @@ unsafe fn score_batch_avx2_impl(
     scratch: &mut Scratch,
 ) -> BatchScores {
     const NEG: i16 = -16_384;
-    let qlen = query[0].len();
-    let shared_band = targets.iter().map(DpTarget::band).max().unwrap_or(0);
-    let cells = (qlen + 1) * 3;
+    const LANES: usize = 16;
+    let qlen = query[0].len() as isize;
+    let frame_len = [query[0].len() as isize, query[1].len() as isize, query[2].len() as isize];
+    let layout = BatchBand::new(targets);
+    let cells = layout.rows * 3;
     let zero = arch::_mm256_setzero_si256();
     let neg = arch::_mm256_set1_epi16(NEG);
+    // The initial previous column is the virtual column -1: all out of band.
+    scratch.prev_h256.clear();
     scratch.prev_h256.resize(cells, zero);
-    scratch.curr_h256.resize(cells, zero);
+    scratch.prev_e256.clear();
     scratch.prev_e256.resize(cells, neg);
+    scratch.curr_h256.resize(cells, zero);
     scratch.curr_e256.resize(cells, neg);
-    scratch.prev_h256.fill(zero);
-    scratch.prev_e256.fill(neg);
-
     let go = arch::_mm256_set1_epi16(gap_open);
     let ge = arch::_mm256_set1_epi16(gap_extend);
     let fs = arch::_mm256_set1_epi16(frame_shift);
     let max_i16 = arch::_mm256_set1_epi16(i16::MAX);
+    let klo = arch::_mm256_loadu_si256(layout.klo16.as_ptr().cast());
+    let khi = arch::_mm256_loadu_si256(layout.khi16.as_ptr().cast());
     let mut best = zero;
     let mut overflow = zero;
     let mut result = BatchScores {
@@ -555,94 +750,117 @@ unsafe fn score_batch_avx2_impl(
         ..Default::default()
     };
     let max_subject_len = targets.iter().map(|t| t.seq.len()).max().unwrap_or(0);
+    let mut profile_scalar = [[0i16; 16]; 32];
+    let mut profile = [zero; 32];
+    let mut column_active = [false; 16];
+    let mut active_mask = [0i16; 16];
+    let mut validity = [0i16; 16];
 
     for subject_pos in 0..max_subject_len {
-        scratch.curr_h256.fill(zero);
-        scratch.curr_e256.fill(neg);
-        let mut vgap = [neg; 3];
-
-        for i in 1..=qlen {
-            for frame in 0..3 {
-                let cell = i * 3 + frame;
-                let mut substitutions = [0i16; 16];
-                let mut validity = [0i16; 16];
-                for lane in 0..targets.len() {
-                    let target = &targets[lane];
-                    let qpos = i as i32 - 1;
-                    let target_pos = subject_pos as i32;
-                    let valid = subject_pos < target.seq.len()
-                        && i <= query[frame].len()
-                        && qpos >= target.d_end - shared_band + target_pos
-                        && qpos < target.d_end + target_pos;
-                    if valid {
-                        validity[lane] = -1;
-                        let q = (query[frame][i - 1] & LETTER_MASK) as usize;
-                        let s = (target.seq[subject_pos] & LETTER_MASK) as usize;
-                        substitutions[lane] = matrix[q * 32 + s];
-                    }
+        let (base, i_lo, i_hi) = layout.window(subject_pos as isize, qlen);
+        {
+            let ch = scratch.curr_h256.as_mut_ptr();
+            let ce = scratch.curr_e256.as_mut_ptr();
+            for k in layout.boundary_rows(base, i_lo, i_hi, qlen) {
+                for frame in 0..3 {
+                    *ch.add(k * 3 + frame) = zero;
+                    *ce.add(k * 3 + frame) = neg;
                 }
-                let valid = arch::_mm256_loadu_si256(validity.as_ptr().cast());
-                let subst = arch::_mm256_loadu_si256(substitutions.as_ptr().cast());
-
-                let diag = scratch.prev_h256[(i - 1) * 3 + frame];
-                let fwd = if frame == 0 {
-                    if i >= 2 {
-                        scratch.prev_h256[(i - 2) * 3 + 2]
+            }
+        }
+        if i_lo <= i_hi {
+            column_profile(
+                targets,
+                subject_pos,
+                matrix,
+                &mut profile_scalar,
+                &mut column_active,
+            );
+            for (q, row) in profile_scalar.iter().enumerate() {
+                profile[q] = arch::_mm256_loadu_si256(row.as_ptr().cast());
+            }
+            for lane in 0..LANES {
+                active_mask[lane] = if column_active[lane] { -1 } else { 0 };
+            }
+            let active = arch::_mm256_loadu_si256(active_mask.as_ptr().cast());
+            let ph = scratch.prev_h256.as_ptr();
+            let pe = scratch.prev_e256.as_ptr();
+            let ch = scratch.curr_h256.as_mut_ptr();
+            let ce = scratch.curr_e256.as_mut_ptr();
+            let mut vgap = [neg; 3];
+            for i in i_lo..=i_hi {
+                let k = (i - base) as usize;
+                let row_valid = if layout.narrow {
+                    let vk = arch::_mm256_set1_epi16(k as i16);
+                    arch::_mm256_andnot_si256(arch::_mm256_or_si256(arch::_mm256_cmpgt_epi16(klo, vk), arch::_mm256_cmpgt_epi16(vk, khi)), active)
+                } else {
+                    layout.row_validity(k as isize, &column_active, &mut validity);
+                    arch::_mm256_loadu_si256(validity.as_ptr().cast())
+                };
+                let iu = i as usize;
+                for frame in 0..3 {
+                    let cell = k * 3 + frame;
+                    let (valid, subst) = if i <= frame_len[frame] {
+                        let q = (*query[frame].get_unchecked(iu - 1) & LETTER_MASK) as usize;
+                        (row_valid, profile[q])
                     } else {
-                        zero
-                    }
-                } else {
-                    scratch.prev_h256[(i - 1) * 3 + frame - 1]
-                };
-                let rev = if frame == 2 {
-                    scratch.prev_h256[i * 3]
-                } else {
-                    scratch.prev_h256[(i - 1) * 3 + frame + 1]
-                };
-
-                let mut current = arch::_mm256_adds_epi16(diag, subst);
-                let shift_score = arch::_mm256_subs_epi16(subst, fs);
-                current =
-                    arch::_mm256_max_epi16(current, arch::_mm256_adds_epi16(fwd, shift_score));
-                current =
-                    arch::_mm256_max_epi16(current, arch::_mm256_adds_epi16(rev, shift_score));
-                current = arch::_mm256_max_epi16(current, scratch.prev_e256[cell]);
-                current = arch::_mm256_max_epi16(current, vgap[frame]);
-                current = arch::_mm256_max_epi16(current, zero);
-                current = arch::_mm256_blendv_epi8(zero, current, valid);
-
-                let mut hgap = arch::_mm256_subs_epi16(scratch.prev_e256[cell], ge);
-                let mut next_vgap = arch::_mm256_subs_epi16(vgap[frame], ge);
-                let opened = arch::_mm256_subs_epi16(current, go);
-                hgap = arch::_mm256_max_epi16(hgap, opened);
-                next_vgap = arch::_mm256_max_epi16(next_vgap, opened);
-                scratch.curr_e256[cell] = arch::_mm256_blendv_epi8(neg, hgap, valid);
-                vgap[frame] = arch::_mm256_blendv_epi8(neg, next_vgap, valid);
-                scratch.curr_h256[cell] = current;
-
-                let improves = arch::_mm256_cmpgt_epi16(current, best);
-                if arch::_mm256_movemask_epi8(improves) != 0 {
-                    let mut improved_lanes = [0i16; 16];
-                    arch::_mm256_storeu_si256(improved_lanes.as_mut_ptr().cast(), improves);
-                    for lane in 0..targets.len() {
-                        if improved_lanes[lane] != 0 {
-                            result.lanes[lane].query_end = i as i32;
-                            result.lanes[lane].subject_end = subject_pos as i32 + 1;
-                            result.lanes[lane].frame_end = frame;
+                        (zero, zero)
+                    };
+                    let diag = *ph.add(k * 3 + frame);
+                    let fwd = if frame == 0 {
+                        if iu >= 2 {
+                            *ph.add((k - 1) * 3 + 2)
+                        } else {
+                            zero
                         }
+                    } else {
+                        *ph.add(k * 3 + frame - 1)
+                    };
+                    let rev = if frame == 2 {
+                        *ph.add((k + 1) * 3)
+                    } else {
+                        *ph.add(k * 3 + frame + 1)
+                    };
+                    let prev_e = *pe.add((k + 1) * 3 + frame);
+                    let mut current = arch::_mm256_adds_epi16(diag, subst);
+                    let shifted = arch::_mm256_subs_epi16(subst, fs);
+                    current = arch::_mm256_max_epi16(current, arch::_mm256_adds_epi16(fwd, shifted));
+                    current = arch::_mm256_max_epi16(current, arch::_mm256_adds_epi16(rev, shifted));
+                    current = arch::_mm256_max_epi16(current, prev_e);
+                    current = arch::_mm256_max_epi16(current, vgap[frame]);
+                    current = arch::_mm256_max_epi16(current, zero);
+                    current = arch::_mm256_blendv_epi8(zero, current, valid);
+                    let mut hgap = arch::_mm256_subs_epi16(prev_e, ge);
+                    let mut next_vgap = arch::_mm256_subs_epi16(vgap[frame], ge);
+                    let opened = arch::_mm256_subs_epi16(current, go);
+                    hgap = arch::_mm256_max_epi16(hgap, opened);
+                    next_vgap = arch::_mm256_max_epi16(next_vgap, opened);
+                    *ce.add(cell) = arch::_mm256_blendv_epi8(neg, hgap, valid);
+                    vgap[frame] = arch::_mm256_blendv_epi8(neg, next_vgap, valid);
+                    *ch.add(cell) = current;
+                    let improves = arch::_mm256_cmpgt_epi16(current, best);
+                    if arch::_mm256_movemask_epi8(improves) != 0 {
+                        let mut improved_lanes = [0i16; LANES];
+                        arch::_mm256_storeu_si256(improved_lanes.as_mut_ptr().cast(), improves);
+                        for lane in 0..targets.len() {
+                            if improved_lanes[lane] != 0 {
+                                result.lanes[lane].query_end = i as i32;
+                                result.lanes[lane].subject_end = subject_pos as i32 + 1;
+                                result.lanes[lane].frame_end = frame;
+                            }
+                        }
+                        best = arch::_mm256_max_epi16(best, current);
                     }
-                    best = arch::_mm256_max_epi16(best, current);
+                    overflow = arch::_mm256_or_si256(overflow, arch::_mm256_cmpeq_epi16(current, max_i16));
                 }
-                overflow =
-                    arch::_mm256_or_si256(overflow, arch::_mm256_cmpeq_epi16(current, max_i16));
             }
         }
         std::mem::swap(&mut scratch.prev_h256, &mut scratch.curr_h256);
         std::mem::swap(&mut scratch.prev_e256, &mut scratch.curr_e256);
     }
 
-    let mut best_lanes = [0i16; 16];
-    let mut overflow_lanes = [0i16; 16];
+    let mut best_lanes = [0i16; LANES];
+    let mut overflow_lanes = [0i16; LANES];
     arch::_mm256_storeu_si256(best_lanes.as_mut_ptr().cast(), best);
     arch::_mm256_storeu_si256(overflow_lanes.as_mut_ptr().cast(), overflow);
     for lane in 0..targets.len() {
@@ -667,99 +885,141 @@ mod tests {
         (*seed >> 32) as u32
     }
 
-    #[test]
-    fn randomized_avx2_scores_and_endpoints_match_scalar() {
-        if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-            return;
+    fn check_against_scalar(
+        query: [&[Letter]; 3],
+        targets: &[DpTarget],
+        scores: &BatchScores,
+        matrix: &ScoreMatrix,
+        context: &str,
+    ) {
+        assert_eq!(scores.overflow_mask, 0, "{context}");
+        let shared_band = targets.iter().map(DpTarget::band).max().unwrap();
+        for (lane, target) in targets.iter().enumerate() {
+            let scalar = banded_3frame_swipe_range(
+                query,
+                &target.seq,
+                target.d_end - shared_band,
+                target.d_end,
+                matrix,
+            );
+            assert_eq!(
+                scores.lanes[lane],
+                LaneScore {
+                    score: scalar.sw.score,
+                    query_end: scalar.sw.query_end,
+                    subject_end: scalar.sw.subject_end,
+                    frame_end: scalar.frame_end,
+                },
+                "{context}, lane {lane}, band {}..{}",
+                target.d_begin,
+                target.d_end,
+            );
         }
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            return;
-        }
+    }
 
+    fn random_case(
+        seed: &mut u64,
+        max_qlen: u32,
+        max_slen: u32,
+        max_offset: u32,
+        max_width: u32,
+    ) -> ([Vec<Letter>; 3], Vec<DpTarget>) {
+        let qlen = 3 + (next(seed) % max_qlen) as usize;
+        let mut frames = [Vec::new(), Vec::new(), Vec::new()];
+        for (frame, sequence) in frames.iter_mut().enumerate() {
+            let len = qlen.saturating_sub((frame + (next(seed) as usize & 1)) / 2);
+            sequence.extend((0..len).map(|_| (next(seed) % 20) as Letter));
+        }
+        let lane_count = 1 + (next(seed) % 16) as usize;
+        let mut targets = Vec::with_capacity(lane_count);
+        for lane in 0..lane_count {
+            let len = 1 + (next(seed) % max_slen) as usize;
+            let subject: Vec<Letter> = (0..len)
+                .map(|_| {
+                    let letter = (next(seed) % 20) as Letter;
+                    if next(seed) & 7 == 0 {
+                        letter | crate::basic::value::SEED_MASK
+                    } else {
+                        letter
+                    }
+                })
+                .collect();
+            let d_begin = (next(seed) % (2 * max_offset + 1)) as i32 - max_offset as i32;
+            let width = 1 + (next(seed) % max_width) as i32;
+            targets.push(DpTarget::new(
+                subject,
+                len as i32,
+                d_begin,
+                d_begin + width,
+                lane as i64,
+                qlen as i32,
+                CarryOver::default(),
+                Anchor::default(),
+            ));
+        }
+        (frames, targets)
+    }
+
+    #[test]
+    fn randomized_simd_scores_and_endpoints_match_scalar() {
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 7, 1, 0).unwrap();
+        let lanes = native_lane_count();
+        if lanes == 1 {
+            return;
+        }
         let mut seed = 0x3f84_d5b5_b547_0917;
         let mut scratch = Scratch::default();
-        for _case in 0..100 {
-            let qlen = 3 + (next(&mut seed) % 29) as usize;
-            let mut frames = [Vec::new(), Vec::new(), Vec::new()];
-            for (frame, sequence) in frames.iter_mut().enumerate() {
-                let len = qlen.saturating_sub((frame + (next(&mut seed) as usize & 1)) / 2);
-                sequence.extend((0..len).map(|_| (next(&mut seed) % 20) as Letter));
-            }
-            let lane_count = 1 + (next(&mut seed) % 16) as usize;
-            let mut targets = Vec::with_capacity(lane_count);
-            for lane in 0..lane_count {
-                let len = 1 + (next(&mut seed) % 27) as usize;
-                let subject: Vec<Letter> = (0..len)
-                    .map(|_| {
-                        let letter = (next(&mut seed) % 20) as Letter;
-                        if next(&mut seed) & 7 == 0 {
-                            letter | crate::basic::value::SEED_MASK
-                        } else {
-                            letter
-                        }
-                    })
-                    .collect();
-                let d_begin = -((next(&mut seed) % 8) as i32);
-                let width = 1 + (next(&mut seed) % 15) as i32;
-                targets.push(DpTarget::new(
-                    subject,
-                    len as i32,
-                    d_begin,
-                    d_begin + width,
-                    lane as i64,
-                    qlen as i32,
-                    CarryOver::default(),
-                    Anchor::default(),
-                ));
-            }
-            let query = [&frames[0][..], &frames[1][..], &frames[2][..]];
-            let simd = score_batch_avx2(query, &targets, &matrix, &mut scratch).unwrap();
-            assert_eq!(simd.overflow_mask, 0);
-            let shared_band = targets.iter().map(DpTarget::band).max().unwrap();
-            for (lane, target) in targets.iter().enumerate() {
-                let scalar = banded_3frame_swipe_range(
-                    query,
-                    &target.seq,
-                    target.d_end - shared_band,
-                    target.d_end,
-                    &matrix,
-                );
-                assert_eq!(
-                    simd.lanes[lane],
-                    LaneScore {
-                        score: scalar.sw.score,
-                        query_end: scalar.sw.query_end,
-                        subject_end: scalar.sw.subject_end,
-                        frame_end: scalar.frame_end,
-                    },
-                    "case {_case}, lane {lane}, band {}..{}",
-                    target.d_begin,
-                    target.d_end,
-                );
-            }
+        // (max qlen, max subject len, max |d_begin|, max band width): short
+        // queries where the band covers the query, and long queries where it
+        // covers a small part of it with diverse per-lane diagonals.
+        let shapes = [(29, 27, 8, 15), (400, 120, 300, 24), (200, 60, 40, 90)];
+        for (shape, &(max_qlen, max_slen, max_offset, max_width)) in shapes.iter().enumerate() {
+            for case in 0..100 {
+                let (frames, mut targets) =
+                    random_case(&mut seed, max_qlen, max_slen, max_offset, max_width);
+                targets.truncate(lanes);
+                let query = [&frames[0][..], &frames[1][..], &frames[2][..]];
+                let scores = score_batch_simd(query, &targets, &matrix, &mut scratch).unwrap();
+                let context = format!("shape {shape}, case {case}");
+                check_against_scalar(query, &targets, &scores, &matrix, &context);
 
-            // The original SSE2 dispatcher uses eight i16 lanes. Exercise it
-            // explicitly even on AVX2 hosts so it cannot silently rot.
-            let sse_targets = &targets[..targets.len().min(8)];
-            let sse = score_batch_sse2(query, sse_targets, &matrix, &mut scratch).unwrap();
-            assert_eq!(sse.overflow_mask, 0);
-            let shared_band = sse_targets.iter().map(DpTarget::band).max().unwrap();
-            for (lane, target) in sse_targets.iter().enumerate() {
-                let scalar = banded_3frame_swipe_range(
-                    query,
-                    &target.seq,
-                    target.d_end - shared_band,
-                    target.d_end,
-                    &matrix,
-                );
-                assert_eq!(sse.lanes[lane].score, scalar.sw.score);
-                assert_eq!(sse.lanes[lane].query_end, scalar.sw.query_end);
-                assert_eq!(sse.lanes[lane].subject_end, scalar.sw.subject_end);
-                assert_eq!(sse.lanes[lane].frame_end, scalar.frame_end);
+                // The original SSE2 dispatcher uses eight i16 lanes. Exercise
+                // it explicitly even on AVX2 hosts so it cannot silently rot.
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    let sse_targets = &targets[..targets.len().min(8)];
+                    let sse = score_batch_sse2(query, sse_targets, &matrix, &mut scratch).unwrap();
+                    check_against_scalar(query, sse_targets, &sse, &matrix, &context);
+                }
             }
         }
+    }
+
+    #[test]
+    fn wide_band_uses_scalar_row_validity() {
+        // More than i16::MAX rows per column selects the scalar validity path.
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 7, 1, 0).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        let (frames, mut targets) = random_case(&mut seed, 60, 50, 10, 10);
+        targets.truncate(native_lane_count().min(4));
+        if targets.len() < 2 || native_lane_count() == 1 {
+            return;
+        }
+        let qlen = frames[0].len() as i32;
+        targets[0] = DpTarget::new(
+            targets[0].seq.to_vec(),
+            targets[0].seq.len() as i32,
+            -40_000,
+            3,
+            0,
+            qlen,
+            CarryOver::default(),
+            Anchor::default(),
+        );
+        let query = [&frames[0][..], &frames[1][..], &frames[2][..]];
+        let mut scratch = Scratch::default();
+        let scores = score_batch_simd(query, &targets, &matrix, &mut scratch).unwrap();
+        check_against_scalar(query, &targets, &scores, &matrix, "wide band");
     }
 
     #[test]

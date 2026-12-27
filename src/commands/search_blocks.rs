@@ -9,6 +9,7 @@ use crate::align::hsp::{Hsp, Match};
 use crate::basic::value::{AlignMode, Letter};
 use crate::data::block::Block;
 use crate::data::fasta::ByteFastaRecord as FastaRecord;
+use crate::data::fasta::{ByteRecordBlock, ByteRecords};
 use crate::dp::swipe::HspValues;
 use crate::output::intermediate::{IntermediateRecord, OutputFormat};
 use crate::output::join_blocks::{
@@ -80,31 +81,32 @@ impl ReferenceDictionary {
     fn insert(
         &mut self,
         oid: u64,
-        record: &FastaRecord,
+        id: &[u8],
+        sequence: &[Letter],
         self_aln_score: Option<f64>,
         compact_title: bool,
     ) -> usize {
         if let Some(&id) = self.by_oid.get(&oid) {
             return id;
         }
-        let id = self.entries.len();
+        let entry = self.entries.len();
         self.entries.push(ReferenceInfo {
             oid,
             // Block::dict_id retains only seqid when SAM lacks FULL_TITLES.
             // A single direct reference block keeps its loaded full title.
             title: if compact_title {
-                crate::output::format::print_title_bytes(&record.id, false, false, b"\x01", false)
+                crate::output::format::print_title_bytes(id, false, false, b"\x01", false)
             } else {
-                record.id.clone()
+                id.to_vec()
             },
-            len: record.sequence.len(),
+            len: sequence.len(),
             // Output uses the database sequence, not the masked extension copy.
-            sequence: self.keep_sequences.then(|| record.sequence.clone().into()),
+            sequence: self.keep_sequences.then(|| sequence.into()),
             self_aln_score,
             taxids: Vec::new(),
         });
-        self.by_oid.insert(oid, id);
-        id
+        self.by_oid.insert(oid, entry);
+        entry
     }
     fn species_rank_ids(&self, records: &[IntermediateRecord]) -> BTreeSet<u32> {
         records
@@ -120,10 +122,10 @@ impl ReferenceDictionary {
             })
             .unwrap_or_default()
     }
-    fn remap_direct(
+    fn remap_direct<R: ByteRecords + ?Sized>(
         &mut self,
         capture: &mut NativeSearchCapture,
-        references: &[FastaRecord],
+        references: &R,
         oids: &[u64],
     ) {
         for matches in &mut capture.matches {
@@ -137,12 +139,12 @@ impl ReferenceDictionary {
         }
     }
     /// `remap_direct` for one query's matches, in the same order.
-    fn remap_direct_query(
+    fn remap_direct_query<R: ByteRecords + ?Sized>(
         &mut self,
         matches: &mut [Match],
         target_oids: &[u64],
         target_self_aln_scores: &[f64],
-        references: &[FastaRecord],
+        references: &R,
         oids: &[u64],
     ) {
         for target in matches {
@@ -153,7 +155,8 @@ impl ReferenceDictionary {
             let original = oids[local];
             target.target_block_id = self.insert(
                 original,
-                &references[local],
+                references.record_id(local),
+                references.record_sequence(local),
                 target_self_aln_scores
                     .get(target.target_block_id as usize)
                     .copied(),
@@ -162,10 +165,10 @@ impl ReferenceDictionary {
             target.target_oid = original;
         }
     }
-    fn write_block(
+    fn write_block<R: ByteRecords + ?Sized>(
         &mut self,
         capture: &mut NativeSearchCapture,
-        references: &[FastaRecord],
+        references: &R,
         oids: &[u64],
         output_format: &OutputFormat,
         writer: &mut impl std::io::Write,
@@ -192,7 +195,8 @@ impl ReferenceDictionary {
                     let local = local_id(block_id);
                     Ok(self.insert(
                         oids[local],
-                        &references[local],
+                        references.record_id(local),
+                        references.record_sequence(local),
                         self_aln_scores.get(block_id as usize).copied(),
                         format.code == crate::output::format::FormatCode::Sam,
                     ) as i64)
@@ -595,7 +599,7 @@ impl IntermediateFile {
 }
 
 struct ReferenceChunk {
-    records: Vec<FastaRecord>,
+    records: ByteRecordBlock,
     // Preserve source OIDs even when a PAL filter removes records between
     // matched subjects or a block spans multiple BLAST volumes.
     oids: Vec<u64>,
@@ -1290,13 +1294,15 @@ impl ReferenceSource {
                 )
             })?;
             *cursor += processed as u64;
-            let mut records = Vec::with_capacity(decoded.oids.len());
-            for index in 0..decoded.oids.len() {
-                records.push(FastaRecord {
-                    id: decoded.ids.get(index).to_vec(),
-                    sequence: decoded.seqs.get(index).to_vec(),
-                    quality: None,
-                });
+            let count = decoded.oids.len();
+            let mut records = ByteRecordBlock::new();
+            records.reserve(
+                count,
+                (0..count).map(|index| decoded.ids.get(index).len()).sum(),
+                (0..count).map(|index| decoded.seqs.get(index).len()).sum(),
+            );
+            for index in 0..count {
+                records.push(decoded.ids.get(index), decoded.seqs.get(index));
             }
             return Ok(ReferenceChunk {
                 records,
@@ -1304,7 +1310,7 @@ impl ReferenceSource {
             });
         }
         let mut output = ReferenceChunk {
-            records: Vec::new(),
+            records: ByteRecordBlock::new(),
             oids: Vec::new(),
         };
         let mut letters = 0;
@@ -1322,12 +1328,14 @@ impl ReferenceSource {
                     }
                 }
                 Self::Memory { records, cursor } => {
-                    let record = records.get(*cursor).cloned();
-                    if record.is_some() {
-                        output.oids.push(*cursor as u64);
-                        *cursor += 1;
-                    }
-                    record
+                    let Some(record) = records.get(*cursor) else {
+                        break;
+                    };
+                    output.oids.push(*cursor as u64);
+                    *cursor += 1;
+                    letters += record.sequence.len() as u64;
+                    output.records.push(&record.id, &record.sequence);
+                    continue;
                 }
                 Self::Database {
                     file,
@@ -1382,8 +1390,9 @@ impl ReferenceSource {
                 break;
             };
             letters += record.sequence.len() as u64;
-            output.records.push(record);
+            output.records.push(&record.id, &record.sequence);
         }
+        output.records.shrink_to_fit();
         Ok(output)
     }
 }
@@ -1396,7 +1405,7 @@ enum ProteinQueries {
 impl ProteinQueries {
     fn chunk(&mut self, limit: u64) -> io::Result<Vec<FastaRecord>> {
         if let Self::Database(database) = self {
-            return Ok(database.chunk(limit)?.records);
+            return Ok(database.chunk(limit)?.records.to_records());
         }
         let mut records = Vec::new();
         let mut letters = 0;
@@ -1551,7 +1560,7 @@ impl QueryInput<'_> {
                 Ok(QueryChunk {
                     protein_oids: chunk.oids,
                     self_aln_scores: Vec::new(),
-                    records: chunk.records,
+                    records: chunk.records.to_records(),
                     translated: None,
                     mates: Vec::new(),
                 })

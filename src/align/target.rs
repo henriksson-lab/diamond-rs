@@ -1098,9 +1098,13 @@ where
 }
 
 /// Matches C++ `extend(BlockId, Search::Hit*, Search::Hit*, ...)`.
+/// Hit arrays above this many entries are freed once `load_hits` has copied
+/// them into the seed hit list.
+const RELEASE_LOADED_HITS: usize = 1 << 16;
+
 fn extend_with_block<F1, F2, G>(
     query_id: BlockId,
-    hits: &mut [Hit],
+    hits: &mut Vec<Hit>,
     query_seq: &[&[Letter]],
     query_title: &(impl AsRef<[u8]> + ?Sized),
     source_query_len: i32,
@@ -1136,6 +1140,14 @@ where
         },
     );
     let mut list = load_hits(hits, target_block.block().seqs(), cfg.query_contexts as u32);
+    // The hits are not read after loading. Release a large array so it is not
+    // resident next to the seed hit list for the rest of the extension; a
+    // small one keeps its capacity for the caller's reuse.
+    if hits.capacity() > RELEASE_LOADED_HITS {
+        *hits = Vec::new();
+    } else {
+        hits.clear();
+    }
     diagnostic_timer.finish();
     stat.inc(StatValue::TargetHits0, list.target_block_ids.len() as i64);
 
@@ -1204,7 +1216,7 @@ where
 /// Matches C++ `extend(BlockId, Search::Hit*, Search::Hit*, ...)`.
 pub fn extend<F1, F2, G>(
     query_id: BlockId,
-    hits: &mut [Hit],
+    hits: &mut Vec<Hit>,
     query_seq: &[&[Letter]],
     query_title: &(impl AsRef<[u8]> + ?Sized),
     source_query_len: i32,
@@ -1260,7 +1272,7 @@ where
 /// Matches C++ `extend(BlockId, Search::Hit*, Search::Hit*, ...)`.
 pub fn extend_mut<F1, F2, G>(
     query_id: BlockId,
-    hits: &mut [Hit],
+    hits: &mut Vec<Hit>,
     query_seq: &[&[Letter]],
     query_title: &(impl AsRef<[u8]> + ?Sized),
     source_query_len: i32,
