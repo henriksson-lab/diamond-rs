@@ -1052,7 +1052,17 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         left.dev() == right.dev() && left.ino() == right.ino()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = (left, right);
+        let identity = |path: &Path| {
+            std::fs::File::open(crate::util::io::source_c_path(path).as_ref())
+                .and_then(|file| crate::util::io::windows_file_identity(&file))
+                .ok()
+        };
+        matches!((identity(a), identity(b)), (Some(x), Some(y)) if x == y)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (left, right);
         matches!(

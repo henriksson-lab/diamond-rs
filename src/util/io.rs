@@ -154,6 +154,31 @@ pub(crate) fn duplicate_standard_handle(which: u32) -> std::io::Result<StdFile> 
     }
 }
 
+/// Volume serial number and file index of an open file: equal for two
+/// handles exactly when they name the same file (also across hard links,
+/// where canonical paths differ).
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(file: &StdFile) -> std::io::Result<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    // SAFETY: the handle is owned by `file` and stays open for the call; the
+    // out-structure is plain data that the call fills on success.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+}
+
 /// A command exception whose terminal diagnostic was emitted while its
 /// invocation-owned Source log was still alive. Retain the original cause for
 /// callers while preventing the outer CLI facade from reporting it twice.
