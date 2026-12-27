@@ -176,24 +176,35 @@ impl Block {
         self.block2oid[i as usize]
     }
 
-    pub fn oid_begin(&self) -> OId {
-        *self.block2oid.iter().min().unwrap()
+    /// Smallest OID in the block. An empty block (e.g. a truncated or
+    /// already-consumed input) is an error rather than a panic.
+    pub fn oid_begin(&self) -> Result<OId, String> {
+        self.block2oid
+            .iter()
+            .min()
+            .copied()
+            .ok_or_else(|| "Empty sequence block: the input database contains fewer sequences than expected.".to_string())
     }
 
-    pub fn oid_end(&self) -> OId {
-        self.block2oid.iter().max().unwrap() + 1
+    pub fn oid_end(&self) -> Result<OId, String> {
+        self.block2oid
+            .iter()
+            .max()
+            .map(|oid| oid + 1)
+            .ok_or_else(|| "Empty sequence block: the input database contains fewer sequences than expected.".to_string())
     }
 
     pub fn oid2block_id(&self, i: OId) -> Result<BlockId, String> {
-        if self.block2oid.last().unwrap() - self.block2oid.first().unwrap()
-            != self.seqs.len() as u64 - 1
-        {
+        let (Some(&first), Some(&last)) = (self.block2oid.first(), self.block2oid.last()) else {
+            return Err("OId not contained in block.".to_string());
+        };
+        if last.wrapping_sub(first) != (self.seqs.len() as u64).wrapping_sub(1) {
             return Err("Block has a sparse OId range.".to_string());
         }
-        if i < *self.block2oid.first().unwrap() || i > *self.block2oid.last().unwrap() {
+        if i < first || i > last {
             return Err("OId not contained in block.".to_string());
         }
-        Ok((i - self.block2oid.first().unwrap()) as BlockId)
+        Ok((i - first) as BlockId)
     }
 
     pub fn fetch_seq_if_unmasked(&self, block_id: usize, seq: &mut Vec<Letter>) -> bool {
@@ -853,6 +864,14 @@ mod tests {
     use crate::stats::score_matrix::ScoreMatrix;
 
     #[test]
+    fn empty_block_oid_range_is_an_error_not_a_panic() {
+        let b = Block::new();
+        assert!(b.oid_begin().is_err());
+        assert!(b.oid_end().is_err());
+        assert!(b.oid2block_id(0).is_err());
+    }
+
+    #[test]
     fn byte_block_views_dictionary_and_wrapper_preserve_opaque_metadata() {
         let title = b"q\xff\0tail";
         let quality = b"!\xfe\0?";
@@ -966,8 +985,8 @@ mod tests {
         assert_eq!(b.ids().unwrap().get(0), b"seq1");
         assert_eq!(b.qual().get(0), b"!!!");
         assert_eq!(b.block_id2oid(1), 11);
-        assert_eq!(b.oid_begin(), 10);
-        assert_eq!(b.oid_end(), 12);
+        assert_eq!(b.oid_begin(), Ok(10));
+        assert_eq!(b.oid_end(), Ok(12));
         assert_eq!(b.oid2block_id(11).unwrap(), 1);
         assert_eq!(
             b.oid2block_id(13).unwrap_err(),

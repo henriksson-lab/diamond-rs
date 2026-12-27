@@ -45,6 +45,8 @@ impl Default for struct_for_lambda_calculation {
 pub struct alp_sim {
     pub d_alp_data: alp_data,
     pub d_alp_obj: Vec<Option<Box<alp>>>,
+    /// `d_dim` of C++ `array_positive<alp*> d_alp_obj` (memory accounting only).
+    pub d_alp_obj_dim: i64,
     pub d_n_alp_obj: i64,
     pub d_lambda_tmp: array_positive<f64>,
     pub d_lambda_tmp_errors: array_positive<f64>,
@@ -89,14 +91,16 @@ impl alp_sim {
     /// Allocate simulation state without running the source constructor's
     /// simulation workflow. This is useful for focused kernel calls.
     pub fn new_empty(alp_data_: alp_data) -> Result<Self, Error> {
+        let mem = alp_data_.d_memory_size_in_MB.clone();
         let mut result = Self {
             d_alp_data: alp_data_,
             d_alp_obj: Vec::new(),
+            d_alp_obj_dim: -1,
             d_n_alp_obj: 0,
-            d_lambda_tmp: array_positive::new(None)?,
-            d_lambda_tmp_errors: array_positive::new(None)?,
-            d_C_tmp: array_positive::new(None)?,
-            d_C_tmp_errors: array_positive::new(None)?,
+            d_lambda_tmp: array_positive::with_counter(&mem),
+            d_lambda_tmp_errors: array_positive::with_counter(&mem),
+            d_C_tmp: array_positive::with_counter(&mem),
+            d_C_tmp_errors: array_positive::with_counter(&mem),
             d_mult_number: 0,
             m_Lambda: 0.0,
             m_LambdaError: 0.0,
@@ -131,18 +135,36 @@ impl alp_sim {
             m_AISbs: Vec::new(),
             m_AJSbs: Vec::new(),
         };
-        result.d_alp_data.d_memory_size_in_MB += (std::mem::size_of::<array_positive<f64>>() * 4
-            + std::mem::size_of::<Vec<Option<Box<alp>>>>())
-            as f64
-            / mb_bytes;
+        // C++ adds sizeof(array_positive<alp*>) for d_alp_obj only.
+        result.d_alp_data.d_memory_size_in_MB +=
+            crate::stats::sls_alp::CPP_SIZEOF_ARRAY_POSITIVE / mb_bytes;
         Ok(result)
+    }
+
+    /// Grow `d_alp_obj` to hold `index`, counting the growth as C++
+    /// `array_positive<alp*>::set_elem` does (steps of 10 pointers).
+    fn ensure_alp_obj_slot(&mut self, index: i64) {
+        if index > self.d_alp_obj_dim {
+            let o_dim = self.d_alp_obj_dim;
+            loop {
+                self.d_alp_obj_dim += 10;
+                if index <= self.d_alp_obj_dim {
+                    break;
+                }
+            }
+            self.d_alp_data.d_memory_size_in_MB +=
+                8.0 * (self.d_alp_obj_dim - o_dim) as f64 / mb_bytes;
+        }
+        if self.d_alp_obj.len() <= index as usize {
+            self.d_alp_obj.resize_with(index as usize + 1, || None);
+        }
     }
 
     /// Full equivalent of the C++ `alp_sim(alp_data*)` constructor.
     pub fn new(alp_data_: alp_data) -> Result<Self, Error> {
         let mut result = Self::new_empty(alp_data_)?;
 
-        let memory_before1 = result.d_alp_data.d_memory_size_in_MB;
+        let memory_before1 = result.d_alp_data.d_memory_size_in_MB.get();
         let mut time_before1 = 0.0;
         get_current_time(&mut time_before1);
         result.d_alp_data.d_time_before1 = time_before1;
@@ -160,10 +182,10 @@ impl alp_sim {
         let mut nalp = 0;
         let mut time_after_tmp = 0.0;
 
-        result.d_lambda_tmp = array_positive::new(None)?;
-        result.d_lambda_tmp_errors = array_positive::new(None)?;
-        result.d_C_tmp = array_positive::new(None)?;
-        result.d_C_tmp_errors = array_positive::new(None)?;
+        result.d_lambda_tmp = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_lambda_tmp_errors = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_C_tmp = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_C_tmp_errors = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
 
         result.quick_test(
             QUICK_TESTS_TRIALS_NUMBER,
@@ -258,7 +280,7 @@ impl alp_sim {
                     && ((time_after_tmp - time_before1) <= 0.0
                         || ((time_after_tmp - time_before1)
                             < 0.01 * result.d_alp_data.d_max_time
-                            && result.d_alp_data.d_memory_size_in_MB
+                            && result.d_alp_data.d_memory_size_in_MB.get()
                                 < result.d_alp_data.d_max_mem)));
             }
 
@@ -267,7 +289,7 @@ impl alp_sim {
             }
         }
 
-        let memory_after1 = result.d_alp_data.d_memory_size_in_MB;
+        let memory_after1 = result.d_alp_data.d_memory_size_in_MB.get();
         let mut time_after1 = 0.0;
         get_current_time(&mut time_after1);
 
@@ -306,10 +328,10 @@ impl alp_sim {
         );
         realizations_number2 = Tmax(result.d_n_alp_obj - 1, realizations_number2);
 
-        result.d_lambda_tmp = array_positive::new(None)?;
-        result.d_lambda_tmp_errors = array_positive::new(None)?;
-        result.d_C_tmp = array_positive::new(None)?;
-        result.d_C_tmp_errors = array_positive::new(None)?;
+        result.d_lambda_tmp = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_lambda_tmp_errors = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_C_tmp = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_C_tmp_errors = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
 
         let mut nalp_lambda = 0;
         let C_calculation = false;
@@ -588,10 +610,10 @@ impl alp_sim {
         get_current_time(&mut _time_after2);
         _time_after2 = Tmax(_time_after2, time_after_tmp);
 
-        result.d_lambda_tmp = array_positive::new(None)?;
-        result.d_lambda_tmp_errors = array_positive::new(None)?;
-        result.d_C_tmp = array_positive::new(None)?;
-        result.d_C_tmp_errors = array_positive::new(None)?;
+        result.d_lambda_tmp = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_lambda_tmp_errors = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_C_tmp = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
+        result.d_C_tmp_errors = array_positive::with_counter(&result.d_alp_data.d_memory_size_in_MB);
 
         let mut j = 1;
         let mut kill_j = 0;
@@ -641,9 +663,7 @@ impl alp_sim {
                 let mut sucess_flag = false;
                 let index = realizations_number2_K + j;
                 if index > realizations_number2_lambda {
-                    if result.d_alp_obj.len() <= index as usize {
-                        result.d_alp_obj.resize_with(index as usize + 1, || None);
-                    }
+                    result.ensure_alp_obj_slot(index);
                     result.d_alp_obj[index as usize] = None;
                     result.d_n_alp_obj += 1;
                 }
@@ -677,9 +697,7 @@ impl alp_sim {
                     }
                 }
 
-                if result.d_alp_obj.len() <= index as usize {
-                    result.d_alp_obj.resize_with(index as usize + 1, || None);
-                }
+                result.ensure_alp_obj_slot(index);
                 result.d_alp_obj[index as usize] = obj;
 
                 if index > realizations_number2_lambda && kill_flag {
@@ -692,7 +710,7 @@ impl alp_sim {
 
                 j += 1;
 
-                if result.d_alp_data.d_memory_size_in_MB > result.d_alp_data.d_max_mem
+                if result.d_alp_data.d_memory_size_in_MB.get() > result.d_alp_data.d_max_mem
                     && !result.d_alp_data.d_rand_flag
                 {
                     break;
@@ -924,7 +942,7 @@ impl alp_sim {
     ) -> Result<(), Error> {
         if obj_.is_none() {
             *obj_ = Some(Box::new(alp::new(self.d_alp_data.clone())?));
-            self.d_alp_data.d_memory_size_in_MB += std::mem::size_of::<alp>() as f64 / mb_bytes;
+            self.d_alp_data.d_memory_size_in_MB += crate::stats::sls_alp::CPP_SIZEOF_ALP / mb_bytes;
         }
         let obj = obj_.as_mut().unwrap();
         obj.d_single_realiztion_calculation_flag = true;
@@ -940,7 +958,7 @@ impl alp_sim {
                 *sucess_flag_ = false;
                 *obj_ = None;
                 *d_eps_ = self.d_alp_data.d_eps_lambda;
-                self.d_alp_data.d_memory_size_in_MB -= std::mem::size_of::<alp>() as f64 / mb_bytes;
+                self.d_alp_data.d_memory_size_in_MB -= crate::stats::sls_alp::CPP_SIZEOF_ALP / mb_bytes;
                 return Ok(());
             }
         }
@@ -951,7 +969,7 @@ impl alp_sim {
                 *sucess_flag_ = false;
                 *obj_ = None;
                 *d_eps_ = self.d_alp_data.d_eps_K;
-                self.d_alp_data.d_memory_size_in_MB -= std::mem::size_of::<alp>() as f64 / mb_bytes;
+                self.d_alp_data.d_memory_size_in_MB -= crate::stats::sls_alp::CPP_SIZEOF_ALP / mb_bytes;
                 return Ok(());
             }
         }
@@ -1065,8 +1083,9 @@ impl alp_sim {
             alp_distr.resize_with(nalp as usize + 1, || array_positive::new(None).unwrap());
             alp_distr_errors.resize_with(nalp as usize + 1, || array_positive::new(None).unwrap());
         }
-        alp_distr[nalp as usize] = array_positive::new(None)?;
-        alp_distr_errors[nalp as usize] = array_positive::new(None)?;
+        alp_distr[nalp as usize] = array_positive::with_counter(&self.d_alp_data.d_memory_size_in_MB);
+        alp_distr_errors[nalp as usize] =
+            array_positive::with_counter(&self.d_alp_data.d_memory_size_in_MB);
 
         for i in ind1_..=ind2_ {
             let alp_obj_tmp = self.d_alp_obj[i as usize]
@@ -2769,7 +2788,7 @@ impl alp_sim {
             let mut success3 = false;
             while !success3 {
                 alp_obj_tmp = Some(Box::new(alp::new(self.d_alp_data.clone())?));
-                self.d_alp_data.d_memory_size_in_MB += std::mem::size_of::<alp>() as f64 / mb_bytes;
+                self.d_alp_data.d_memory_size_in_MB += crate::stats::sls_alp::CPP_SIZEOF_ALP / mb_bytes;
                 {
                     let alp_ref = alp_obj_tmp.as_mut().unwrap();
                     alp_ref.d_check_time_flag = check_time_flag;
@@ -2781,7 +2800,7 @@ impl alp_sim {
                 if !success3 {
                     alp_obj_tmp = None;
                     self.d_alp_data.d_memory_size_in_MB -=
-                        std::mem::size_of::<alp>() as f64 / mb_bytes;
+                        crate::stats::sls_alp::CPP_SIZEOF_ALP / mb_bytes;
                     number_of_unsuccessful_objects2 += 1;
                     if number_of_unsuccessful_objects2 > max_number_of_unsuccessful_objects2 {
                         if check_time_flag {
@@ -2808,7 +2827,7 @@ impl alp_sim {
             }
 
             drop(alp_obj_tmp);
-            self.d_alp_data.d_memory_size_in_MB -= std::mem::size_of::<alp>() as f64 / mb_bytes;
+            self.d_alp_data.d_memory_size_in_MB -= crate::stats::sls_alp::CPP_SIZEOF_ALP / mb_bytes;
         }
 
         if check_time_flag {
@@ -2841,13 +2860,11 @@ impl alp_sim {
 
         *nalp_ = 0;
 
-        if self.d_alp_obj.len() < ind2_ as usize + 1 {
-            self.d_alp_obj.resize_with(ind2_ as usize + 1, || None);
-        }
+        self.ensure_alp_obj_slot(ind2_);
         for i in self.d_n_alp_obj..=ind2_ {
             self.d_alp_obj[i as usize] = None;
             self.d_alp_obj[i as usize] = Some(Box::new(alp::new(self.d_alp_data.clone())?));
-            self.d_alp_data.d_memory_size_in_MB += std::mem::size_of::<alp>() as f64 / mb_bytes;
+            self.d_alp_data.d_memory_size_in_MB += crate::stats::sls_alp::CPP_SIZEOF_ALP / mb_bytes;
             let alp_obj_tmp = self.d_alp_obj[i as usize]
                 .as_mut()
                 .ok_or_else(|| Error::new("Unexpected error\n".to_string(), 4))?;

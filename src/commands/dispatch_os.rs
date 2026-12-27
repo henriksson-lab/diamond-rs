@@ -488,7 +488,12 @@ fn blastp_config(options: &Options, invocation: &[u8]) -> io::Result<BlastpConfi
     } else {
         None
     };
-    let index_chunks = options.number("index-chunks", 0u32)?;
+    // Results do not depend on the chunk count, but the seed-partition count
+    // grows as 2^bit_length(4 * threads * chunks): an absurd -c would allocate
+    // tens of GB (2^31-1 -> 36 GB). Clamp it; values up to the bound are unchanged.
+    let index_chunks = options
+        .number("index-chunks", 0u32)?
+        .min(crate::search::sensitivity::MAX_INDEX_CHUNKS);
     let algorithm = options.algorithm()?;
     let cbs = options.number("comp-based-stats", 1u32)?;
     let comp_based_stats = if dna {

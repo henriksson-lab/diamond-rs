@@ -5,6 +5,30 @@ use crate::stats::sls_basic::{get_current_time, Error};
 
 pub const small_long: i64 = i64::MIN / 2;
 
+/// Sizes of the C++ objects the upstream memory counter adds and subtracts
+/// (64-bit: `array_positive<T>` = step, dim, elem, alp_data; `array<T>` adds
+/// ind0 and dim_plus_ind0; `state` = 9 pointers + 8 longs).
+pub(crate) const CPP_SIZEOF_ARRAY_POSITIVE: f64 = 32.0;
+pub(crate) const CPP_SIZEOF_ARRAY: f64 = 48.0;
+pub(crate) const CPP_SIZEOF_STATE: f64 = 136.0;
+/// `sizeof(alp)` on 64-bit (measured with upstream's headers).
+pub(crate) const CPP_SIZEOF_ALP: f64 = 576.0;
+/// `4 * array_positive<long>` + `array_positive<state*>` +
+/// `array_positive<double>` + `array<long>` of one `alp` object.
+const CPP_ALP_ARRAY_OBJECTS: f64 = 6.0 * CPP_SIZEOF_ARRAY_POSITIVE + CPP_SIZEOF_ARRAY;
+
+fn state_vector_bytes(state: &state) -> usize {
+    (state.d_HS_i_const_next.len()
+        + state.d_HI_i_const_next.len()
+        + state.d_HD_i_const_next.len()
+        + state.d_H_i_const_next.len()
+        + state.d_HS_j_const_next.len()
+        + state.d_HI_j_const_next.len()
+        + state.d_HD_j_const_next.len()
+        + state.d_H_j_const_next.len())
+        * std::mem::size_of::<i64>()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct state {
     pub d_cells_counts: array<i64>,
@@ -124,6 +148,9 @@ pub struct alp {
     pub d_alp_weights: array_positive<f64>,
     pub d_cells_counts: array<i64>,
     pub d_alp_states: Vec<Option<state>>,
+    /// `d_dim` of C++ `array_positive<state*> d_alp_states` (grows in steps
+    /// of 10; only its memory accounting is modelled).
+    pub d_alp_states_dim: i64,
     pub d_sentinel_i_next: i64,
     pub d_sentinel_j_next: i64,
     pub d_sentinel_i_pred: i64,
@@ -137,8 +164,82 @@ pub struct alp {
     pub d_IS_state: u8,
 }
 
+/// C++ `alp::~alp`: releases the vectors, saved states and array objects
+/// from the shared memory counter (array contents via their own `Drop`).
+/// The `array_positive<state*>` of saved-state pointers is not modelled (a
+/// few bytes per ten states, added and removed by neither side here).
+impl Drop for alp {
+    fn drop(&mut self) {
+        let mut bytes = (self.d_seqi.len() + self.d_seqj.len()) * std::mem::size_of::<i64>();
+        bytes += (self.d_WS_i_const_pred.len()
+            + self.d_WI_i_const_pred.len()
+            + self.d_WD_i_const_pred.len()
+            + self.d_WS_i_const_next.len()
+            + self.d_WI_i_const_next.len()
+            + self.d_WD_i_const_next.len()
+            + self.d_WS_j_const_pred.len()
+            + self.d_WI_j_const_pred.len()
+            + self.d_WD_j_const_pred.len()
+            + self.d_WS_j_const_next.len()
+            + self.d_WI_j_const_next.len()
+            + self.d_WD_j_const_next.len())
+            * std::mem::size_of::<f64>();
+        bytes += (self.d_HS_i_const_pred.len()
+            + self.d_HI_i_const_pred.len()
+            + self.d_HD_i_const_pred.len()
+            + self.d_H_i_const_pred.len()
+            + self.d_HS_i_const_next.len()
+            + self.d_HI_i_const_next.len()
+            + self.d_HD_i_const_next.len()
+            + self.d_H_i_const_next.len()
+            + self.d_HS_j_const_pred.len()
+            + self.d_HI_j_const_pred.len()
+            + self.d_HD_j_const_pred.len()
+            + self.d_H_j_const_pred.len()
+            + self.d_HS_j_const_next.len()
+            + self.d_HI_j_const_next.len()
+            + self.d_HD_j_const_next.len()
+            + self.d_H_j_const_next.len()
+            + self.d_H_edge_max.len())
+            * std::mem::size_of::<i64>();
+        let mut objects = CPP_ALP_ARRAY_OBJECTS + 8.0 * (self.d_alp_states_dim + 1) as f64;
+        for state in self.d_alp_states.iter().flatten() {
+            bytes += state_vector_bytes(state);
+            if state.d_cells_counts.d_mem.is_some() {
+                objects += CPP_SIZEOF_ARRAY;
+            }
+            objects += CPP_SIZEOF_STATE;
+        }
+        let mem = &self.d_alp_data.d_memory_size_in_MB;
+        mem.sub(bytes as f64 / mb_bytes);
+        mem.sub(objects / mb_bytes);
+    }
+}
+
 impl alp {
+    /// C++ `d_alp_states->set_elem(index, NULL); save_state(d_elem[index])`.
+    /// The port keeps the states in a `Vec`; the C++ array's growth is
+    /// counted as `array_positive<state*>::increment_array` would.
+    fn store_state(&mut self, index: i64, st: state) {
+        if index > self.d_alp_states_dim {
+            let o_dim = self.d_alp_states_dim;
+            loop {
+                self.d_alp_states_dim += 10;
+                if index <= self.d_alp_states_dim {
+                    break;
+                }
+            }
+            self.d_alp_data.d_memory_size_in_MB +=
+                8.0 * (self.d_alp_states_dim - o_dim) as f64 / mb_bytes;
+        }
+        if self.d_alp_states.len() <= index as usize {
+            self.d_alp_states.resize(index as usize + 1, None);
+        }
+        self.d_alp_states[index as usize] = Some(st);
+    }
+
     pub fn new(alp_data_: alp_data) -> Result<Self, Error> {
+        let mem = alp_data_.d_memory_size_in_MB.clone();
         let mut result = Self {
             d_alp_data: alp_data_,
             d_a_step: 30,
@@ -199,13 +300,14 @@ impl alp {
             d_M: 0,
             d_nalp: -1,
             d_nalp_killing: 0,
-            d_alp: array_positive::new(None)?,
-            d_H_I: array_positive::new(None)?,
-            d_H_J: array_positive::new(None)?,
-            d_alp_pos: array_positive::new(None)?,
-            d_alp_weights: array_positive::new(None)?,
-            d_cells_counts: array::new(None),
+            d_alp: array_positive::with_counter(&mem),
+            d_H_I: array_positive::with_counter(&mem),
+            d_H_J: array_positive::with_counter(&mem),
+            d_alp_pos: array_positive::with_counter(&mem),
+            d_alp_weights: array_positive::with_counter(&mem),
+            d_cells_counts: array::with_counter(&mem),
             d_alp_states: Vec::new(),
+            d_alp_states_dim: -1,
             d_sentinel_i_next: 0,
             d_sentinel_j_next: 0,
             d_sentinel_i_pred: 0,
@@ -219,6 +321,7 @@ impl alp {
             d_IS_state: 0,
         };
         result.d_alp_data.d_memory_size_in_MB += std::mem::size_of::<i64>() as f64 / mb_bytes;
+        result.d_alp_data.d_memory_size_in_MB += CPP_ALP_ARRAY_OBJECTS / mb_bytes;
         result.increment_W_weights()?;
         result.increment_H_weights_with_sentinels(0)?;
         Ok(result)
@@ -452,29 +555,42 @@ impl alp {
         self.d_WD_i_const_next[len1 as usize] = is.d_mu_DS * deg_tmp;
         self.d_WI_j_const_next[len1 as usize] = is.d_mu_IS * deg_tmp;
 
-        for i in (1..=len2).rev() {
-            let iu = i as usize;
-            self.d_WS_i_const_next[iu] = is.d_exp_s[self.d_seqi[len1 as usize] as usize]
-                [self.d_seqj[(len2 - i) as usize] as usize]
-                * (is.d_eta * self.d_WS_i_const_pred[iu]
-                    + is.d_mu_SI * self.d_WI_i_const_pred[iu]
-                    + is.d_mu_SD * self.d_WD_i_const_pred[iu]);
-            self.d_WI_i_const_next[iu] = is.d_mu_IS * self.d_WS_i_const_next[(i + 1) as usize]
-                + is.d_nu * self.d_WI_i_const_next[(i + 1) as usize]
-                + is.d_mu_ID * self.d_WD_i_const_next[(i + 1) as usize];
-            self.d_WD_i_const_next[iu] = is.d_mu_DS * self.d_WS_i_const_pred[(i - 1) as usize]
-                + is.d_nu * self.d_WD_i_const_pred[(i - 1) as usize];
+        if len2 >= 1 {
+            // Hot loop: work on local slices (no per-element reloads of the
+            // Vec headers) and a cached exp_s row/column. Same arithmetic, in
+            // the same order, as the indexed form (C++ sls_alp.cpp).
+            let n = len1 as usize + 1;
+            let exp_row_i = &is.d_exp_s[self.d_seqi[len1 as usize] as usize][..];
+            let seqj_len1 = self.d_seqj[len1 as usize] as usize;
+            let seqi = &self.d_seqi[..len1 as usize];
+            let seqj = &self.d_seqj[..len1 as usize];
+            let ws_ip = &self.d_WS_i_const_pred[..n];
+            let wi_ip = &self.d_WI_i_const_pred[..n];
+            let wd_ip = &self.d_WD_i_const_pred[..n];
+            let ws_jp = &self.d_WS_j_const_pred[..n];
+            let wi_jp = &self.d_WI_j_const_pred[..n];
+            let wd_jp = &self.d_WD_j_const_pred[..n];
+            let ws_in = &mut self.d_WS_i_const_next[..n];
+            let wi_in = &mut self.d_WI_i_const_next[..n];
+            let wd_in = &mut self.d_WD_i_const_next[..n];
+            let ws_jn = &mut self.d_WS_j_const_next[..n];
+            let wi_jn = &mut self.d_WI_j_const_next[..n];
+            let wd_jn = &mut self.d_WD_j_const_next[..n];
+            let (eta, mu_si, mu_sd, mu_is, nu, mu_id, mu_ds) = (
+                is.d_eta, is.d_mu_SI, is.d_mu_SD, is.d_mu_IS, is.d_nu, is.d_mu_ID, is.d_mu_DS,
+            );
+            let len2u = len2 as usize;
+            for iu in (1..=len2u).rev() {
+                ws_in[iu] = exp_row_i[seqj[len2u - iu] as usize]
+                    * (eta * ws_ip[iu] + mu_si * wi_ip[iu] + mu_sd * wd_ip[iu]);
+                wi_in[iu] = mu_is * ws_in[iu + 1] + nu * wi_in[iu + 1] + mu_id * wd_in[iu + 1];
+                wd_in[iu] = mu_ds * ws_ip[iu - 1] + nu * wd_ip[iu - 1];
 
-            self.d_WS_j_const_next[iu] = is.d_exp_s[self.d_seqi[(len2 - i) as usize] as usize]
-                [self.d_seqj[len1 as usize] as usize]
-                * (is.d_eta * self.d_WS_j_const_pred[iu]
-                    + is.d_mu_SI * self.d_WI_j_const_pred[iu]
-                    + is.d_mu_SD * self.d_WD_j_const_pred[iu]);
-            self.d_WI_j_const_next[iu] = is.d_mu_IS * self.d_WS_j_const_pred[(i - 1) as usize]
-                + is.d_nu * self.d_WI_j_const_pred[(i - 1) as usize]
-                + is.d_mu_ID * self.d_WD_j_const_pred[(i - 1) as usize];
-            self.d_WD_j_const_next[iu] = is.d_mu_DS * self.d_WS_j_const_next[(i + 1) as usize]
-                + is.d_nu * self.d_WD_j_const_next[(i + 1) as usize];
+                ws_jn[iu] = is.d_exp_s[seqi[len2u - iu] as usize][seqj_len1]
+                    * (eta * ws_jp[iu] + mu_si * wi_jp[iu] + mu_sd * wd_jp[iu]);
+                wi_jn[iu] = mu_is * ws_jp[iu - 1] + nu * wi_jp[iu - 1] + mu_id * wd_jp[iu - 1];
+                wd_jn[iu] = mu_ds * ws_jn[iu + 1] + nu * wd_jn[iu + 1];
+            }
         }
         if self.d_W_matr_len > 1 {
             let i = 0usize;
@@ -571,33 +687,47 @@ impl alp {
         self.d_H_i_const_next[len1 as usize] = gap_tmp1;
         self.d_H_j_const_next[len1 as usize] = gap_tmp2;
 
-        for i in (1..=len2).rev() {
-            let iu = i as usize;
-            self.d_HS_i_const_next[iu] = self.d_alp_data.d_smatr
-                [self.d_seqi[len1 as usize] as usize][self.d_seqj[(len2 - i) as usize] as usize]
-                + self.d_H_i_const_pred[iu];
-            self.d_HI_i_const_next[iu] = (self.d_HS_i_const_next[(i + 1) as usize]
-                - self.d_alp_data.d_open2)
-                .max(self.d_HI_i_const_next[(i + 1) as usize] - self.d_alp_data.d_epen2);
-            self.d_HD_i_const_next[iu] = (self.d_HS_i_const_pred[(i - 1) as usize]
-                - self.d_alp_data.d_open1)
-                .max(self.d_HD_i_const_pred[(i - 1) as usize] - self.d_alp_data.d_epen1);
-            self.d_H_i_const_next[iu] = self.d_HS_i_const_next[iu]
-                .max(self.d_HI_i_const_next[iu])
-                .max(self.d_HD_i_const_next[iu]);
+        if len2 >= 1 {
+            // Hot loop (integer DP): local slices and a cached score-matrix
+            // row/column instead of per-element `self.` and Vec<Vec> lookups.
+            let n = len1 as usize + 1;
+            let smatr = &self.d_alp_data.d_smatr;
+            let (open1, open2, epen1, epen2) = (
+                self.d_alp_data.d_open1,
+                self.d_alp_data.d_open2,
+                self.d_alp_data.d_epen1,
+                self.d_alp_data.d_epen2,
+            );
+            let row_i = &smatr[self.d_seqi[len1 as usize] as usize][..];
+            let col = self.d_seqj[len1 as usize] as usize;
+            let seqi = &self.d_seqi[..len1 as usize];
+            let seqj = &self.d_seqj[..len1 as usize];
+            let hs_ip = &self.d_HS_i_const_pred[..n];
+            let hd_ip = &self.d_HD_i_const_pred[..n];
+            let h_ip = &self.d_H_i_const_pred[..n];
+            let hs_jp = &self.d_HS_j_const_pred[..n];
+            let hi_jp = &self.d_HI_j_const_pred[..n];
+            let h_jp = &self.d_H_j_const_pred[..n];
+            let hs_in = &mut self.d_HS_i_const_next[..n];
+            let hi_in = &mut self.d_HI_i_const_next[..n];
+            let hd_in = &mut self.d_HD_i_const_next[..n];
+            let h_in = &mut self.d_H_i_const_next[..n];
+            let hs_jn = &mut self.d_HS_j_const_next[..n];
+            let hi_jn = &mut self.d_HI_j_const_next[..n];
+            let hd_jn = &mut self.d_HD_j_const_next[..n];
+            let h_jn = &mut self.d_H_j_const_next[..n];
+            let len2u = len2 as usize;
+            for iu in (1..=len2u).rev() {
+                hs_in[iu] = row_i[seqj[len2u - iu] as usize] + h_ip[iu];
+                hi_in[iu] = (hs_in[iu + 1] - open2).max(hi_in[iu + 1] - epen2);
+                hd_in[iu] = (hs_ip[iu - 1] - open1).max(hd_ip[iu - 1] - epen1);
+                h_in[iu] = hs_in[iu].max(hi_in[iu]).max(hd_in[iu]);
 
-            self.d_HS_j_const_next[iu] = self.d_alp_data.d_smatr
-                [self.d_seqi[(len2 - i) as usize] as usize][self.d_seqj[len1 as usize] as usize]
-                + self.d_H_j_const_pred[iu];
-            self.d_HI_j_const_next[iu] = (self.d_HS_j_const_pred[(i - 1) as usize]
-                - self.d_alp_data.d_open2)
-                .max(self.d_HI_j_const_pred[(i - 1) as usize] - self.d_alp_data.d_epen2);
-            self.d_HD_j_const_next[iu] = (self.d_HS_j_const_next[(i + 1) as usize]
-                - self.d_alp_data.d_open1)
-                .max(self.d_HD_j_const_next[(i + 1) as usize] - self.d_alp_data.d_epen1);
-            self.d_H_j_const_next[iu] = self.d_HS_j_const_next[iu]
-                .max(self.d_HI_j_const_next[iu])
-                .max(self.d_HD_j_const_next[iu]);
+                hs_jn[iu] = smatr[seqi[len2u - iu] as usize][col] + h_jp[iu];
+                hi_jn[iu] = (hs_jp[iu - 1] - open2).max(hi_jp[iu - 1] - epen2);
+                hd_jn[iu] = (hs_jn[iu + 1] - open1).max(hd_jn[iu + 1] - epen1);
+                h_jn[iu] = hs_jn[iu].max(hi_jn[iu]).max(hd_jn[iu]);
+            }
         }
         if self.d_H_matr_len > 1 {
             let i = 0usize;
@@ -636,16 +766,17 @@ impl alp {
             .max(self.d_HI_ij_next)
             .max(self.d_HD_ij_next);
         self.d_cells_counts.increase_elem_by_1(self.d_H_ij_next);
-        for i in 0..=len1 {
-            self.d_cells_counts
-                .increase_elem_by_1(self.d_H_i_const_next[i as usize]);
-            self.d_cells_counts
-                .increase_elem_by_1(self.d_H_j_const_next[i as usize]);
-        }
         let mut tmp = self.d_H_ij_next;
-        for i in 0..=len1 {
-            tmp = tmp.max(self.d_H_i_const_next[i as usize]);
-            tmp = tmp.max(self.d_H_j_const_next[i as usize]);
+        {
+            let n = len1 as usize + 1;
+            let h_in = &self.d_H_i_const_next[..n];
+            let h_jn = &self.d_H_j_const_next[..n];
+            let cells = &mut self.d_cells_counts;
+            for (&hi, &hj) in h_in.iter().zip(h_jn) {
+                cells.increase_elem_by_1(hi);
+                cells.increase_elem_by_1(hj);
+                tmp = tmp.max(hi).max(hj);
+            }
         }
         self.d_H_edge_max[self.d_H_matr_len as usize] = tmp;
         self.d_M = tmp.max(self.d_M);
@@ -669,8 +800,7 @@ impl alp {
             self.d_H_I.set_elem(self.d_nalp, self.d_H_matr_len - I - 1);
             self.d_H_J.set_elem(self.d_nalp, self.d_H_matr_len - J - 1);
             let st = self.save_state()?;
-            self.d_alp_states.resize(self.d_nalp as usize + 1, None);
-            self.d_alp_states[self.d_nalp as usize] = Some(st);
+            self.store_state(self.d_nalp, st);
         }
         self.check_time_function()
     }
@@ -781,16 +911,17 @@ impl alp {
             .max(self.d_HI_ij_next)
             .max(self.d_HD_ij_next);
         self.d_cells_counts.increase_elem_by_1(self.d_H_ij_next);
-        for i in 0..=len1 {
-            self.d_cells_counts
-                .increase_elem_by_1(self.d_H_i_const_next[i as usize]);
-            self.d_cells_counts
-                .increase_elem_by_1(self.d_H_j_const_next[i as usize]);
-        }
         let mut tmp = self.d_H_ij_next;
-        for i in 0..=len1 {
-            tmp = tmp.max(self.d_H_i_const_next[i as usize]);
-            tmp = tmp.max(self.d_H_j_const_next[i as usize]);
+        {
+            let n = len1 as usize + 1;
+            let h_in = &self.d_H_i_const_next[..n];
+            let h_jn = &self.d_H_j_const_next[..n];
+            let cells = &mut self.d_cells_counts;
+            for (&hi, &hj) in h_in.iter().zip(h_jn) {
+                cells.increase_elem_by_1(hi);
+                cells.increase_elem_by_1(hj);
+                tmp = tmp.max(hi).max(hj);
+            }
         }
         self.d_H_edge_max[self.d_H_matr_len as usize] = tmp;
         self.d_M = tmp.max(self.d_M);
@@ -814,8 +945,7 @@ impl alp {
             self.d_H_I.set_elem(self.d_nalp, self.d_H_matr_len - I - 1);
             self.d_H_J.set_elem(self.d_nalp, self.d_H_matr_len - J - 1);
             let st = self.save_state()?;
-            self.d_alp_states.resize(self.d_nalp as usize + 1, None);
-            self.d_alp_states[self.d_nalp as usize] = Some(st);
+            self.store_state(self.d_nalp, st);
         }
         self.check_time_function()
     }
@@ -848,8 +978,7 @@ impl alp {
             self.d_sentinel_i_next = 0;
             self.d_sentinel_j_next = 0;
             let st = self.save_state()?;
-            self.d_alp_states.resize(1, None);
-            self.d_alp_states[0] = Some(st);
+            self.store_state(0, st);
             return Ok(());
         }
         if self.d_seqi_len < self.d_H_matr_len + 1 || self.d_seqj_len < self.d_H_matr_len + 1 {
@@ -1026,8 +1155,7 @@ impl alp {
             self.d_H_I.set_elem(self.d_nalp, self.d_H_matr_len - I - 1);
             self.d_H_J.set_elem(self.d_nalp, self.d_H_matr_len - J - 1);
             let st = self.save_state()?;
-            self.d_alp_states.resize(self.d_nalp as usize + 1, None);
-            self.d_alp_states[self.d_nalp as usize] = Some(st);
+            self.store_state(self.d_nalp, st);
         }
         self.check_time_function()
     }
@@ -1052,8 +1180,7 @@ impl alp {
             self.d_sentinel_i_next = 0;
             self.d_sentinel_j_next = 0;
             let st = self.save_state()?;
-            self.d_alp_states.resize(1, None);
-            self.d_alp_states[0] = Some(st);
+            self.store_state(0, st);
             return Ok(());
         }
         if self.d_seqi_len < self.d_H_matr_len + 1 || self.d_seqj_len < self.d_H_matr_len + 1 {
@@ -1235,8 +1362,7 @@ impl alp {
             self.d_H_I.set_elem(self.d_nalp, self.d_H_matr_len - I - 1);
             self.d_H_J.set_elem(self.d_nalp, self.d_H_matr_len - J - 1);
             let st = self.save_state()?;
-            self.d_alp_states.resize(self.d_nalp as usize + 1, None);
-            self.d_alp_states[self.d_nalp as usize] = Some(st);
+            self.store_state(self.d_nalp, st);
         }
         self.check_time_function()
     }
@@ -1277,7 +1403,7 @@ impl alp {
             return Err(Error::new("Unexpected error\n".to_string(), 4));
         }
         self.d_is_now = false;
-        self.d_cells_counts = array::new(None);
+        self.d_cells_counts = array::with_counter(&self.d_alp_data.d_memory_size_in_MB);
         self.d_cells_counts.set_elems(&state_.d_cells_counts);
         self.d_HS_ij_next = state_.d_HS_ij_next;
         self.d_HI_ij_next = state_.d_HI_ij_next;
@@ -1303,9 +1429,10 @@ impl alp {
             return Err(Error::new("Unexpected error\n".to_string(), 4));
         }
         let mut state_ = state::new();
-        self.d_alp_data.d_memory_size_in_MB += std::mem::size_of::<state>() as f64 / mb_bytes;
+        self.d_alp_data.d_memory_size_in_MB += CPP_SIZEOF_STATE / mb_bytes;
         state_.d_M = self.d_M;
-        state_.d_cells_counts = array::new(None);
+        state_.d_cells_counts = array::with_counter(&self.d_alp_data.d_memory_size_in_MB);
+        self.d_alp_data.d_memory_size_in_MB += CPP_SIZEOF_ARRAY / mb_bytes;
         state_.d_cells_counts.set_elems(&self.d_cells_counts);
         state_.d_H_matr_len = self.d_H_matr_len;
         state_.d_HS_ij_next = self.d_HS_ij_next;
@@ -1573,18 +1700,17 @@ impl alp {
             + self.d_H_j_const_next.len()
             + self.d_H_edge_max.len())
             * std::mem::size_of::<i64>();
+        let mut released_objects = 0.0;
         for state in self.d_alp_states.iter().flatten() {
-            released_bytes += (state.d_HS_i_const_next.len()
-                + state.d_HI_i_const_next.len()
-                + state.d_HD_i_const_next.len()
-                + state.d_H_i_const_next.len()
-                + state.d_HS_j_const_next.len()
-                + state.d_HI_j_const_next.len()
-                + state.d_HD_j_const_next.len()
-                + state.d_H_j_const_next.len())
-                * std::mem::size_of::<i64>();
+            released_bytes += state_vector_bytes(state);
+            // C++ release_and_calculate_memory(d_cells_counts): the array
+            // (its Drop, below) plus sizeof(array<long>); NULL afterwards.
+            if state.d_cells_counts.d_mem.is_some() {
+                released_objects += CPP_SIZEOF_ARRAY;
+            }
         }
         self.d_alp_data.d_memory_size_in_MB -= released_bytes as f64 / mb_bytes;
+        self.d_alp_data.d_memory_size_in_MB -= released_objects / mb_bytes;
 
         macro_rules! release_vecs {
             ($($value:expr),+ $(,)?) => { $( *$value = Vec::new(); )+ };

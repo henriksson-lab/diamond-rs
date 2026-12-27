@@ -274,6 +274,16 @@ accepts go behind the opt-in `validateinput` cargo feature.
   Kept the stand-in 1 for all reads: byte-identical on the round-2 inputs,
   small differences remain on some round-3 inputs. Exact parity is undefined
   here; revisit only if upstream initializes the field.
+  *Round 5 re-check:* those comparisons were made against the arm64 upstream
+  build, which also has the NEON seed-mask bug (D5-1). Re-run of the c3.sh
+  set (11 configurations x `-p 1`/`-p 2`) against upstream with only the
+  NEON mask fix (`upmask`) and with only `current_ref_block = 1` (`upcrb`):
+  all 11 `-p 2` runs are byte-identical to `upmask`; at `-p 1` every
+  remaining difference disappears with one of the two fixes (cl1/cl3 equal
+  `upcrb`; dc1 equals `upmask`), except deepclust on b.faa (dc2 `-p 1`), which
+  needs both fixes at once (6 lines vs upmask, 8 vs upcrb) and was not
+  verified because no upstream build with both exists. No unexplained
+  difference remains.
 - Strictly parsed integer options reject `1e3`, `0x10`, `5.0`, `""` (upstream
   silently reads 1, 0, 5, 0 — e.g. `-k 1e3` becomes 1 target).
 
@@ -449,3 +459,128 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - R4-2 on x86_64 AVX2 hosts: the narrow full-matrix tiers there still use
   the traceback kernels (memory O(cells)) because the scalar emulation of the
   AVX2 narrow-tier rules is not verified; the i32 tier uses the new path.
+
+## Round 5 (2026-12-27)
+
+### Fixed
+- **Stream `-d` for realign/recluster/reassign (R5-1, R5-2).** Round 4 copied
+  a stream input (`-`, a FIFO, a `/dev/...` path) to a temporary file only in
+  the cluster/linclust/deepclust loader. These three commands open the
+  database through `NativeDatabase::open_source_with_buffer_owned_path`,
+  which makes a metadata pass, rewinds and reads again, so the second read
+  saw an empty stream: realign/recluster panicked in `Block::oid_begin`
+  (`unwrap` on an empty block), reassign failed with "Subdatabase OID out of
+  range.", `-d /dev/stdin` failed with "Input file seems to be empty.". The
+  copy helper (`is_stream_input`/`copy_stream_input`, now in
+  `commands/cluster_database.rs` and shared with `cluster_cmd.rs`) runs in
+  that open path; the copy lives as long as the database and is removed with
+  it (kept with `--no-unlink`). Output from `-d -`, `-d /dev/stdin` and gzip
+  on stdin equals the output for the file; realign and recluster from the
+  file equal upstream (upstream gives SIGSEGV on `-d -`; its reassign fails
+  with "Block::ids()" on this input, from the file and from stdin).
+  `Block::oid_begin`/`oid_end` return an error for an empty block and
+  `oid2block_id` no longer unwraps, so an empty block is a clean error.
+- **Huge `-c/--index-chunks` (F2-1).** The seed-partition count is
+  2^bit_length(4 x threads x chunks); `-c 2147483647` used 36 GB. Values above
+  1024 (`MAX_INDEX_CHUNKS`) are clamped where the option is read. Results do
+  not depend on the chunk count (checked 1, 4, 100, 1024, 10^4, 10^6,
+  2^31-1, 2^32-1: identical to upstream's default output). `-c 10^6`:
+  225 MB / 18.9 s -> 7 MB / 0.02 s; `-c 2^31-1` (blastp and blastx): 7 MB.
+- **Huge `-g/--global-ranking` (F2-2).** The ranking table holds `queries x N`
+  entries, but each query keeps at most one entry per database sequence
+  (merge_hits deduplicates by OID), so `N` is capped at the database sequence
+  count (`effective_global_ranking_targets`; native, cluster and DNA
+  drivers). Every table read and the culling test `n < N` give the same
+  result. A width above PTRDIFF_MAX/8 (2^60-1) is not capped, so `-g 2^63-1`
+  still fails with upstream's "cannot create std::vector larger than
+  max_size()". The 2x peak was `ExtendConfig { ranking_table: table.to_vec() }`
+  in `commands/global_ranking.rs`; the table is now moved. `-g 10^7` on
+  5 queries: 770 MB -> 7 MB (upstream 392 MB); `-g 2^31`: 7 MB; d dataset
+  (687 queries x 2902 targets) `-g 2902`: one table (+16 MB, upstream
+  +14 MB), `-g 100000`: 54 MB (upstream 549 MB). Output identical to
+  upstream for `-g` 5/1000/10^7 and 100/2902/100000.
+- **ALP for custom matrices: speed (F2-3).** Profiled with `sample`: the
+  time went to `increment_H_weights_*` and `increment_W_weights` (per-element
+  `self.` Vec reloads, bounds checks, `Vec<Vec>` score lookups), to
+  `array::increase_elem_by_1` (not inlined; its left-growth rebuilt the buffer
+  through a zeroed vector and a per-element copy) and to `set_elems`. The
+  inner loops now work on local slices with a cached score-matrix row/column
+  (same arithmetic in the same order; no FMA contraction in Rust); array
+  growth is out of line and uses bulk copies. CPU (user): mat.txt 11/1
+  0.45 -> 0.22 s (upstream 0.22), 1000/100 0.24 -> 0.11 s (0.11),
+  10000/1000 1.70 -> 0.73 s (0.72), m_x2 15/3 1.62 -> 0.70 s (0.74),
+  20000/2000 3.47 -> 1.17 s (1.13).
+- **ALP for custom matrices: memory counter (F2-3, root cause of the
+  divergence).** Upstream sizes its realization counts from
+  `alp_data::d_memory_size_in_MB` (`limit_by_memory`, and the `d_max_mem`
+  = 1024 MB stop in the preliminary and killing loops); every `alp` object
+  and `array` updates it through a shared `alp_data*`. The port's `alp`
+  objects own clones of `alp_data` and its arrays had no accounting, so the
+  counter stayed near zero: from gap penalties of about 15000 upstream took
+  the memory-limited branch and the port did not (mat.txt 15000/1500:
+  Lambda 0.321046 vs upstream 0.320929; 20000/2000: 0.321046 vs 0.320851),
+  and at 100000/100000 the port ran past the time budget and failed where
+  upstream succeeds. The counter is now an `Arc`-shared `MemoryCounter`;
+  arrays count growth/`set_elems` and release on drop (clones do not
+  count); `alp` releases its vectors, states and array objects on drop as
+  `~alp` does; `d_alp_obj`/`d_alp_states` growth, `alp_data`'s own tables
+  and C++ `sizeof` values (alp 576, state 136, array_positive 32, array 48,
+  measured with upstream's headers) are used. Checked with an upstream build
+  that traces the counter (`work/fix7/buildalpinst.sh`): at 11/1, 15000/1500
+  and 20000/2000 all 1434/2896/1778 trace values are bit-identical (only the
+  wall-clock `limit_by_time` differs). Lambda/K and search output now equal
+  upstream for 13 matrix/penalty cases (mat.txt 11/1, 20/2, 1000/100,
+  10000/1000, 15000/1500, 20000/2000; asym, sym_EF, asym_AR, asym_WW 11/1;
+  round-4 m_b62 9/2, m_x2 15/3, m_d1 15/3) and for the fix6 matcmp set at
+  cbs 0 and 1. RSS at 20000/2000: 2239 -> 1873 MB (upstream 1814 MB);
+  1000/100 unchanged at 282 MB (upstream 160 MB). 100000/100000 (5-6 GB in both) was not run on this
+  machine.
+- **blastx `--lin-stage1` message.** "Translated query length sorting indexes
+  uninitialized source-query metadata..." is now "Option --lin-stage1 is not
+  supported for translated searches (blastx)." (upstream: "Error: vector",
+  SIGSEGV with -F).
+- Doc comment of `window_ungapped_best` (`dp/ungapped_simd.rs`) states that
+  the scalar path below four subjects is upstream's x86 behavior, not arm64.
+
+### Decisions
+- **Ungapped stage-2 window on arm64 (D5-1).** Upstream's NEON kernel scores
+  seed-masked subject residues as 0 and aarch64 always takes it; x86 masks
+  them. The port follows the x86 semantics on every platform. Self-searches
+  (cluster, deepclust rounds) differ from the upstream arm64 build (deepclust
+  on determinism/d: 12-35 rows) and match upstream with the mask fixed
+  (`upmask`: deepclust `-p 2/4`, cluster/linclust `-p 2` byte-identical;
+  normal blastp is unaffected).
+- **`--ext full` with cbs 2/3 (R5-3).** Upstream's full-matrix score/stat
+  path (`full_swipe.h:166`, `CBSBuffer(..., 0)`) adds the Hauser query bias
+  also to lanes that use a composition-adjusted matrix; the banded kernel
+  (`banded_swipe.h:245`, `cbs_mask`) and the traceback do not. The port's
+  `stat_full.rs` masks those lanes like the other paths, so `--ext full
+  --comp-based-stats 2|3` differs from upstream (+~30 bits on long targets,
+  some identity/length values) wherever a target gets an adjusted matrix in
+  the stat path. The round-4 byte-identity claim for cbs 0-4 holds only when
+  no such target occurs. Same reasoning as "cbs 5 with --ext full".
+- **`--swipe` approx_pident without identity fields (R5-4).** Upstream picks
+  the score-only bin (`swipe_wrapper.cpp:100`) and its forward-only round
+  never fills `approx_id` (`full_swipe.h:52-58`), so it prints 0.0; the port
+  prints the computed value (as for blastx -F approx_pident).
+  `--swipe --approx-id` filtering and `--ext full` are identical to upstream.
+- **Upstream `cluster -d -` (R5-5)** clusters worse than from the same file
+  (14 of 48 members left as singletons; also deepclust and
+  `--cluster-steps faster_lin fast`). The port's stdin output equals its file
+  output and upstream's file output; a stdin-vs-stdin comparison with
+  upstream differs.
+- **`-c` above 1024 is clamped, not rejected**: upstream accepts any value and
+  results do not depend on it, so a value up to 1024 behaves exactly as
+  before and a larger one behaves like 1024 (except for time/memory).
+
+### Open
+- `--global-ranking` is ~3x slower than upstream on the determinism/d set
+  (687 queries x 2902 targets, `-p 2`: 2.6 s vs 0.8 s user; default mode
+  0.54 s vs 0.49 s). Not investigated in this round.
+- ALP at 100000/100000 (F2-3's failing case) was not re-run: both
+  implementations need 5-6 GB. With the counter and the speed now matching
+  upstream it should take upstream's branch; ALP's time thresholds remain
+  wall-clock based in both, so a very slow or suspended host can still change
+  the result.
+- deepclust b.faa `-p 1` (needs both D5-1 and `current_ref_block` fixed in
+  upstream) not verified.

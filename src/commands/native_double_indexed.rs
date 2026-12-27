@@ -71,8 +71,13 @@ pub(super) fn run(
         let masker = (config.masking == crate::masking::MaskingMode::Tantan)
             .then(|| super::super::blastp::native_tantan_masker(config, &matrix));
         let check_query_protein = input.checks_protein_input();
+        let mut config = config.clone();
+        config.global_ranking_targets = super::super::blastp::effective_global_ranking_targets(
+            config.global_ranking_targets,
+            sequence_count,
+        );
         owned::run(NativeBackend {
-            config: config.clone(),
+            config,
             references,
             input,
             budget,
@@ -486,7 +491,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
                 &q.chunk,
                 writer,
                 &matrix,
-                &state.table,
+                state.table,
                 q.query_begin,
                 &q.output_oids,
                 iterated.then_some(&mut q.dictionary),

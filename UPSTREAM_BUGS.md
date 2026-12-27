@@ -655,3 +655,30 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 
 ### Join workers can call exit() concurrently
 - A join worker that fails prints its error and calls `exit()` from its own thread; two workers failing together (I/O errors on the temporary join files) run `exit()` concurrently, a data race in the C runtime's atexit/stdio teardown. The port serializes the exit with a process-wide lock.
+
+## Additional upstream bugs found in audit round 5
+
+### arm64: the stage-2 ungapped window scores seed-masked subject residues as 0 (D5-1)
+- The NEON constructor `ScoreVector(unsigned a, int8x16_t seq)` (`dp/score_vector_int8.h:475-489`) does not apply `letter_mask(seq)`; it ANDs the index with 0x8F, which keeps bit 7 (the `SEQ_MASK` seed-mask bit), and `vqtbl1q_s8` returns 0 for such lanes. The SSE4.1/AVX2 constructors (lines 249 and 670) mask. In addition `window_ungapped_best` (`dp/ungapped_simd.cpp:68-85`) calls the SIMD `window_ungapped` unconditionally on aarch64 after the `subject_count < 4` scalar loop, so arm64 always uses the unmasked SIMD result, while x86 uses the masked scalar `ungapped_window` below four subjects.
+- Effect: in self-searches (cascaded clustering rounds) the subject letters carry the query block's seed-mask bits, so valid seed hits score too low and are dropped; results depend on the CPU architecture. Repro: `diamond cluster -d repro_pair.faa --approx-id 0 --cluster-steps more-sensitive -p 1` on f197_m4/f197_m0 (33% identity over 312 aa, blastp e-value 3e-23; file `work/determinism/repro_pair.faa`): arm64 upstream gives 2 clusters (window score 51 against cutoff 52), with the mask fixed 1 cluster (score 57); deepclust on a 2,902-protein set differs by 12-35 rows. The port follows the x86 semantics on all platforms.
+
+### `--ext full` with comp-based-stats 2/3 adds the Hauser bias to matrix-adjusted lanes (R5-3)
+- `dp/swipe/full_swipe.h:166` builds `CBSBuffer<Sv, Cbs> cbs_buf(composition_bias, qlen, 0)`: channel mask 0 adds the query composition bias to every lane, also to lanes whose target uses a composition-adjusted matrix (`targets.cbs_mask()` at :179 only switches the profile). The banded kernel (`banded_swipe.h:245`, `cbs_mask`) and the traceback (`adjusted_matrix ? m : add_cbs_scalar`) correct only once. With cbs 2/3 (Hauser + matrix adjustment) the full-matrix score/statistics path therefore corrects twice: +~30 bits and different identity/length values on long targets. Shorter targets fail with "Traceback with adjusted matrix not supported". The port masks those lanes as in the other paths.
+
+### `--swipe` prints approx_pident 0.0 when no identity field is requested (R5-4)
+- `dp/swipe/swipe_wrapper.cpp:100` selects the score-only bin when only coordinates are needed (`flag_only(v, COORDS) && !approx_backtrace`), and in that forward-only round `full_swipe.h:52-58` fills `approx_id` only when `carry_over.i1 != 0`; `full_db_align` never computes it, so every row prints 0.0. The port prints the computed value.
+
+### `cluster -d -` clusters worse from stdin than from the same file (R5-5)
+- `cat db.faa | diamond cluster -d - -o out` leaves 14 of 48 members as singletons that the run on the file assigns to representatives (also deepclust and `--cluster-steps faster_lin fast`); the input is read once and the later passes see different data (not traced further). The port copies the stream once and gives the file result.
+
+### blastx `--lin-stage1` fails with "Error: vector" or crashes
+- `Block::length_sorted` (`data/block/block.cpp:228`) uses the 6N translated sequence indices to read N IDs/`block2oid` entries; blastx `--lin-stage1` stops with "Error: vector" during "Length sorting queries", and with `-F 15` it crashes (SIGSEGV after reaching 1.28 GB RSS). The port rejects the combination ("Option --lin-stage1 is not supported for translated searches (blastx).").
+
+### A 31-position `--shape-mask` makes upstream allocate 35 GB
+- `--shape-mask 1111111111111111111111111111111` is accepted although the build's `MAX_SHAPE_LEN` is 19, and the search then uses about 35 GB (fuzz2 `b2.sh`, case shape-1111...; where the memory goes was not traced). The port rejects masks other than 0/1 strings of length <= 19 (earlier decision).
+
+### reassign crashes or changes output between runs
+- `reassign` on valid input intermittently ends with SIGSEGV and otherwise gives run-to-run different output; on other inputs it fails with "Error: Block::ids()" (from the file, and in our runs mostly also from stdin, where one auditor run gave 48 rows). `realign`/`recluster`/`reassign` with `-d -` crash (SIGSEGV). The port's output is deterministic and equal for file and stream input.
+
+### recluster fails with "Error: Block::ids()"
+- `diamond recluster -d db.faa --clusters <upstream cluster output> -p 2` stops with "Computing alignments... Error: Block::ids()" on a 2,902-protein set: `Block::ids()` (`data/block/block.h:54-62`) throws when the block was loaded without titles. The call site was not traced. The port completes (2,902 rows, identical across `-p` and repeats).

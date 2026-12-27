@@ -1913,9 +1913,12 @@ fn prepare_master_query_chunk(
         return Ok(oids);
     }
     if chunk.translated.is_some() {
-        // Source Block::length_sorted uses its 6N sequence indices to read
-        // N IDs/block2oid, without copying the source DNA arena (block.cpp228).
-        return Err(io::Error::other("Translated query length sorting indexes uninitialized source-query metadata in Source's six-context Block path."));
+        // Upstream Block::length_sorted uses its 6N sequence indices to read
+        // N IDs/block2oid, without copying the source DNA arena (block.cpp:228):
+        // "Error: vector" or SIGSEGV with -F. Reject the combination instead.
+        return Err(io::Error::other(
+            "Option --lin-stage1 is not supported for translated searches (blastx).",
+        ));
     }
     let mut order = (0..chunk.records.len()).collect::<Vec<_>>();
     order.sort_unstable_by(|&left, &right| {

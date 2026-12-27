@@ -127,8 +127,10 @@ fn align_centroid<D: ClusterRealignDatabase>(
     let centroid_id = cfg.centroid_block.oid2block_id(centroid_oid)?;
     let centroid_seq = cfg.centroid_block.seqs().get(centroid_id as usize);
     let members = cfg.clusters.range(centroid as u64);
-    let member_begin = members.partition_point(|oid| *oid < cfg.member_block.oid_begin());
-    let member_end = members.partition_point(|oid| *oid < cfg.member_block.oid_end());
+    let (member_oid_begin, member_oid_end) =
+        (cfg.member_block.oid_begin()?, cfg.member_block.oid_end()?);
+    let member_begin = members.partition_point(|oid| *oid < member_oid_begin);
+    let member_end = members.partition_point(|oid| *oid < member_oid_end);
     let mut dp_targets: Targets = make_dp_targets();
     for member_oid in &members[member_begin..member_end] {
         let block_id = cfg.member_block.oid2block_id(*member_oid)?;
@@ -430,8 +432,10 @@ where
         let centroid_block = database.load_seqs(config.block_size)?;
         centroid_offset = database.tell_seq();
         database.set_seqinfo_ptr(0)?;
-        let begin = centroids.partition_point(|oid| *oid < centroid_block.oid_begin()) as OId;
-        let end = centroids.partition_point(|oid| *oid < centroid_block.oid_end()) as OId;
+        let (centroid_oid_begin, centroid_oid_end) =
+            (centroid_block.oid_begin()?, centroid_block.oid_end()?);
+        let begin = centroids.partition_point(|oid| *oid < centroid_oid_begin) as OId;
+        let end = centroids.partition_point(|oid| *oid < centroid_oid_end) as OId;
         let mut temporary_outputs = Vec::new();
         loop {
             let member_block = if centroid_block.seqs().len() as OId == database.sequence_count() {

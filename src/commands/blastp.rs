@@ -1710,6 +1710,24 @@ pub(crate) struct NativeSearchCapture {
     pub ranking: Option<NativeRankingState>,
 }
 
+/// Effective `-g/--global-ranking` width. The ranking table holds, per query,
+/// the best `N` distinct target OIDs (merge_hits deduplicates by OID), so a
+/// width above the database sequence count only adds slots that always stay
+/// empty. Capping it leaves every table read and the culling test
+/// (`n < N`, where `n` counts distinct targets) unchanged, but bounds the
+/// `queries x N` allocation (`-g 2^31` used to request tens of GB).
+/// A width that cannot fit even one query's row in a C++ `std::vector<Hit>`
+/// (`max_size()` = PTRDIFF_MAX / 8) is left alone, so the allocation still
+/// fails with upstream's "cannot create std::vector larger than max_size()".
+pub(crate) fn effective_global_ranking_targets(targets: i64, database_sequences: u64) -> i64 {
+    const VECTOR_MAX_SIZE: i64 = i64::MAX / 8;
+    if targets <= 0 || targets > VECTOR_MAX_SIZE {
+        return targets;
+    }
+    let bound = i64::try_from(database_sequences.max(1)).unwrap_or(i64::MAX);
+    targets.min(bound)
+}
+
 pub(crate) struct NativeRankingState {
     pub table: Vec<crate::align::global_ranking::Hit>,
     pub reference_begin: u64,

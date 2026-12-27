@@ -324,9 +324,16 @@ unsafe fn window_ungapped_sse41(
 
 /// C++ `window_ungapped_best(...)`.
 ///
-/// The widest upstream dispatch uses the scalar implementation for batches
-/// smaller than four, avoiding SIMD saturation for those batches, and the
-/// saturating lane implementation otherwise.
+/// Upstream's x86 (SSE4.1/AVX2) dispatch uses the scalar implementation for
+/// batches smaller than four, avoiding SIMD saturation for those batches, and
+/// the saturating lane implementation otherwise; both mask the seed bit
+/// (`letter_mask`) of query and subject letters. The port follows these x86
+/// semantics on every platform. Upstream's aarch64 build differs: it calls the
+/// NEON kernel unconditionally after the scalar loop (ungapped_simd.cpp:68-85),
+/// and its NEON `ScoreVector` does not strip the seed-mask bit of subject
+/// letters (score_vector_int8.h:475-489), so seed-masked residues score 0.
+/// That is an upstream bug (UPSTREAM_BUGS.md, audit round 5, D5-1) and is not
+/// replicated.
 pub fn window_ungapped_best(
     query: &[Letter],
     subjects: &[&[Letter]],

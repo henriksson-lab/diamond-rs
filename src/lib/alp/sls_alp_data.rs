@@ -63,7 +63,7 @@ mod tests {
         assert!(data.d_RR1.is_empty());
         assert!(data.d_is.is_none());
         assert!(data.d_rand_all.is_none());
-        assert_eq!(data.d_memory_size_in_MB, 0.0);
+        assert_eq!(data.d_memory_size_in_MB.get(), 0.0);
     }
 
     #[test]

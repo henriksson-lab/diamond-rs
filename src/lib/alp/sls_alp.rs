@@ -139,20 +139,57 @@ mod tests {
         let saved = simulation.save_state().unwrap();
         simulation.d_alp_states.push(Some(saved));
 
-        let bytes = (simulation.d_seqi.len() + simulation.d_seqj.len())
+        let s = &simulation;
+        let w = [
+            &s.d_WS_i_const_pred, &s.d_WI_i_const_pred, &s.d_WD_i_const_pred,
+            &s.d_WS_i_const_next, &s.d_WI_i_const_next, &s.d_WD_i_const_next,
+            &s.d_WS_j_const_pred, &s.d_WI_j_const_pred, &s.d_WD_j_const_pred,
+            &s.d_WS_j_const_next, &s.d_WI_j_const_next, &s.d_WD_j_const_next,
+        ]
+        .iter()
+        .map(|v| v.len())
+        .sum::<usize>();
+        let h = [
+            &s.d_HS_i_const_pred, &s.d_HI_i_const_pred, &s.d_HD_i_const_pred,
+            &s.d_H_i_const_pred, &s.d_HS_i_const_next, &s.d_HI_i_const_next,
+            &s.d_HD_i_const_next, &s.d_H_i_const_next, &s.d_HS_j_const_pred,
+            &s.d_HI_j_const_pred, &s.d_HD_j_const_pred, &s.d_H_j_const_pred,
+            &s.d_HS_j_const_next, &s.d_HI_j_const_next, &s.d_HD_j_const_next,
+            &s.d_H_j_const_next, &s.d_H_edge_max,
+        ]
+        .iter()
+        .map(|v| v.len())
+        .sum::<usize>();
+        // Every live state: its vectors, its cells-count array (contents +
+        // C++ sizeof(array<long>)) when that array is counted.
+        let mut state_longs = 0;
+        let mut cells_bytes = 0;
+        for st in s.d_alp_states.iter().flatten() {
+            state_longs += [
+                &st.d_HS_i_const_next, &st.d_HI_i_const_next, &st.d_HD_i_const_next,
+                &st.d_H_i_const_next, &st.d_HS_j_const_next, &st.d_HI_j_const_next,
+                &st.d_HD_j_const_next, &st.d_H_j_const_next,
+            ]
+            .iter()
+            .map(|v| v.len())
+            .sum::<usize>();
+            if st.d_cells_counts.d_mem.is_some() {
+                cells_bytes +=
+                    (st.d_cells_counts.d_dim + 1) as usize * std::mem::size_of::<i64>() + 48;
+            }
+        }
+        let bytes = (s.d_seqi.len() + s.d_seqj.len() + h + state_longs)
             * std::mem::size_of::<i64>()
-            + 12 * simulation.d_W_matr_a_len as usize * std::mem::size_of::<f64>()
-            + (16 * simulation.d_H_matr_a_len as usize + simulation.d_H_edge_max.len())
-                * std::mem::size_of::<i64>()
-            + 8 * std::mem::size_of::<i64>();
-        let before = simulation.d_alp_data.d_memory_size_in_MB;
+            + w * std::mem::size_of::<f64>()
+            + cells_bytes;
+        let before = simulation.d_alp_data.d_memory_size_in_MB.get();
         simulation.partially_release_memory();
-        let after = simulation.d_alp_data.d_memory_size_in_MB;
+        let after = simulation.d_alp_data.d_memory_size_in_MB.get();
         assert!((before - after - bytes as f64 / mb_bytes).abs() < 1.0e-12);
         assert!(simulation.d_seqi.is_empty());
         assert!(simulation.d_H_edge_max.is_empty());
         simulation.partially_release_memory();
-        assert_eq!(simulation.d_alp_data.d_memory_size_in_MB, after);
+        assert_eq!(simulation.d_alp_data.d_memory_size_in_MB.get(), after);
     }
 
     #[test]

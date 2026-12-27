@@ -351,7 +351,13 @@ impl DoubleIndexedBackend for DnaBackend<'_> {
         // bypasses every search_shape/update_table call. Retain that real
         // empty-ranking lifecycle rather than invent a nucleotide ranker.
         let ranking = if config.global_ranking_targets != 0 {
-            let count = usize::try_from(config.global_ranking_targets)
+            // Only db_filter reads this table (all slots stay empty), so the
+            // width can be capped at the database size without any effect.
+            let width = super::super::blastp::effective_global_ranking_targets(
+                config.global_ranking_targets,
+                self.sequence_count,
+            );
+            let count = usize::try_from(width)
                 .ok()
                 .and_then(|n| queries.len().checked_mul(n))
                 .ok_or_else(|| {

@@ -9,6 +9,55 @@ use crate::stats::sls_basic::{random_seed_from_time, round, Error, Tmax, Tmax4, 
 
 pub const mb_bytes: f64 = 1048576.0;
 
+/// C++ `alp_data::d_memory_size_in_MB`. Upstream's `alp` objects and arrays
+/// hold a pointer to the one `alp_data` and update this counter on every
+/// allocation and release; the simulation reads it to size its realization
+/// counts (`limit_by_memory`) and to stop at `d_max_mem`. The port's objects
+/// own clones of `alp_data`, so the counter is shared through an `Arc`: a
+/// clone of `alp_data` keeps counting into the same total, as in C++.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryCounter(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl MemoryCounter {
+    #[inline]
+    pub fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    #[inline]
+    pub fn set(&self, value: f64) {
+        self.0
+            .store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+    #[inline]
+    pub fn add(&self, value: f64) {
+        self.set(self.get() + value);
+    }
+    #[inline]
+    pub fn sub(&self, value: f64) {
+        self.set(self.get() - value);
+    }
+}
+
+impl std::ops::AddAssign<f64> for MemoryCounter {
+    #[inline]
+    fn add_assign(&mut self, value: f64) {
+        self.add(value);
+    }
+}
+
+impl std::ops::SubAssign<f64> for MemoryCounter {
+    #[inline]
+    fn sub_assign(&mut self, value: f64) {
+        self.sub(value);
+    }
+}
+
+impl PartialEq for MemoryCounter {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct struct_for_randomization {
     pub d_random_seed: i64,
@@ -59,7 +108,7 @@ pub struct alp_data {
     pub d_RR2_sum_elements: Vec<i64>,
     pub d_random_seed: i64,
     pub d_randout: String,
-    pub d_memory_size_in_MB: f64,
+    pub d_memory_size_in_MB: MemoryCounter,
     pub d_is: Option<Box<importance_sampling>>,
     pub d_r_i_dot: Vec<f64>,
     pub d_r_dot_j: Vec<f64>,
@@ -73,11 +122,13 @@ pub struct alp_data {
     pub d_rand_flag: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct array_positive<T> {
     pub d_step: i64,
     pub d_dim: i64,
     pub d_elem: Vec<T>,
+    /// C++ `d_alp_data` (memory accounting); `None` for arrays built without it.
+    pub d_mem: Option<MemoryCounter>,
 }
 
 impl<T> Default for array_positive<T> {
@@ -86,6 +137,34 @@ impl<T> Default for array_positive<T> {
             d_step: 10,
             d_dim: -1,
             d_elem: Vec::new(),
+            d_mem: None,
+        }
+    }
+}
+
+/// A clone is a second owner the C++ code never has; it does not count.
+impl<T: Clone> Clone for array_positive<T> {
+    fn clone(&self) -> Self {
+        Self {
+            d_step: self.d_step,
+            d_dim: self.d_dim,
+            d_elem: self.d_elem.clone(),
+            d_mem: None,
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for array_positive<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.d_step == other.d_step && self.d_dim == other.d_dim && self.d_elem == other.d_elem
+    }
+}
+
+/// C++ `~array_positive`: releases `(d_dim + 1)` elements from the counter.
+impl<T> Drop for array_positive<T> {
+    fn drop(&mut self) {
+        if let Some(mem) = &self.d_mem {
+            mem.sub(std::mem::size_of::<T>() as f64 * (self.d_dim + 1) as f64 / mb_bytes);
         }
     }
 }
@@ -94,22 +173,38 @@ impl<T> array_positive<T>
 where
     T: Copy + Default + AddAssign + From<u8>,
 {
-    pub fn new(_alp_data_: Option<&mut alp_data>) -> Result<Self, Error> {
-        Ok(Self::default())
+    pub fn new(alp_data_: Option<&mut alp_data>) -> Result<Self, Error> {
+        let mut result = Self::default();
+        result.d_mem = alp_data_.map(|data| data.d_memory_size_in_MB.clone());
+        Ok(result)
     }
 
+    pub fn with_counter(mem: &MemoryCounter) -> Self {
+        let mut result = Self::default();
+        result.d_mem = Some(mem.clone());
+        result
+    }
+
+    // Growth is rare; keep it out of line so the element accessors inline
+    // into the ALP hot loops (audit round 5 performance work).
+    #[cold]
+    #[inline(never)]
     pub fn increment_array(&mut self, ind_: i64) {
         let o_dim = self.d_dim;
-        while ind_ > self.d_dim {
+        loop {
             self.d_dim += self.d_step;
+            if ind_ <= self.d_dim {
+                break;
+            }
         }
-        let old_len = if o_dim < 0 { 0 } else { (o_dim + 1) as usize };
-        self.d_elem.resize((self.d_dim + 1) as usize, T::default());
-        for i in old_len..self.d_elem.len() {
-            self.d_elem[i] = T::from(0u8);
+        // New elements are zero, as in C++ (which zero-fills explicitly).
+        self.d_elem.resize((self.d_dim + 1) as usize, T::from(0u8));
+        if let Some(mem) = &self.d_mem {
+            mem.add(std::mem::size_of::<T>() as f64 * (self.d_dim - o_dim) as f64 / mb_bytes);
         }
     }
 
+    #[inline]
     pub fn set_elem(&mut self, ind_: i64, elem_: T) {
         if ind_ > self.d_dim {
             self.increment_array(ind_);
@@ -117,6 +212,7 @@ where
         self.d_elem[ind_ as usize] = elem_;
     }
 
+    #[inline]
     pub fn increase_elem_by_1(&mut self, ind_: i64) {
         if ind_ > self.d_dim {
             self.increment_array(ind_);
@@ -124,6 +220,7 @@ where
         self.d_elem[ind_ as usize] += T::from(1u8);
     }
 
+    #[inline]
     pub fn increase_elem_by_x(&mut self, ind_: i64, x_: T) {
         if ind_ > self.d_dim {
             self.increment_array(ind_);
@@ -132,13 +229,15 @@ where
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct array<T> {
     pub d_step: i64,
     pub d_dim: i64,
     pub d_ind0: i64,
     pub d_dim_plus_d_ind0: i64,
     pub d_elem: Vec<T>,
+    /// C++ `d_alp_data` (memory accounting); `None` for arrays built without it.
+    pub d_mem: Option<MemoryCounter>,
 }
 
 impl<T> Default for array<T> {
@@ -149,6 +248,40 @@ impl<T> Default for array<T> {
             d_ind0: 0,
             d_dim_plus_d_ind0: -1,
             d_elem: Vec::new(),
+            d_mem: None,
+        }
+    }
+}
+
+/// A clone is a second owner the C++ code never has; it does not count.
+impl<T: Clone> Clone for array<T> {
+    fn clone(&self) -> Self {
+        Self {
+            d_step: self.d_step,
+            d_dim: self.d_dim,
+            d_ind0: self.d_ind0,
+            d_dim_plus_d_ind0: self.d_dim_plus_d_ind0,
+            d_elem: self.d_elem.clone(),
+            d_mem: None,
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for array<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.d_step == other.d_step
+            && self.d_dim == other.d_dim
+            && self.d_ind0 == other.d_ind0
+            && self.d_dim_plus_d_ind0 == other.d_dim_plus_d_ind0
+            && self.d_elem == other.d_elem
+    }
+}
+
+/// C++ `~array`: releases `(d_dim + 1)` elements from the counter.
+impl<T> Drop for array<T> {
+    fn drop(&mut self) {
+        if let Some(mem) = &self.d_mem {
+            mem.sub(std::mem::size_of::<T>() as f64 * (self.d_dim + 1) as f64 / mb_bytes);
         }
     }
 }
@@ -157,37 +290,58 @@ impl<T> array<T>
 where
     T: Copy + Default + AddAssign + From<u8>,
 {
-    pub fn new(_alp_data_: Option<&mut alp_data>) -> Self {
-        Self::default()
+    pub fn new(alp_data_: Option<&mut alp_data>) -> Self {
+        let mut result = Self::default();
+        result.d_mem = alp_data_.map(|data| data.d_memory_size_in_MB.clone());
+        result
     }
 
+    pub fn with_counter(mem: &MemoryCounter) -> Self {
+        let mut result = Self::default();
+        result.d_mem = Some(mem.clone());
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
     pub fn increment_array_on_the_right(&mut self, ind_: i64) {
         let o_dim = self.d_dim;
-        while ind_ > self.d_dim_plus_d_ind0 {
+        loop {
             self.d_dim += self.d_step;
             self.d_dim_plus_d_ind0 += self.d_step;
+            if ind_ <= self.d_dim_plus_d_ind0 {
+                break;
+            }
         }
-        let old_len = if o_dim < 0 { 0 } else { (o_dim + 1) as usize };
-        self.d_elem.resize((self.d_dim + 1) as usize, T::default());
-        for i in old_len..self.d_elem.len() {
-            self.d_elem[i] = T::from(0u8);
+        self.d_elem.resize((self.d_dim + 1) as usize, T::from(0u8));
+        if let Some(mem) = &self.d_mem {
+            mem.add(std::mem::size_of::<T>() as f64 * (self.d_dim - o_dim) as f64 / mb_bytes);
         }
     }
 
+    /// Same layout as C++ (`jump` zeros, then the old elements), built with
+    /// a bulk copy instead of a zeroed buffer plus per-element writes.
+    #[cold]
+    #[inline(never)]
     pub fn increment_array_on_the_left(&mut self, ind_: i64) {
         let o_dim = self.d_dim;
-        while ind_ < self.d_ind0 {
+        loop {
             self.d_dim += self.d_step;
             self.d_ind0 -= self.d_step;
+            if ind_ >= self.d_ind0 {
+                break;
+            }
         }
         let jump = self.d_dim - o_dim;
+        if let Some(mem) = &self.d_mem {
+            mem.add(std::mem::size_of::<T>() as f64 * jump as f64 / mb_bytes);
+        }
         if jump > 0 {
-            let mut d_elem_new = vec![T::from(0u8); (self.d_dim + 1) as usize];
-            for i in 0..=o_dim {
-                if i >= 0 {
-                    d_elem_new[(i + jump) as usize] = self.d_elem[i as usize];
-                }
-            }
+            let old_len = if o_dim < 0 { 0 } else { (o_dim + 1) as usize };
+            let mut d_elem_new = Vec::with_capacity((self.d_dim + 1) as usize);
+            d_elem_new.resize(jump as usize, T::from(0u8));
+            d_elem_new.extend_from_slice(&self.d_elem[..old_len]);
+            d_elem_new.resize((self.d_dim + 1) as usize, T::from(0u8));
             self.d_elem = d_elem_new;
             self.d_dim_plus_d_ind0 = self.d_dim + self.d_ind0;
         }
@@ -206,12 +360,20 @@ where
             self.d_ind0 -= self.d_step;
         }
         self.d_dim = self.d_dim_plus_d_ind0 - self.d_ind0;
-        self.d_elem = vec![T::from(0u8); (self.d_dim + 1) as usize];
-        for i in a0..=a1 {
-            self.d_elem[(i - self.d_ind0) as usize] = a_.d_elem[(i - a0) as usize];
+        let len = (self.d_dim + 1) as usize;
+        let begin = (a0 - self.d_ind0) as usize;
+        let mut elems = Vec::with_capacity(len);
+        elems.resize(begin, T::from(0u8));
+        elems.extend_from_slice(&a_.d_elem[..(a1 - a0 + 1) as usize]);
+        elems.resize(len, T::from(0u8));
+        self.d_elem = elems;
+        // C++ counts the new buffer; a previous buffer is not released.
+        if let Some(mem) = &self.d_mem {
+            mem.add(std::mem::size_of::<T>() as f64 * (self.d_dim + 1) as f64 / mb_bytes);
         }
     }
 
+    #[inline]
     pub fn set_elem(&mut self, ind_: i64, elem_: T) {
         if ind_ > self.d_dim_plus_d_ind0 {
             self.increment_array_on_the_right(ind_);
@@ -222,6 +384,7 @@ where
         self.d_elem[(ind_ - self.d_ind0) as usize] = elem_;
     }
 
+    #[inline]
     pub fn increase_elem_by_1(&mut self, ind_: i64) {
         if ind_ > self.d_dim_plus_d_ind0 {
             self.increment_array_on_the_right(ind_);
@@ -739,7 +902,7 @@ impl alp_data {
         crate::stats::alp_random::seed(rand_);
         self.d_number_of_AA_smatr = self.d_number_of_AA;
         self.d_sentinels_flag = false;
-        self.d_memory_size_in_MB = 0.0;
+        self.d_memory_size_in_MB.set(0.0);
         self.d_smatr_symmetric_flag = false;
         for t in 0..self.d_number_of_AA as usize {
             if self.d_RR1[t] != self.d_RR2[t] {
@@ -771,6 +934,12 @@ impl alp_data {
             &self.d_RR2,
         )?;
         self.d_is = Some(Box::new(is));
+        // C++: importance_sampling's constructor counts its two tables, then
+        // alp_data adds sizeof(d_is) (a pointer).
+        self.d_memory_size_in_MB += (std::mem::size_of::<f64>() + 16) as f64
+            * self.d_number_of_AA as f64
+            / mb_bytes;
+        self.d_memory_size_in_MB += 8.0 / mb_bytes;
 
         self.d_r_i_dot = vec![0.0; self.d_number_of_AA as usize];
         self.d_r_dot_j = vec![0.0; self.d_number_of_AA as usize];
@@ -796,6 +965,9 @@ impl alp_data {
             }
         }
 
+        self.d_memory_size_in_MB +=
+            (std::mem::size_of::<f64>() as f64 * self.d_number_of_AA as f64 * 2.0) / mb_bytes;
+
         let tmp_size1 = i64::MAX as f64;
         let tmp_size = Tmin(
             tmp_size1,
@@ -820,7 +992,7 @@ impl alp_data {
         self.d_r_i_dot.clear();
         self.d_r_dot_j.clear();
         self.d_rand_all = None;
-        self.d_memory_size_in_MB = 0.0;
+        self.d_memory_size_in_MB.set(0.0);
     }
 
     pub fn check_out_file(out_file_name_: &str) -> Result<Option<bool>, Error> {

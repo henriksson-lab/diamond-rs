@@ -308,37 +308,7 @@ struct NativeDatabase {
     lengths: Vec<Loc>,
     /// Temporary copy of a stream input (`-`, a pipe or a /dev/fd path); the
     /// block source and the search owner reopen it instead of the stream.
-    _input_copy: Option<Arc<SpillFile>>,
-}
-
-/// The clustering workflows read their input several times (length sort,
-/// block loading, search owner), but a stream can be read only once, and
-/// stdin can be adopted only once. Upstream reads it once; copy such an input
-/// to a temporary file in that single read and use the copy afterwards.
-fn is_stream_input(path: &Path) -> bool {
-    if path == Path::new("-") || path.starts_with("/dev/") {
-        return true;
-    }
-    std::fs::metadata(source_c_path(path).as_ref())
-        .map(|metadata| !metadata.is_file() && !metadata.is_dir())
-        .unwrap_or(false)
-}
-
-fn copy_stream_input(
-    path: &Path,
-    options: &NativeOptions,
-    no_unlink: bool,
-) -> io::Result<Arc<SpillFile>> {
-    let (file, mut writer) = create_spill_file(options, no_unlink)?;
-    if path == Path::new("-") {
-        io::copy(&mut io::stdin().lock(), &mut writer)?;
-    } else {
-        let mut input = File::open(source_c_path(path).as_ref())
-            .map_err(|error| crate::util::io::FileOpenError::into_io(path, error))?;
-        io::copy(&mut input, &mut writer)?;
-    }
-    writer.flush()?;
-    Ok(file)
+    _input_copy: Option<super::cluster_database::StreamInputCopy>,
 }
 
 struct NativeBackend {
@@ -598,12 +568,16 @@ impl NativeBackend {
         self.load_path(Path::new(path))
     }
     fn load_path(&self, path: &Path) -> Result<NativeDatabase, String> {
-        let input_copy = if is_stream_input(path) {
-            Some(self.io_errors.capture(copy_stream_input(
-                path,
-                &self.options,
-                self.tuning.no_unlink,
-            ))?)
+        let input_copy = if super::cluster_database::is_stream_input(path) {
+            Some(
+                self.io_errors
+                    .capture(super::cluster_database::copy_stream_input(
+                        path,
+                        &self.options.tmpdir,
+                        self.options.file_buffer_size,
+                        self.tuning.no_unlink,
+                    ))?,
+            )
         } else {
             None
         };

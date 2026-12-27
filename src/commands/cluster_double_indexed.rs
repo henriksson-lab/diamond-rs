@@ -85,6 +85,10 @@ pub(super) fn run<'a>(
     config.block_size = None;
     config.scoring_matrix = Some(Arc::new(matrix.clone()));
     config.tuning.query_pre_sorted = true;
+    config.global_ranking_targets = blastp::effective_global_ranking_targets(
+        config.global_ranking_targets,
+        (owner.sequence_count as u64).max(database.len() as u64),
+    );
     let fallback_masker = (options.masker.is_none()
         && config.masking == crate::masking::MaskingMode::Tantan)
         .then(|| blastp::native_tantan_masker(&config, &matrix));
@@ -494,7 +498,7 @@ impl<'a> DoubleIndexedBackend for Backend<'a> {
                     &chunk,
                     &mut writer,
                     &matrix,
-                    &state.table,
+                    state.table,
                     q.query_range.start as u64,
                     &q.query_oids,
                     Some(&mut q.dictionary),
@@ -510,7 +514,7 @@ impl<'a> DoubleIndexedBackend for Backend<'a> {
                     &chunk,
                     &mut writer,
                     &matrix,
-                    &state.table,
+                    state.table,
                     q.query_range.start as u64,
                     &q.query_oids,
                     &mut q.aligned,

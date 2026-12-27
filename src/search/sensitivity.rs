@@ -884,6 +884,11 @@ pub fn setup_search_with_io_owner(
     })
 }
 
+/// Upper bound applied to a user `-c/--index-chunks` value (audit round 5).
+/// Upstream accepts any value; search results are independent of the chunk
+/// count, but memory and time scale with it (seed partitions = 2^seedp_bits).
+pub const MAX_INDEX_CHUNKS: u32 = 1024;
+
 /// Matches C++ `Search::seedp_bits(int, int, int, const Reduction&)`.
 pub fn seedp_bits(
     shape_weight: i32,

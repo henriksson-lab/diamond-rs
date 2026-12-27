@@ -13,8 +13,73 @@ use crate::data::sequence_file::{
     detect_type_source_with_buffer, AccessionIndex, SequenceFileConfig, SequenceFileFlags,
     SequenceFileType,
 };
-use std::path::PathBuf;
+use crate::util::io::source_c_path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Temporary copy of a stream input (`-`, a pipe or a /dev path). The
+/// clustering workflows read their database several times (metadata pass,
+/// rewind, block loading), but a stream can be read only once and stdin can
+/// be adopted only once. Upstream reads such an input once; the port copies it
+/// to a temporary file in that single read and reopens the copy afterwards.
+/// The copy is removed when the owner is dropped (unless `--no-unlink`).
+pub(crate) struct StreamInputCopy {
+    pub(crate) path: PathBuf,
+    no_unlink: bool,
+}
+
+impl Drop for StreamInputCopy {
+    fn drop(&mut self) {
+        if !self.no_unlink {
+            let _ = std::fs::remove_file(source_c_path(&self.path).as_ref());
+        }
+    }
+}
+
+/// True for `-`, paths under /dev/ and any existing non-regular, non-directory
+/// file (FIFO, character device, socket).
+pub(crate) fn is_stream_input(path: &Path) -> bool {
+    if path == Path::new("-") || path.starts_with("/dev/") {
+        return true;
+    }
+    std::fs::metadata(source_c_path(path).as_ref())
+        .map(|metadata| !metadata.is_file() && !metadata.is_dir())
+        .unwrap_or(false)
+}
+
+/// Copy a stream input byte for byte (compressed input stays compressed, so
+/// format detection on the copy sees exactly what it would see on the stream).
+pub(crate) fn copy_stream_input(
+    path: &Path,
+    tmpdir: &Path,
+    file_buffer_size: usize,
+    no_unlink: bool,
+) -> std::io::Result<StreamInputCopy> {
+    let data = crate::util::io::TempFileData::init_in(false, tmpdir, true)
+        .map_err(std::io::Error::other)?;
+    let copy = StreamInputCopy {
+        path: PathBuf::from(&data.name),
+        no_unlink,
+    };
+    drop(data);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(cfg!(windows))
+        .open(source_c_path(&copy.path).as_ref())
+        .map_err(|error| crate::util::io::FileOpenError::into_io(&copy.path, error))?;
+    let mut writer = std::io::BufWriter::with_capacity(file_buffer_size.max(1), file);
+    if path == Path::new("-") {
+        std::io::copy(&mut std::io::stdin().lock(), &mut writer)?;
+    } else {
+        let mut input = std::fs::File::open(source_c_path(path).as_ref())
+            .map_err(|error| crate::util::io::FileOpenError::into_io(path, error))?;
+        std::io::copy(&mut input, &mut writer)?;
+    }
+    writer.flush()?;
+    Ok(copy)
+}
 
 enum Source {
     Dmnd(Box<DatabaseFile>, OId),
@@ -124,6 +189,8 @@ pub(crate) struct NativeDatabase {
     accession_spool: Option<std::sync::Arc<crate::data::accession_spool::AccessionSpool>>,
     accession_table: Option<crate::util::tsv::Table>,
     errors: crate::util::io::IoErrorOwner,
+    /// Declared last: the source closes before the copy is unlinked.
+    _input_copy: Option<StreamInputCopy>,
 }
 
 impl NativeDatabase {
@@ -189,6 +256,7 @@ impl NativeDatabase {
             accession_spool: None,
             accession_table: None,
             errors: Default::default(),
+            _input_copy: None,
         })
     }
 
@@ -242,6 +310,18 @@ impl NativeDatabase {
         if let Some(size) = file_buffer_size {
             Vec::<u8>::new().try_reserve_exact(size).map_err(|_| std::io::Error::other("Failed to allocate sufficient memory. Please refer to the online wiki for instructions on memory usage."))?;
         }
+        // Metadata pass + rewind + later block loads read the input again.
+        let input_copy = if is_stream_input(path) {
+            Some(errors.capture_io(copy_stream_input(
+                path,
+                tmpdir,
+                file_buffer_size.unwrap_or(67_108_864),
+                no_unlink,
+            ))?)
+        } else {
+            None
+        };
+        let path = input_copy.as_ref().map_or(path, |copy| copy.path.as_path());
         let (kind, path) = detect_type_source_with_buffer(
             &[PathBuf::from(path)],
             flags,
@@ -342,6 +422,7 @@ impl NativeDatabase {
                 accession_spool: accession_spool.clone(),
                 accession_table: None,
                 errors: errors.clone(),
+                _input_copy: input_copy,
             })
         })();
         errors.capture_io(result)
