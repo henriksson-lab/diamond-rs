@@ -6,6 +6,7 @@ DIAMOND is a high-performance sequence aligner for protein and translated DNA se
 
 **This crate is under translation. Do not use it. Do not trust any text below**
 
+* 2026-12-27: Iterated audits for bugs, UB and panics: upstream bugs no longer replicated (documented in UPSTREAM_BUGS.md, decisions in AUDIT_DECISIONS.md), stricter input validation, lower memory use, NEON/SSE4.1 kernels and better multithreading
 * 2026-11-08: Missing translated parts being hooked up
 * 2026-10-13: More fixes
 * 2026-10-05: More fixes
