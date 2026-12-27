@@ -373,16 +373,135 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
         } else {
             None
         };
-        let mut capture = super::super::blastp::search_block(
-            &q.block_config,
-            records.clone(),
-            std::mem::take(&mut q.chunk.records),
-            q.chunk.translated.take(),
-            letters,
-            q.query_prepared,
-            masker.as_deref(),
-            round.ranking.take(),
-        )?;
+        // A single reference block holding every selected sequence (the
+        // `q.direct` case below) needs no cross-block merge: hand each query's
+        // matches to the writer as soon as the ordered sink releases it, as
+        // upstream's `align/align.cpp` does, instead of keeping the whole
+        // query block's HSPs until the block ends. The per-query steps are
+        // exactly the ones the direct path applies after the block (target
+        // tracking, `remap_direct`, taxonomy, `write_query_bytes`), in the
+        // same query order.
+        let stream_direct = !iterated
+            && config.global_ranking_targets == 0
+            && records.len() as u64 == selected_sequence_count
+            && !q.prepared
+            && q.chunk.translated.is_none();
+        let matrix = &self.matrix;
+        let mut stream_error = None;
+        let mut capture = if stream_direct {
+            let query_records = std::mem::take(&mut q.chunk.records);
+            let protein_oids = &q.chunk.protein_oids;
+            let prepared_self_aln_scores = &q.chunk.self_aln_scores;
+            let dictionary = &mut q.dictionary;
+            let aligned = &mut q.aligned;
+            let master_oids = &q.master_oids;
+            let output_oids = &q.output_oids;
+            let query_begin = q.query_begin;
+            let mark_aligned = config.auxiliary_output.enabled();
+            let records = &records;
+            let oids = &oids;
+            let references = &mut *references;
+            let writer = &mut *writer;
+            let stream_error = &mut stream_error;
+            let mut consume = |item: super::super::blastp::StreamedQuery<'_>| -> io::Result<()> {
+                let super::super::blastp::StreamedQuery {
+                    query_idx,
+                    record,
+                    mut matches,
+                    seeded,
+                    query_oids,
+                    query_self_aln_scores,
+                    target_oids,
+                    target_self_aln_scores,
+                } = item;
+                let result = (|| -> io::Result<()> {
+                    if let Some(tracker) = unaligned_targets {
+                        tracker.mark_matches(&matches, target_oids, oids)?;
+                    }
+                    if mark_aligned && matches.iter().any(|target| !target.hsps.is_empty()) {
+                        aligned[query_idx] = true;
+                    }
+                    dictionary.remap_direct_query(
+                        &mut matches,
+                        target_oids,
+                        target_self_aln_scores,
+                        records,
+                        oids,
+                    );
+                    references.load_matched_taxonomy(dictionary)?;
+                    if !seeded {
+                        return Ok(());
+                    }
+                    // `finish_query`'s view of this query after the capture
+                    // has been folded into the owner.
+                    let source_index = query_oids
+                        .get(query_idx)
+                        .map_or(query_idx, |&local| local as usize);
+                    let oid = if protein_oids.is_empty() {
+                        None
+                    } else {
+                        Some(protein_oids[source_index])
+                    };
+                    let output_oid = oid.unwrap_or_else(|| {
+                        query_begin
+                            + if query_oids.is_empty() {
+                                output_oids.get(query_idx).copied().unwrap_or(query_idx as u64)
+                            } else {
+                                master_oids
+                                    .get(source_index)
+                                    .copied()
+                                    .unwrap_or(query_idx as u64)
+                            }
+                    });
+                    let self_aln_scores = if query_self_aln_scores.is_empty() {
+                        prepared_self_aln_scores.as_slice()
+                    } else {
+                        query_self_aln_scores
+                    };
+                    writer.write_query_bytes(
+                        query_idx as u32,
+                        output_oid,
+                        &record.id,
+                        &record.sequence,
+                        &[record.sequence.as_slice()],
+                        None,
+                        record.quality.as_deref().unwrap_or(b""),
+                        crate::commands::search_output::query_self_aln_scores(self_aln_scores, query_idx, 1),
+                        matches,
+                        &*dictionary,
+                        matrix,
+                    )
+                })();
+                if let Err(error) = &result {
+                    *stream_error = Some(io::Error::new(error.kind(), error.to_string()));
+                }
+                result
+            };
+            super::super::blastp::search_block(
+                &q.block_config,
+                records.clone(),
+                query_records,
+                None,
+                letters,
+                q.query_prepared,
+                masker.as_deref(),
+                round.ranking.take(),
+                Some(&mut consume),
+            )
+        } else {
+            super::super::blastp::search_block(
+                &q.block_config,
+                records.clone(),
+                std::mem::take(&mut q.chunk.records),
+                q.chunk.translated.take(),
+                letters,
+                q.query_prepared,
+                masker.as_deref(),
+                round.ranking.take(),
+                None,
+            )
+        }
+        .map_err(|error| stream_error.take().unwrap_or(error))?;
         q.chunk.records = std::mem::take(&mut capture.queries);
         q.chunk.translated = capture.translated.take();
         q.query_prepared = true;

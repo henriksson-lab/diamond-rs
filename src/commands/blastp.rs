@@ -1710,6 +1710,28 @@ pub(crate) struct NativeSearchCapture {
     pub ranking: Option<NativeRankingState>,
 }
 
+/// One completed query handed to a [`QueryStream`] consumer, in query order,
+/// as soon as the ordered output sink releases it (upstream
+/// `align/align.cpp` pushes each query's output to the writer when it is
+/// aligned instead of retaining the whole block's matches).
+pub(crate) struct StreamedQuery<'a> {
+    /// Local query index (the `NativeSearchCapture::matches` index).
+    pub query_idx: usize,
+    pub record: &'a fasta::ByteFastaRecord,
+    pub matches: Vec<Match>,
+    pub seeded: bool,
+    /// The values `NativeSearchCapture` would carry after the block.
+    pub query_oids: &'a [u64],
+    pub query_self_aln_scores: &'a [f64],
+    pub target_oids: &'a [u64],
+    pub target_self_aln_scores: &'a [f64],
+}
+
+/// Per-query consumer for [`search_block`]. With a stream, the capture's
+/// `matches`/`seeded` stay empty; every other capture field is filled as
+/// usual.
+pub(crate) type QueryStream<'s> = dyn FnMut(StreamedQuery<'_>) -> io::Result<()> + Send + 's;
+
 /// Effective `-g/--global-ranking` width. The ranking table holds, per query,
 /// the best `N` distinct target OIDs (merge_hits deduplicates by OID), so a
 /// width above the database sequence count only adds slots that always stay
@@ -1767,6 +1789,7 @@ pub(crate) fn search_cluster_block(
         queries_prepared,
         options,
         None,
+        None,
     )
 }
 
@@ -1778,6 +1801,7 @@ pub(crate) fn search_cluster_block_ranked(
     queries_prepared: bool,
     options: ClusterSearchOptions<'_>,
     ranking: Option<NativeRankingState>,
+    stream: Option<&mut QueryStream<'_>>,
 ) -> io::Result<NativeSearchCapture> {
     let capture = std::sync::Mutex::new(NativeSearchCapture {
         ranking,
@@ -1806,6 +1830,7 @@ pub(crate) fn search_cluster_block_ranked(
         None,
         Some(&capture),
         queries_prepared,
+        stream,
     )?;
     capture
         .into_inner()
@@ -1821,6 +1846,7 @@ pub(crate) fn search_block(
     queries_prepared: bool,
     masker: Option<&crate::masking::tantan::TantanMasker>,
     ranking: Option<NativeRankingState>,
+    stream: Option<&mut QueryStream<'_>>,
 ) -> io::Result<NativeSearchCapture> {
     let capture = std::sync::Mutex::new(NativeSearchCapture {
         ranking,
@@ -1863,6 +1889,7 @@ pub(crate) fn search_block(
         translated,
         Some(&capture),
         queries_prepared,
+        stream,
     )?;
     capture
         .into_inner()
@@ -2581,6 +2608,11 @@ enum QueryOutput {
     Skip,
     Tabular { bytes: Vec<u8>, rows: u64 },
     Daa(Vec<Match>),
+    Stream {
+        matches: Vec<Match>,
+        seeded: bool,
+        rows: u64,
+    },
 }
 impl crate::align::native::QueryOutput for QueryOutput {
     fn buffered_size(&self) -> usize {
@@ -2593,7 +2625,7 @@ impl QueryOutput {
         match self {
             Self::Skip => 0,
             Self::Tabular { bytes, .. } => bytes.capacity(),
-            Self::Daa(matches) => {
+            Self::Daa(matches) | Self::Stream { matches, .. } => {
                 matches.capacity() * std::mem::size_of::<Match>()
                     + matches
                         .iter()
@@ -3079,6 +3111,7 @@ pub fn run(config: &BlastpConfig) -> io::Result<()> {
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -3524,6 +3557,7 @@ pub fn run_with_query_record_bytes(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -3565,6 +3599,7 @@ pub fn run_with_record_bytes(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -3597,6 +3632,7 @@ pub fn run_with_translated_query_block(
         Some(query_block),
         None,
         false,
+        None,
     )
 }
 
@@ -3706,6 +3742,7 @@ pub fn run_edges_in_memory_bytes(
                 None,
                 None,
                 false,
+                None,
             )?;
             let result = edges.lock().unwrap().clone();
             Ok(result)
@@ -3744,6 +3781,7 @@ fn run_impl(
     mut translated_query_block: Option<Block>,
     capture: Option<&std::sync::Mutex<NativeSearchCapture>>,
     queries_prepared: bool,
+    mut stream: Option<&mut QueryStream<'_>>,
 ) -> io::Result<()> {
     if rayon::current_thread_index().is_none() {
         return install_search_threads(config.threads, move || {
@@ -3767,6 +3805,7 @@ fn run_impl(
                 translated_query_block,
                 capture,
                 queries_prepared,
+                stream,
             )
         });
     }
@@ -5915,7 +5954,13 @@ fn run_impl(
         }
     }
 
-    if let Some(capture) = capture {
+    if stream.is_some() && (capture.is_none() || translated_groups.is_some()) {
+        return Err(io::Error::other(
+            "query streaming requires a protein capture search",
+        ));
+    }
+    let streaming = stream.is_some();
+    if let Some(capture) = capture.filter(|_| !streaming) {
         let count = translated_groups
             .as_ref()
             .map_or(query_records.len(), Vec::len);
@@ -6153,6 +6198,14 @@ fn run_impl(
                 target.is_synthetic_self_alignment()
                     || !same_sequence(query, &target.seq)
                     || db_ids.get(target_id) != query_rec.id.as_slice()
+            });
+        }
+        if streaming {
+            let rows = matches.iter().map(|target| target.hsps.len() as u64).sum();
+            return Ok(QueryOutput::Stream {
+                matches,
+                seeded: config.swipe_all || !query_hits.is_empty(),
+                rows,
             });
         }
         if let Some(capture) = capture {
@@ -6650,6 +6703,11 @@ fn run_impl(
         let emit = |query: usize, output: QueryOutput| -> io::Result<()> {
             match output {
                 QueryOutput::Skip => (),
+                QueryOutput::Stream { .. } => {
+                    return Err(io::Error::other(
+                        "query streaming requires a protein capture search",
+                    ));
+                }
                 QueryOutput::Tabular { bytes, rows } => {
                     total_alignments += rows;
                     text_writer
@@ -6706,6 +6764,26 @@ fn run_impl(
             let record = &query_records[query];
             match output {
                 QueryOutput::Skip => (),
+                QueryOutput::Stream {
+                    matches,
+                    seeded,
+                    rows,
+                } => {
+                    total_alignments += rows;
+                    let stream = stream
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("query stream missing"))?;
+                    stream(StreamedQuery {
+                        query_idx: query,
+                        record,
+                        matches,
+                        seeded,
+                        query_oids: edge_query_oids.as_deref().unwrap_or(&[]),
+                        query_self_aln_scores: &query_self_aln_scores,
+                        target_oids: edge_target_oids.as_deref().unwrap_or(&[]),
+                        target_self_aln_scores: &target_self_aln_scores,
+                    })?;
+                }
                 QueryOutput::Tabular { bytes, rows } => {
                     total_alignments += rows;
                     text_writer

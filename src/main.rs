@@ -3,6 +3,11 @@ use diamond::commands::dispatch::{self, NativeDispatchError};
 #[cfg(unix)]
 mod source_signals;
 
+// Return freed large buffers to the kernel (see `ReleasingAllocator`).
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static GLOBAL: diamond::util::system::ReleasingAllocator = diamond::util::system::ReleasingAllocator;
+
 fn main() {
     // Source inherits its parent's SIGPIPE policy. Rust's runtime changes it
     // before main, so the executable captures and restores the original value.

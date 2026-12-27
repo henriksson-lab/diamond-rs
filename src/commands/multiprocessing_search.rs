@@ -809,6 +809,7 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
                     *prepared || master_prepared,
                     masker.as_deref(),
                     None,
+                    None,
                 )?
             };
             chunk.records = std::mem::take(&mut capture.queries);

@@ -650,6 +650,86 @@ accepts go behind the opt-in `validateinput` cargo feature.
   the permitted values in upstream's order ("none, seg, tantan"; `0`/`1`
   are accepted but unlisted, as upstream). Applies to search, cluster and
   view (`dispatch_os.rs`, `view.rs`, `MaskingMode::parse`).
+- **P6-1: score-only endpoint DP ran scalar on arm64.** The SWIPE endpoint
+  kernels (`dp/swipe/simd_endpoint.rs`) existed only for AVX2, so on arm64
+  `--swipe`, `--global-ranking`, `--ext full`, realign and score-only
+  output used the scalar fallback (~20x slower than upstream). Added
+  `dp/swipe/simd_endpoint_neon.rs`: a generic kernel over NEON register
+  pairs (32 x i8 or 16 x i16, the AVX2 lane counts). It copies upstream
+  swipe: the DELTA bias, saturating arithmetic, the wrapping row counter,
+  "best == lane MAX" overflow (then promotion 8 -> 16 -> 32 bit, C-2), and
+  ties (last row within a column, first column across columns). The
+  standard profile uses `vqtbl2q_s8` on the (low, high) matrix rows, which
+  matches the AVX2 `pshufb`. CBS and custom profiles are gathered. Banded
+  and batched full-matrix entry points use the existing dispatchers. A new
+  `endpoint_full_many` refills lanes over any number of targets, like
+  upstream's AsyncTargetBuffer. Results do not depend on lane assignment,
+  and `full_matrix_output_order` already replays upstream's order. The
+  parallel swipe path on arm64 fetches `channels * 4` targets per call, so
+  the refill keeps all lanes busy. x86 keeps its chunked AVX2 path
+  (`cargo check --target x86_64-apple-darwin` passes, including tests).
+  Unit tests compare every kernel with a scalar saturating model on random
+  input: BLOSUM62/45, PAM30, CBS-adjusted matrices, semi-global, and the
+  8/16-bit saturation limits. CPU (user+sys) old -> new, upstream in
+  brackets:
+  - q20 `--swipe` 48.3 s -> 1.68 s [2.12 s];
+  - q50 swipe variants (p1/2/4, score-only/coords, cbs 0/2/3/4, BLOSUM45,
+    PAM30, gap 7/2, custom 22/2) ~120 s -> ~4.1 s each;
+  - long sequences 67 s -> 2.7 s; short sequences 7.8 s -> 0.75 s;
+  - blastx `--swipe` 1623 s -> 44 s;
+  - `--global-ranking` 3.02 -> 1.57 s [1.32 s];
+  - `--ext full` 2.87 -> 1.50 s;
+  - all-vs-all score-only 11.0 -> 6.8 s;
+  - realign 4.93 -> 3.02 s.
+
+  All outputs are byte-identical to the old build. These cases also equal
+  upstream: swipe q20, `--global-ranking`, `--ext full`, score-only,
+  coordinates, blastx score-only and default. Same results for cbs 0-4,
+  custom matrices, blastx, cluster, deepclust, linclust and realign. Cases
+  that fail do so identically in old, new and upstream (ALP failure for an
+  11/1 custom matrix, global ranking with cbs 3).
+- **P6-2: blastp captured a whole query block before writing.** The direct
+  (non-iterated, no global ranking, all targets) blastp path collected every
+  query's matches in `NativeSearchCapture` and wrote them in
+  `finish_query`, so an all-vs-all run held every alignment of the block.
+  `run_impl` now takes an optional per-query stream callback
+  (`StreamedQuery`, `QueryStream`). `LiveSink` already emits in query order
+  under its lock. `native_double_indexed::run_reference` uses the callback
+  for that case and writes each query immediately: unaligned-target marks,
+  aux `aligned` flags, `remap_direct_query`, incremental taxonomy load and
+  `write_query_bytes` with the oid and self-alignment scores
+  `finish_query` used. The dictionary and taxonomy are built incrementally
+  in query order, so ids and output are unchanged. Capture remains for
+  `--iterate`, global ranking, prepared/target-subset queries and blastx.
+  Clustering's direct case (`cluster_double_indexed`) now converts each
+  query's matches to edges as they arrive instead of capturing them. The
+  alias path moves its records instead of cloning them. All-vs-all peak RSS
+  (db.faa): -p 1/2/4 151/152/153 MB -> 80/81/84 MB, DAA 154 -> 94 MB. With
+  the P6-3 allocator it is 75 MB [upstream 66-70 MB]; output equals
+  upstream. Verified old vs new: formats 0/5/6 (also many fields)/100/101
+  (only the `@PG CL` binary path differs)/102/103/104, DAA + view, `--unal`,
+  `--un/--al` (+ formats), `-p 1/2/4`, blocked (`-b`, `-c 1`, DAA), several
+  query blocks, `-k 1/0`, `--top`, `--max-hsps`, `--query-cover`,
+  `--no-self-hits`, `--iterate`, `--global-ranking`, FASTA database,
+  stdout, gzip, blastx (`-F`, `--un`), sensitive.
+- **P6-3: cluster/deepclust peak memory ~2x upstream.** After P6-2 the
+  remaining difference was mostly the allocator, not live data. On current
+  macOS, freed large and small blocks stay dirty in the process footprint
+  ("Malloc Large/Small (empty)"), and `malloc_zone_pressure_relief`
+  returns 0 bytes (checked with a C test that freed 800 MB and got none
+  back). The search frees seed arrays and join buffers of a different size
+  after every index chunk, shape and clustering round. Upstream reuses
+  fixed seed buffers instead. In the last cascade round only 20 MB were
+  live but the footprint was 146 MB. The binary now installs
+  `util::system::ReleasingAllocator` (macOS only, `main.rs`): blocks of
+  1 MiB or more are `mmap`ed and `munmap`ed on free. Realloc first tries to
+  extend in place through an address hint, never with MAP_FIXED. Smaller
+  blocks use the system allocator. A 64 KiB threshold measured worse
+  (126 MB). Output does not depend on addresses, and CPU is unchanged
+  (self-search 9.3-10.8 s in both). Peak RSS old -> new [upstream]:
+  - cluster 194 -> 135 MB [90];
+  - deepclust 173 -> 130 MB [79];
+  - all-vs-all blastp 150 -> 75 MB [70].
 
 ### Decisions
 - **Upstream-only bugs recorded, port unaffected:** `--iterate` with more
@@ -669,3 +749,21 @@ accepts go behind the opt-in `validateinput` cargo feature.
   - Multiprocessing work-file names (`align_todo_0` vs `align_todo_000000`):
     the worker formats cannot be mixed between the builds anyway, and the
     upstream macOS build hangs (U2).
+
+### Open
+- **x86 endpoint DP has no lane-refill kernel.** `endpoint_full_many` is
+  arm64-only. x86 keeps the chunked AVX2 batches (already SIMD), so swipe
+  on x86 may idle lanes on mixed lengths. The output order is the same.
+- **blastx still captures the query block.** Translated queries need the
+  per-frame merge in `finish_query`, so streaming is not used for blastx.
+- **Cluster memory gap (~45 MB over upstream).** The remaining live data
+  is three copies of the input records (load_query, cascaded round,
+  search; ~2.4 MB each), separate query/target blocks (as upstream),
+  ~50 MB of retained small-block regions from the hash-join hit arrays
+  (below the 1 MiB threshold), and seed arrays plus join output at the end
+  of each join, which upstream also has.
+- **Cluster runs almost single-threaded.** `cluster -p 2/4` wall time is
+  about equal to CPU time (13-14 s; upstream 5 s wall, 10 s CPU), mostly
+  in the Linclust40 round. Not part of P6; needs its own profile.
+- **All-vs-all blastp CPU is ~1.8x upstream** (9.3-10.8 s vs 5.4-5.6 s,
+  db.faa -p 2) and unchanged by this round.

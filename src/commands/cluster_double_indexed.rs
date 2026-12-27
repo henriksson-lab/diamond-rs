@@ -52,6 +52,39 @@ struct ReferenceOwner {
     target_oids: Vec<u64>,
     alias: bool,
 }
+/// One query's direct-block matches as in-memory edges (first HSP per target).
+fn matches_to_edges(
+    matches: &[crate::align::hsp::Match],
+    query_oid: u64,
+    query: &[crate::basic::value::Letter],
+    dictionary: &ReferenceDictionary,
+    database: &[FastaRecord],
+) -> Vec<InMemorySearchEdge> {
+    let mut query_edges = Vec::new();
+    for target in matches {
+        let Some(hsp) = target.hsps.first() else {
+            continue;
+        };
+        let target_id = target.target_block_id as usize;
+        let subject_oid = dictionary.original_oid(target_id);
+        let subject = database
+            .get(subject_oid as usize)
+            .map_or(&[][..], |record| record.sequence.as_slice());
+        query_edges.push(InMemorySearchEdge {
+            edge: crate::output::edge::EdgeData {
+                query: query_oid,
+                target: dictionary.original_oid(target_id),
+                qcovhsp: hsp.query_cover_percent(query.len() as u32) as f32,
+                scovhsp: hsp.subject_cover_percent(dictionary.length(target_id) as u32) as f32,
+                evalue: hsp.corrected_bit_score,
+            },
+            approx_id: hsp.approx_id_percent(query, subject),
+            identity: hsp.id_percent(),
+        });
+    }
+    query_edges
+}
+
 fn next_range(records: &[FastaRecord], begin: usize, budget: u64) -> Option<Range<usize>> {
     if begin >= records.len() {
         return None;
@@ -325,8 +358,12 @@ impl<'a> DoubleIndexedBackend for Backend<'a> {
             if q.config.tuning.setup.lin_stage1_query {
                 round.reference_cursor = q.query_range.end;
             }
+            // The aliased block searches the reference copy only
+            // (`run_reference` passes no query records and replaces
+            // `q.records` with the capture's queries), so move the owner's
+            // records instead of keeping a third copy alive during the search.
             Ok(Some(ReferenceOwner {
-                targets: q.records.clone(),
+                targets: std::mem::take(&mut q.records),
                 target_oids: q.query_oids.clone(),
                 alias: true,
             }))
@@ -363,19 +400,105 @@ impl<'a> DoubleIndexedBackend for Backend<'a> {
             state.reference_begin = target_oids.first().copied().unwrap_or(0);
             state.reference_oids = Some(target_oids.clone().into());
         }
-        let mut capture = blastp::search_cluster_block_ranked(
-            &q.config,
-            targets.clone(),
-            if alias {
-                None
-            } else {
-                Some(std::mem::take(&mut q.records))
-            },
-            database_letters,
-            q.query_prepared,
-            round.options,
-            round.ranking.take(),
-        )?;
+        let physical_target_oids = || {
+            target_oids
+                .iter()
+                .map(|&oid| {
+                    if owner.accessions.is_some() {
+                        owner.original_oids[oid as usize]
+                    } else {
+                        oid
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        // Single block holding the whole database (the `q.direct` case
+        // below): convert each query's matches to edges as soon as the
+        // ordered sink releases it, instead of retaining every Match (HSPs,
+        // transcripts, target sequence) of the query block until the block
+        // ends. Same per-query steps and order as the direct path after the
+        // block: target tracking, aligned flags, `remap_direct`, statistics,
+        // edge conversion.
+        let stream_direct = !iterated
+            && q.config.global_ranking_targets == 0
+            && targets.len() == database.len();
+        let query_records = if alias {
+            None
+        } else {
+            Some(std::mem::take(&mut q.records))
+        };
+        let mut capture = if stream_direct {
+            let tracker_oids = unaligned_targets.map(|_| physical_target_oids());
+            let remap_query_oids = !q.prepared && !alias;
+            let mark_aligned = q.config.auxiliary_output.enabled();
+            let original_query_oids = &q.query_oids;
+            let dictionary = &mut q.dictionary;
+            let aligned = &mut q.aligned;
+            let edges = &mut self.edges;
+            let targets = &targets;
+            let target_oids = &target_oids;
+            let mut consume = |item: blastp::StreamedQuery<'_>| -> io::Result<()> {
+                let blastp::StreamedQuery {
+                    query_idx,
+                    record,
+                    mut matches,
+                    query_oids,
+                    target_oids: local_target_oids,
+                    target_self_aln_scores,
+                    ..
+                } = item;
+                if let (Some(tracker), Some(oids)) = (unaligned_targets, tracker_oids.as_ref()) {
+                    tracker.mark_matches(&matches, local_target_oids, oids)?;
+                }
+                if mark_aligned {
+                    aligned[query_idx] |= matches.iter().any(|target| !target.hsps.is_empty());
+                }
+                dictionary.remap_direct_query(
+                    &mut matches,
+                    local_target_oids,
+                    target_self_aln_scores,
+                    targets,
+                    target_oids,
+                );
+                crate::basic::statistics::merge_statistics(&blastp::generated_output_statistics(
+                    &matches,
+                ));
+                let query_oid = if remap_query_oids {
+                    original_query_oids[query_oids[query_idx] as usize]
+                } else {
+                    original_query_oids[query_idx]
+                };
+                edges.extend(matches_to_edges(
+                    &matches,
+                    query_oid,
+                    &record.sequence,
+                    dictionary,
+                    database,
+                ));
+                Ok(())
+            };
+            blastp::search_cluster_block_ranked(
+                &q.config,
+                targets.clone(),
+                query_records,
+                database_letters,
+                q.query_prepared,
+                round.options,
+                round.ranking.take(),
+                Some(&mut consume),
+            )?
+        } else {
+            blastp::search_cluster_block_ranked(
+                &q.config,
+                targets.clone(),
+                query_records,
+                database_letters,
+                q.query_prepared,
+                round.options,
+                round.ranking.take(),
+                None,
+            )?
+        };
         if !q.prepared && !alias {
             q.query_oids = capture
                 .query_oids
@@ -392,17 +515,7 @@ impl<'a> DoubleIndexedBackend for Backend<'a> {
         q.prepared = true;
         q.query_prepared = true;
         if let Some(tracker) = &unaligned_targets {
-            let physical_oids = target_oids
-                .iter()
-                .map(|&oid| {
-                    if owner.accessions.is_some() {
-                        owner.original_oids[oid as usize]
-                    } else {
-                        oid
-                    }
-                })
-                .collect::<Vec<_>>();
-            tracker.mark_capture(&capture, &physical_oids)?;
+            tracker.mark_capture(&capture, &physical_target_oids())?;
         }
         if q.config.global_ranking_targets != 0 {
             round.ranking = capture.ranking.take();
@@ -553,31 +666,13 @@ impl<'a> DoubleIndexedBackend for Backend<'a> {
         let edges = &mut self.edges;
         let format = OutputFormat::edge();
         let convert_edges = |(query_id, matches): (usize, Vec<crate::align::hsp::Match>)| {
-            let mut query_edges = Vec::new();
-            let query = &q.records[query_id].sequence;
-            for target in matches {
-                let Some(hsp) = target.hsps.first() else {
-                    continue;
-                };
-                let target_id = target.target_block_id as usize;
-                let subject_oid = q.dictionary.original_oid(target_id);
-                let subject = database
-                    .get(subject_oid as usize)
-                    .map_or(&[][..], |record| record.sequence.as_slice());
-                query_edges.push(InMemorySearchEdge {
-                    edge: crate::output::edge::EdgeData {
-                        query: q.query_oids[query_id],
-                        target: q.dictionary.original_oid(target_id),
-                        qcovhsp: hsp.query_cover_percent(query.len() as u32) as f32,
-                        scovhsp: hsp.subject_cover_percent(q.dictionary.length(target_id) as u32)
-                            as f32,
-                        evalue: hsp.corrected_bit_score,
-                    },
-                    approx_id: hsp.approx_id_percent(query, subject),
-                    identity: hsp.id_percent(),
-                });
-            }
-            Ok::<_, io::Error>(query_edges)
+            Ok::<_, io::Error>(matches_to_edges(
+                &matches,
+                q.query_oids[query_id],
+                &q.records[query_id].sequence,
+                &q.dictionary,
+                database,
+            ))
         };
 
         if let Some(matches) = q.direct.take() {

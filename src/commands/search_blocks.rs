@@ -127,24 +127,39 @@ impl ReferenceDictionary {
         oids: &[u64],
     ) {
         for matches in &mut capture.matches {
-            for target in matches {
-                let local = capture
-                    .target_oids
+            self.remap_direct_query(
+                matches,
+                &capture.target_oids,
+                &capture.target_self_aln_scores,
+                references,
+                oids,
+            );
+        }
+    }
+    /// `remap_direct` for one query's matches, in the same order.
+    fn remap_direct_query(
+        &mut self,
+        matches: &mut [Match],
+        target_oids: &[u64],
+        target_self_aln_scores: &[f64],
+        references: &[FastaRecord],
+        oids: &[u64],
+    ) {
+        for target in matches {
+            let local = target_oids
+                .get(target.target_block_id as usize)
+                .copied()
+                .unwrap_or(target.target_block_id as u64) as usize;
+            let original = oids[local];
+            target.target_block_id = self.insert(
+                original,
+                &references[local],
+                target_self_aln_scores
                     .get(target.target_block_id as usize)
-                    .copied()
-                    .unwrap_or(target.target_block_id as u64) as usize;
-                let original = oids[local];
-                target.target_block_id = self.insert(
-                    original,
-                    &references[local],
-                    capture
-                        .target_self_aln_scores
-                        .get(target.target_block_id as usize)
-                        .copied(),
-                    false,
-                ) as u32;
-                target.target_oid = original;
-            }
+                    .copied(),
+                false,
+            ) as u32;
+            target.target_oid = original;
         }
     }
     fn write_block(
@@ -639,26 +654,27 @@ impl UnalignedTargets {
         Self::with_count(config, records.len())
     }
     fn mark_capture(&self, capture: &NativeSearchCapture, oids: &[u64]) -> io::Result<()> {
+        for matches in &capture.matches {
+            self.mark_matches(matches, &capture.target_oids, oids)?;
+        }
+        Ok(())
+    }
+    /// `mark_capture` for one query's (not yet remapped) matches.
+    fn mark_matches(&self, matches: &[Match], target_oids: &[u64], oids: &[u64]) -> io::Result<()> {
         let mut aligned = self
             .aligned
             .lock()
             .map_err(|_| io::Error::other("Target tracking lock poisoned."))?;
-        for matches in &capture.matches {
-            for target in matches {
-                let sorted = target.target_block_id as usize;
-                let local = capture
-                    .target_oids
-                    .get(sorted)
-                    .copied()
-                    .unwrap_or(sorted as u64) as usize;
-                let oid = *oids
-                    .get(local)
-                    .ok_or_else(|| io::Error::other("Target tracking OID outside block."))?;
-                if oid >= aligned.size() {
-                    return Err(io::Error::other("Target tracking OID outside database."));
-                }
-                aligned.set(oid as usize);
+        for target in matches {
+            let sorted = target.target_block_id as usize;
+            let local = target_oids.get(sorted).copied().unwrap_or(sorted as u64) as usize;
+            let oid = *oids
+                .get(local)
+                .ok_or_else(|| io::Error::other("Target tracking OID outside block."))?;
+            if oid >= aligned.size() {
+                return Err(io::Error::other("Target tracking OID outside database."));
             }
+            aligned.set(oid as usize);
         }
         Ok(())
     }

@@ -8,6 +8,10 @@
 use super::simd_trace::TraceTarget;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::basic::value::AMINO_ACID_COUNT;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "simd_endpoint_neon.rs"]
+mod neon;
 use crate::basic::value::{Letter, LETTER_MASK};
 use crate::stats::score_matrix::ScoreMatrix;
 
@@ -50,6 +54,14 @@ pub struct EndpointScratch {
     score16: Vec<arch::__m256i>,
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     hgap16: Vec<arch::__m256i>,
+    #[cfg(target_arch = "aarch64")]
+    score8: Vec<neon::V8>,
+    #[cfg(target_arch = "aarch64")]
+    hgap8: Vec<neon::V8>,
+    #[cfg(target_arch = "aarch64")]
+    score16: Vec<neon::V16>,
+    #[cfg(target_arch = "aarch64")]
+    hgap16: Vec<neon::V16>,
     i32_score: Vec<i32>,
     i32_hgap: Vec<i32>,
 }
@@ -118,7 +130,14 @@ pub fn endpoint_batch_avx2_i8(
             }
         })
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !neon::available() {
+            return None;
+        }
+        Some(neon::banded_i8(query, targets, matrix, cbs, semi_global, scratch))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (query, targets, matrix, cbs, semi_global, scratch);
         None
@@ -188,7 +207,14 @@ pub fn endpoint_batch_avx2_i16(
             }
         })
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !neon::available() {
+            return None;
+        }
+        Some(neon::banded_i16(query, targets, matrix, cbs, semi_global, scratch))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (query, targets, matrix, cbs, semi_global, scratch);
         None
@@ -319,7 +345,14 @@ pub(super) fn endpoint_full_batch_avx2_i8_with_row_counter(
             }
         })
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !neon::available() {
+            return None;
+        }
+        Some(neon::full_i8(query, targets, matrix, cbs, semi_global, track_query, scratch))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (
             query,
@@ -457,7 +490,14 @@ pub(super) fn endpoint_full_batch_avx2_i16_with_row_counter(
             }
         })
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !neon::available() {
+            return None;
+        }
+        Some(neon::full_i16(query, targets, matrix, cbs, semi_global, track_query, scratch))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (
             query,
@@ -473,7 +513,73 @@ pub(super) fn endpoint_full_batch_avx2_i16_with_row_counter(
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+/// Full-matrix (`full_swipe.h`) score/endpoint pass over any number of
+/// targets with upstream's lane refill. Fills `out` in target order with
+/// each target's endpoint and whether its byte/word lane saturated (such
+/// targets must be promoted to the next score bin). Returns `false` when no
+/// refilling kernel exists for this architecture or argument shape; callers
+/// then use the batched kernels above.
+pub(super) fn endpoint_full_many(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    matrix_scale: i32,
+    track_query: bool,
+    score_bin: usize,
+    scratch: &mut EndpointScratch,
+    out: &mut Vec<(Endpoint, bool)>,
+) -> bool {
+    if score_bin > 1 || (!cbs.is_empty() && cbs.len() < query.len()) {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !neon::available() {
+            return false;
+        }
+        let max_rows = match (score_bin, semi_global) {
+            (0, true) => i8::MAX as usize,
+            (0, false) => u8::MAX as usize,
+            (_, true) => i16::MAX as usize,
+            (_, false) => u16::MAX as usize,
+        };
+        assert!(
+            !track_query || query.len() <= max_rows,
+            "Query length exceeds row counter maximum."
+        );
+        assert!(matrix_scale == 1, "Matrix scale != 1.0 not supported.");
+        neon::full_many(
+            query,
+            targets,
+            matrix,
+            cbs,
+            semi_global,
+            track_query,
+            score_bin == 1,
+            scratch,
+            out,
+        );
+        true
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (
+            query,
+            targets,
+            matrix,
+            semi_global,
+            matrix_scale,
+            track_query,
+            scratch,
+            out,
+        );
+        false
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Clone, Copy)]
 struct Geometry<const LANES: usize> {
     band: usize,
@@ -484,7 +590,7 @@ struct Geometry<const LANES: usize> {
     columns: usize,
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 fn geometry<const LANES: usize>(query_len: usize, targets: &[TraceTarget<'_>]) -> Geometry<LANES> {
     let band = targets
         .iter()
@@ -1039,6 +1145,7 @@ unsafe fn endpoint_i8_impl<
     out
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 fn scores_decode_i8(value: i8, delta: i8) -> i32 {
     value as i32 - delta as i32
@@ -1405,7 +1512,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         return;
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let mut state = 0x51de_cafe_u64;
@@ -1473,7 +1580,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         return;
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let adjusted = TargetMatrix::new(
@@ -1518,7 +1625,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         return;
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 100_000).unwrap();
         let q8 = vec![0; 40];
@@ -1548,7 +1655,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         return;
         // Pinned upstream counterexample: DELTA=0's saturating recurrence
         // selects the second query residue, whereas an added h=max(h,0)
@@ -1579,7 +1686,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         return;
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let query = vec![0, 0, 0, 0];
@@ -1604,7 +1711,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
         return;
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let query: Vec<_> = (0..23).map(|i| (i * 7 % 20) as Letter).collect();
@@ -1646,5 +1753,356 @@ mod tests {
                 oracle(&query, targets[lane], &matrix, &[])
             );
         }
+    }
+
+    /// Scalar model of the byte/word full-matrix vector recurrence
+    /// (`full_i8_impl` / `full_i16_impl`, upstream `full_swipe.h`): signed
+    /// lanes saturating at `[low, high]`, DELTA = low (local) or 0
+    /// (semi-global), last-row tie rule within a column, first column across
+    /// columns. Returns the endpoint and whether the lane saturated.
+    fn full_model(
+        query: &[Letter],
+        target: TraceTarget<'_>,
+        matrix: &ScoreMatrix,
+        cbs: &[i8],
+        semi_global: bool,
+        wide: bool,
+    ) -> (Endpoint, bool) {
+        let (low, high) = if wide {
+            (i16::MIN as i32, i16::MAX as i32)
+        } else {
+            (i8::MIN as i32, i8::MAX as i32)
+        };
+        let sat = |v: i32| v.clamp(low, high);
+        let wrap = |v: i32| if wide { v as i16 as i32 } else { v as i8 as i32 };
+        let delta = if semi_global { 0 } else { low };
+        let go = wrap(matrix.gap_open() + matrix.gap_extend());
+        let ge = wrap(matrix.gap_extend());
+        let mut score_row = vec![delta; query.len() + 1];
+        let mut hgap = vec![delta; query.len() + 1];
+        let (mut best, mut query_end, mut subject_end) = (delta, 0, 0);
+        for (column, &sl) in target.subject.iter().enumerate() {
+            let sl = (sl & LETTER_MASK) as usize;
+            let mut diagonal = score_row[0];
+            score_row[0] = delta;
+            hgap[0] = delta;
+            let mut vertical = delta;
+            let (mut col_best, mut row_counter, mut row_max) = (delta, delta, delta);
+            for (q, &ql) in query.iter().enumerate() {
+                let ql = (ql & LETTER_MASK) as usize;
+                let next = score_row[q + 1];
+                let mut subst = match target.matrix {
+                    Some(adjusted) => adjusted.scores[sl * 32 + ql] as i32,
+                    None if wide => matrix.matrix16()[ql * 32 + sl] as i32,
+                    None => matrix.matrix8()[ql * 32 + sl] as i32,
+                };
+                if !cbs.is_empty() {
+                    subst = sat(subst + cbs[q] as i32);
+                }
+                let score = sat(diagonal + subst).max(hgap[q + 1]).max(vertical);
+                col_best = col_best.max(score);
+                if col_best == score {
+                    row_max = row_counter;
+                }
+                row_counter = sat(row_counter + 1);
+                let opened = sat(score - go);
+                hgap[q + 1] = sat(hgap[q + 1] - ge).max(opened);
+                vertical = sat(vertical - ge).max(opened);
+                score_row[q + 1] = score;
+                diagonal = next;
+            }
+            if col_best > best {
+                best = col_best;
+                query_end = row_max - delta + 1;
+                subject_end = column as i32 + 1;
+            }
+        }
+        (
+            Endpoint {
+                score: best - delta,
+                query_end,
+                subject_end,
+            },
+            best == high,
+        )
+    }
+
+    fn random_letters(next: &mut impl FnMut() -> u32, len: usize, alphabet: u32) -> Vec<Letter> {
+        (0..len)
+            .map(|_| {
+                let letter = (next() % alphabet) as Letter;
+                if next() % 17 == 0 {
+                    letter | SEED_MASK
+                } else {
+                    letter
+                }
+            })
+            .collect()
+    }
+
+    /// The batched and the lane-refilling full-matrix kernels against the
+    /// scalar saturating model: random lengths (including targets longer
+    /// than the query and single letters), CBS, semi-global, mixed adjusted
+    /// lanes, and a high-scoring adjusted matrix and long identical pairs
+    /// that saturate both the byte and the word tier.
+    #[test]
+    fn full_matrix_kernels_match_scalar_model_on_random_and_saturating_input() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        return;
+        let matrices = [
+            ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap(),
+            ScoreMatrix::new("BLOSUM45", 14, 2, 0, 1, 10_000).unwrap(),
+            ScoreMatrix::new("PAM30", 9, 1, 0, 1, 10_000).unwrap(),
+        ];
+        let strong = TargetMatrix::new(
+            (0..1024)
+                .map(|i| if i / 32 == i % 32 { 120 } else { -7 })
+                .collect(),
+            -7,
+            120,
+        );
+        let mild = TargetMatrix::new(
+            (0..1024).map(|i| ((i * 7) % 13) as i8 - 6).collect(),
+            -6,
+            6,
+        );
+        let mut state = 0x9e37_79b9_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut scratch = EndpointScratch::default();
+        let mut many = Vec::new();
+        let mut saturated_seen = [0usize; 2];
+        for iteration in 0..120 {
+            let matrix = &matrices[iteration % matrices.len()];
+            let semi_global = iteration % 5 == 3;
+            let max_rows = if semi_global { 127 } else { 255 };
+            let qlen = 1 + next() as usize % max_rows.min(220);
+            let query = random_letters(&mut next, qlen, 25);
+            let cbs: Vec<i8> = if iteration % 3 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
+            };
+            let count = 1 + next() as usize % 70;
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|lane| {
+                    if lane % 11 == 5 {
+                        // Identical to the query: saturates the byte tier.
+                        query.clone()
+                    } else {
+                        let len = 1 + next() as usize % 300;
+                        random_letters(&mut next, len, 25)
+                    }
+                })
+                .collect();
+            let adjusted: Vec<Option<&TargetMatrix>> = (0..count)
+                .map(|lane| match (iteration % 4, lane % 7) {
+                    (1, 2) => Some(&strong),
+                    (1, 4) | (2, _) => Some(&mild),
+                    _ => None,
+                })
+                .collect();
+            let targets: Vec<_> = subjects
+                .iter()
+                .zip(&adjusted)
+                .map(|(subject, &matrix)| TraceTarget {
+                    subject,
+                    d_begin: -(subject.len() as i32 - 1),
+                    d_end: qlen as i32,
+                    matrix,
+                    matrix_scale: 1,
+                })
+                .collect();
+            for (wide, lanes) in [(false, 32usize), (true, 16usize)] {
+                let expected: Vec<_> = targets
+                    .iter()
+                    .map(|&target| full_model(&query, target, matrix, &cbs, semi_global, wide))
+                    .collect();
+                for (index, &(_, saturated)) in expected.iter().enumerate() {
+                    if saturated {
+                        saturated_seen[wide as usize] += 1;
+                    }
+                    let _ = index;
+                }
+                for track in [true, false] {
+                    for (chunk_index, chunk) in targets.chunks(lanes).enumerate() {
+                        let batch = if wide {
+                            endpoint_full_batch_avx2_i16_with_row_counter(
+                                &query, chunk, matrix, &cbs, semi_global, 1, track, &mut scratch,
+                            )
+                        } else {
+                            endpoint_full_batch_avx2_i8_with_row_counter(
+                                &query, chunk, matrix, &cbs, semi_global, 1, track, &mut scratch,
+                            )
+                        }
+                        .unwrap();
+                        for lane in 0..chunk.len() {
+                            let (want, saturated) = expected[chunk_index * lanes + lane];
+                            assert_eq!(
+                                batch.overflow_mask & (1 << lane) != 0,
+                                saturated,
+                                "it {iteration} wide {wide} lane {lane}"
+                            );
+                            if !saturated {
+                                let mut want = want;
+                                if !track {
+                                    want.query_end = 1;
+                                }
+                                assert_eq!(batch.endpoints[lane], want, "it {iteration} wide {wide}");
+                            }
+                        }
+                    }
+                    if endpoint_full_many(
+                        &query,
+                        &targets,
+                        matrix,
+                        &cbs,
+                        semi_global,
+                        1,
+                        track,
+                        wide as usize,
+                        &mut scratch,
+                        &mut many,
+                    ) {
+                        assert_eq!(many.len(), targets.len());
+                        for (index, &(got, saturated)) in many.iter().enumerate() {
+                            let (mut want, want_saturated) = expected[index];
+                            assert_eq!(saturated, want_saturated, "many it {iteration} #{index}");
+                            if !saturated {
+                                if !track {
+                                    want.query_end = 1;
+                                }
+                                assert_eq!(got, want, "many it {iteration} wide {wide} #{index}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saturated_seen[0] > 20, "{saturated_seen:?}");
+
+        // Word tier: semi-global saturates at 32767; without a row counter
+        // the query may exceed the byte/word row limits.
+        let matrix = &matrices[0];
+        let query = random_letters(&mut next, 400, 25);
+        let other = random_letters(&mut next, 333, 25);
+        let targets: Vec<_> = [(&query, Some(&strong)), (&other, Some(&strong)), (&query, None)]
+            .into_iter()
+            .map(|(subject, matrix)| TraceTarget {
+                subject,
+                d_begin: -(subject.len() as i32 - 1),
+                d_end: query.len() as i32,
+                matrix,
+                matrix_scale: 1,
+            })
+            .collect();
+        let batch = endpoint_full_batch_avx2_i16_with_row_counter(
+            &query, &targets, matrix, &[], true, 1, false, &mut scratch,
+        )
+        .unwrap();
+        let mut flags = Vec::new();
+        for (lane, &target) in targets.iter().enumerate() {
+            let (mut want, saturated) = full_model(&query, target, matrix, &[], true, true);
+            want.query_end = 1;
+            flags.push(saturated);
+            assert_eq!(batch.overflow_mask & (1 << lane) != 0, saturated);
+            if !saturated {
+                assert_eq!(batch.endpoints[lane], want);
+            }
+        }
+        assert_eq!(flags, [true, false, false]);
+        if endpoint_full_many(&query, &targets, matrix, &[], true, 1, false, 1, &mut scratch, &mut many) {
+            assert_eq!(many.iter().map(|&(_, s)| s).collect::<Vec<_>>(), flags);
+            assert_eq!(many[1].0, batch.endpoints[1]);
+            assert_eq!(many[2].0, batch.endpoints[2]);
+        }
+    }
+
+    /// Banded byte/word kernels promote exactly the lanes whose exact local
+    /// score reaches the tier limit and match the oracle everywhere else.
+    #[test]
+    fn banded_kernels_saturate_at_tier_limits_on_random_input() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        return;
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let strong = TargetMatrix::new(
+            (0..1024)
+                .map(|i| if i / 32 == i % 32 { 100 } else { -5 })
+                .collect(),
+            -5,
+            100,
+        );
+        let mut state = 0x0123_4567_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let mut scratch = EndpointScratch::default();
+        let mut saturated = [0usize; 2];
+        for iteration in 0..80 {
+            let qlen = 20 + next() as usize % 400;
+            let query = random_letters(&mut next, qlen, 25);
+            let cbs: Vec<i8> = (0..qlen).map(|_| (next() % 5) as i8 - 2).collect();
+            let count = 1 + next() as usize % 16;
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|lane| {
+                    if lane % 4 == 1 {
+                        query.clone()
+                    } else {
+                        let len = 5 + next() as usize % 400;
+                        random_letters(&mut next, len, 25)
+                    }
+                })
+                .collect();
+            let targets: Vec<_> = subjects
+                .iter()
+                .enumerate()
+                .map(|(lane, subject)| {
+                    let begin = if lane % 4 == 1 {
+                        -((next() % 20) as i32)
+                    } else {
+                        (next() % 41) as i32 - 20
+                    };
+                    TraceTarget {
+                        subject,
+                        d_begin: begin,
+                        d_end: begin + 1 + (next() % 60) as i32,
+                        matrix: (iteration % 3 == 1 && lane % 3 == 0).then_some(&strong),
+                        matrix_scale: 1,
+                    }
+                })
+                .collect();
+            for (wide, limit) in [(false, 255), (true, 65535)] {
+                let batch = if wide {
+                    endpoint_batch_avx2_i16(&query, &targets, &matrix, &cbs, false, &mut scratch)
+                } else {
+                    endpoint_batch_avx2_i8(&query, &targets, &matrix, &cbs, false, &mut scratch)
+                }
+                .unwrap();
+                for lane in 0..count {
+                    let expected = oracle(&query, targets[lane], &matrix, &cbs);
+                    let overflow = batch.overflow_mask & (1 << lane) != 0;
+                    assert_eq!(overflow, expected.score >= limit, "it {iteration} lane {lane}");
+                    if overflow {
+                        saturated[wide as usize] += 1;
+                    } else if expected.score == 0 {
+                        assert_eq!(batch.endpoints[lane].score, 0);
+                    } else {
+                        assert_eq!(batch.endpoints[lane], expected, "it {iteration} lane {lane}");
+                    }
+                }
+            }
+        }
+        assert!(saturated[0] > 10, "{saturated:?}");
     }
 }

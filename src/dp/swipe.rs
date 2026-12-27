@@ -1067,6 +1067,8 @@ struct DispatchScratch {
     traceback: TracebackScratch,
     endpoint: simd_endpoint::EndpointScratch,
     endpoint_reversed: [Vec<Letter>; 32],
+    endpoint_reversed_all: Vec<Vec<Letter>>,
+    endpoint_many: Vec<(simd_endpoint::Endpoint, bool)>,
     score8: simd_score8::Scratch8,
     score8_portable: simd_score8_portable::PortableScratch8,
     score16: simd_score::SimdScoreScratch,
@@ -1764,6 +1766,83 @@ fn dispatch_swipe_with_scratch(
             _ => 1,
         };
 
+        // Full-matrix byte/word tiers: one refilling pass over all targets
+        // (upstream `AsyncTargetBuffer`), where the architecture has it.
+        // Results come back in target order, exactly as the batched loop
+        // below would produce them.
+        if p.flags.any(Flags::FULL_MATRIX) && score_bin < 2 {
+            let live: Vec<&DpTarget> = subject_begin
+                .iter()
+                .filter(|target| !target.blank() && !target.seq.is_empty())
+                .collect();
+            if p.reverse_targets {
+                if scratch.endpoint_reversed_all.len() < live.len() {
+                    scratch.endpoint_reversed_all.resize_with(live.len(), Vec::new);
+                }
+                for (reversed, target) in scratch.endpoint_reversed_all.iter_mut().zip(&live) {
+                    reversed.clear();
+                    reversed.extend(target.seq.iter().rev().copied());
+                }
+            }
+            let reversed_all = &scratch.endpoint_reversed_all;
+            let score_targets: Vec<simd_trace::TraceTarget<'_>> = live
+                .iter()
+                .enumerate()
+                .map(|(index, target)| {
+                    let subject = if p.reverse_targets {
+                        reversed_all[index].as_slice()
+                    } else {
+                        target.seq.as_ref()
+                    };
+                    simd_trace::TraceTarget {
+                        subject,
+                        d_begin: -(subject.len() as i32 - 1),
+                        d_end: p.query.len() as i32,
+                        matrix: target.matrix.as_deref(),
+                        matrix_scale: target.matrix_scale(),
+                    }
+                })
+                .collect();
+            let mut results = std::mem::take(&mut scratch.endpoint_many);
+            let done = simd_endpoint::endpoint_full_many(
+                p.query,
+                &score_targets,
+                p.score_matrix,
+                bias,
+                p.flags.any(Flags::SEMI_GLOBAL),
+                p.cbs_matrix_scale,
+                !full_dummy_rows,
+                score_bin,
+                &mut scratch.endpoint,
+                &mut results,
+            );
+            if done {
+                for (index, &target) in live.iter().enumerate() {
+                    let (endpoint, saturated) = results[index];
+                    if saturated {
+                        overflow.push_back(target.clone());
+                        continue;
+                    }
+                    let sw = SwResult {
+                        score: endpoint.score,
+                        query_end: endpoint.query_end,
+                        subject_end: endpoint.subject_end,
+                        ..Default::default()
+                    };
+                    let score_target = score_targets[index];
+                    if let Some(hsp) =
+                        endpoint_hsp(target, score_target.d_begin, score_target.d_end, sw, p)
+                    {
+                        out.push(hsp);
+                    }
+                }
+            }
+            scratch.endpoint_many = results;
+            if done {
+                return out;
+            }
+        }
+
         for chunk in subject_begin.chunks(lane_width) {
             let mut lane_targets = [&subject_begin[0]; 32];
             let mut lane_count = 0usize;
@@ -2267,6 +2346,17 @@ pub fn swipe_threads_with_config(
             p.threads_align as usize
         };
         let next = AtomicUsize::new(0);
+        // Upstream workers pull targets one lane at a time from the shared
+        // counter. The AArch64 endpoint kernels are 32/16 lanes wide and
+        // refill lanes within one call, so hand out a few lane-widths at a
+        // time: with only `channels` (16/8) targets per call half the byte
+        // lanes stayed idle. Worker merge order is scheduling-dependent here
+        // anyway, as upstream's; callers order the results.
+        let fetch = if cfg!(target_arch = "aarch64") && bin % SCORE_BINS < 2 {
+            channels * 4
+        } else {
+            channels
+        };
         let monitor = crate::output::live_sink::current_monitor();
         let work = || {
             (0..workers)
@@ -2276,12 +2366,12 @@ pub fn swipe_threads_with_config(
                     let mut output = Vec::new();
                     let mut local_overflow = TargetVec::default();
                     loop {
-                        let first = next.fetch_add(channels, Ordering::Relaxed);
+                        let first = next.fetch_add(fetch, Ordering::Relaxed);
                         if first >= begin.len() {
                             break;
                         }
                         output.extend(dispatch_swipe(
-                            &begin[first..(first + channels).min(begin.len())],
+                            &begin[first..(first + fetch).min(begin.len())],
                             &mut local_overflow,
                             p,
                         ));

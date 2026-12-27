@@ -1,0 +1,953 @@
+//! AArch64 NEON versions of the trace-free SWIPE endpoint kernels.
+//!
+//! These mirror the AVX2 kernels in the parent module operation for
+//! operation: the same 32 byte / 16 word lane counts, the same saturating
+//! recurrence, the same row-counter wrap and tie rules, and the same
+//! overflow mask (a lane whose best score reached the lane maximum).  A
+//! "vector" here is a pair of 128-bit NEON registers so that one call
+//! processes exactly the lane set the x86 kernel would, and promotion of
+//! saturated lanes to the next tier happens for the same targets in the same
+//! order (AUDIT_DECISIONS C-2).
+
+use super::{geometry, EndpointBatch, EndpointScratch, Endpoint, TraceTarget};
+use crate::basic::value::{Letter, AMINO_ACID_COUNT, LETTER_MASK};
+use crate::stats::score_matrix::ScoreMatrix;
+use std::arch::aarch64 as arch;
+
+pub(super) trait Lane: Copy + PartialOrd + PartialEq {
+    const MIN: Self;
+    const MAX: Self;
+    const ZERO: Self;
+    /// C++ narrowing conversion (wraps).
+    fn wrap(value: i32) -> Self;
+    fn widen(self) -> i32;
+}
+
+impl Lane for i8 {
+    const MIN: Self = i8::MIN;
+    const MAX: Self = i8::MAX;
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn wrap(value: i32) -> Self {
+        value as i8
+    }
+    #[inline(always)]
+    fn widen(self) -> i32 {
+        self as i32
+    }
+}
+
+impl Lane for i16 {
+    const MIN: Self = i16::MIN;
+    const MAX: Self = i16::MAX;
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn wrap(value: i32) -> Self {
+        value as i16
+    }
+    #[inline(always)]
+    fn widen(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Two NEON registers holding 32 signed byte lanes.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct V8(arch::int8x16_t, arch::int8x16_t);
+
+/// Two NEON registers holding 16 signed word lanes.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct V16(arch::int16x8_t, arch::int16x8_t);
+
+pub(super) trait Vector: Copy {
+    type L: Lane;
+    const LANES: usize;
+    fn splat(value: Self::L) -> Self;
+    /// Loads the first `LANES` entries.
+    fn load(values: &[Self::L; 32]) -> Self;
+    fn store(self, out: &mut [Self::L; 32]);
+    fn adds(self, other: Self) -> Self;
+    fn subs(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+    fn and(self, other: Self) -> Self;
+    /// `blendv(current, value, cmpeq(a, b))`.
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self;
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>);
+    /// Overwrites one lane in place.
+    #[inline(always)]
+    fn set_lane(&mut self, lane: usize, value: Self::L) {
+        debug_assert!(lane < Self::LANES);
+        // SAFETY: both vector types are `repr(C)` pairs of 128-bit registers
+        // holding exactly `LANES` contiguous `L` values.
+        unsafe { *(self as *mut Self as *mut Self::L).add(lane) = value }
+    }
+    /// Standard-matrix profile, built exactly as the AVX2 pshufb profile.
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32];
+    /// Standard-matrix entry used by the gathered (mixed adjusted) profile.
+    fn standard_entry(matrix: &ScoreMatrix, query_letter: usize, subject_letter: usize) -> Self::L;
+    fn from_i8(value: i8) -> Self::L;
+}
+
+// SAFETY (all intrinsic calls below): NEON is a mandatory AArch64 feature;
+// pointer loads/stores stay inside the fixed-size arrays they are taken from.
+#[allow(unused_unsafe)]
+impl Vector for V8 {
+    type L = i8;
+    const LANES: usize = 32;
+    #[inline(always)]
+    fn splat(value: i8) -> Self {
+        unsafe {
+            let v = arch::vdupq_n_s8(value);
+            V8(v, v)
+        }
+    }
+    #[inline(always)]
+    fn load(values: &[i8; 32]) -> Self {
+        unsafe {
+            V8(
+                arch::vld1q_s8(values.as_ptr()),
+                arch::vld1q_s8(values.as_ptr().add(16)),
+            )
+        }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i8; 32]) {
+        unsafe {
+            arch::vst1q_s8(out.as_mut_ptr(), self.0);
+            arch::vst1q_s8(out.as_mut_ptr().add(16), self.1);
+        }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { V8(arch::vqaddq_s8(self.0, o.0), arch::vqaddq_s8(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { V8(arch::vqsubq_s8(self.0, o.0), arch::vqsubq_s8(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { V8(arch::vmaxq_s8(self.0, o.0), arch::vmaxq_s8(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { V8(arch::vandq_s8(self.0, o.0), arch::vandq_s8(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        unsafe {
+            V8(
+                arch::vbslq_s8(arch::vceqq_s8(a.0, b.0), value.0, current.0),
+                arch::vbslq_s8(arch::vceqq_s8(a.1, b.1), value.1, current.1),
+            )
+        }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.score8, &mut scratch.hgap8)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        // `_mm256_shuffle_epi8(low|high)` selects low[ql][s & 15] when bit 4
+        // of the subject letter is clear and high[ql][s & 15] otherwise; a
+        // two-register table lookup over (low row, high row) is the same.
+        let low = matrix.matrix8_low();
+        let high = matrix.matrix8_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let idx0 = arch::vld1q_u8(subject.as_ptr());
+            let idx1 = arch::vld1q_u8(subject.as_ptr().add(16));
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let table = arch::int8x16x2_t(
+                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
+                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
+                );
+                *slot = V8(
+                    arch::vqtbl2q_s8(table, idx0),
+                    arch::vqtbl2q_s8(table, idx1),
+                );
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
+        matrix.matrix8()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i8 {
+        value
+    }
+}
+
+#[allow(unused_unsafe)]
+impl Vector for V16 {
+    type L = i16;
+    const LANES: usize = 16;
+    #[inline(always)]
+    fn splat(value: i16) -> Self {
+        unsafe {
+            let v = arch::vdupq_n_s16(value);
+            V16(v, v)
+        }
+    }
+    #[inline(always)]
+    fn load(values: &[i16; 32]) -> Self {
+        unsafe {
+            V16(
+                arch::vld1q_s16(values.as_ptr()),
+                arch::vld1q_s16(values.as_ptr().add(8)),
+            )
+        }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i16; 32]) {
+        unsafe {
+            arch::vst1q_s16(out.as_mut_ptr(), self.0);
+            arch::vst1q_s16(out.as_mut_ptr().add(8), self.1);
+        }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { V16(arch::vqaddq_s16(self.0, o.0), arch::vqaddq_s16(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { V16(arch::vqsubq_s16(self.0, o.0), arch::vqsubq_s16(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { V16(arch::vmaxq_s16(self.0, o.0), arch::vmaxq_s16(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { V16(arch::vandq_s16(self.0, o.0), arch::vandq_s16(self.1, o.1)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        unsafe {
+            V16(
+                arch::vbslq_s16(arch::vceqq_s16(a.0, b.0), value.0, current.0),
+                arch::vbslq_s16(arch::vceqq_s16(a.1, b.1), value.1, current.1),
+            )
+        }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.score16, &mut scratch.hgap16)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        // AVX2: pshufb over the biased unsigned tables, keep the low byte of
+        // each word, then `subs_epi16(unsigned, bias)`.
+        let low = matrix.matrix8u_low();
+        let high = matrix.matrix8u_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let bias = arch::vdupq_n_s16(matrix.bias() as i16);
+            let idx = arch::vld1q_u8(subject.as_ptr());
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let table = arch::int8x16x2_t(
+                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
+                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
+                );
+                let unsigned = arch::vreinterpretq_u8_s8(arch::vqtbl2q_s8(table, idx));
+                let lo = arch::vreinterpretq_s16_u16(arch::vmovl_u8(arch::vget_low_u8(unsigned)));
+                let hi = arch::vreinterpretq_s16_u16(arch::vmovl_high_u8(unsigned));
+                *slot = V16(arch::vqsubq_s16(lo, bias), arch::vqsubq_s16(hi, bias));
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
+        matrix.matrix16()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i16 {
+        value as i16
+    }
+}
+
+#[inline(always)]
+fn gathered_profile<V: Vector>(
+    matrix: &ScoreMatrix,
+    targets: &[TraceTarget<'_>],
+    subject: &[u8; 32],
+    live: &[bool; 32],
+    zero: V,
+) -> [V; 32] {
+    let mut profile = [zero; 32];
+    for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+        let mut scores = [V::L::ZERO; 32];
+        for lane in 0..targets.len() {
+            if !live[lane] {
+                continue;
+            }
+            let sl = subject[lane] as usize;
+            scores[lane] = if let Some(adjusted) = targets[lane].matrix {
+                V::from_i8(adjusted.scores[sl * 32 + ql])
+            } else {
+                V::standard_entry(matrix, ql, sl)
+            };
+        }
+        *slot = V::load(&scores);
+    }
+    profile
+}
+
+/// Mirror of `full_i8_impl` / `full_i16_impl` (upstream `full_swipe.h`).
+#[inline(always)]
+fn full_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STANDARD_ONLY: bool>(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    track_query: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
+    let zero = V::splat(delta);
+    let (score_row, hgap_row) = V::rows(scratch);
+    score_row.clear();
+    hgap_row.clear();
+    score_row.resize(query.len() + 1, zero);
+    hgap_row.resize(query.len() + 1, zero);
+    let go = V::splat(V::L::wrap(matrix.gap_open() + matrix.gap_extend()));
+    let ge = V::splat(V::L::wrap(matrix.gap_extend()));
+    let one = V::splat(V::L::wrap(1));
+    let mut best = [delta; 32];
+    let mut best_query_end = [0i32; 32];
+    let mut best_subject_end = [0i32; 32];
+    let mut overflow = 0u32;
+    let columns = targets
+        .iter()
+        .map(|target| target.subject.len())
+        .max()
+        .unwrap_or(0);
+    let score_row = &mut score_row[..query.len() + 1];
+    let hgap_row = &mut hgap_row[..query.len() + 1];
+    for column in 0..columns {
+        let mut subject = [0u8; 32];
+        let mut live_add = [V::L::MIN; 32];
+        let mut live = [false; 32];
+        for lane in 0..targets.len() {
+            if let Some(&letter) = targets[lane].subject.get(column) {
+                subject[lane] = (letter & LETTER_MASK) as u8;
+                live_add[lane] = V::L::ZERO;
+                live[lane] = true;
+            }
+        }
+        let live_mask = V::load(&live_add);
+        let profile = if STANDARD_ONLY {
+            V::standard_profile(matrix, &subject)
+        } else {
+            gathered_profile::<V>(matrix, targets, &subject, &live, zero)
+        };
+        let mut diagonal = score_row[0];
+        score_row[0] = zero;
+        hgap_row[0] = zero;
+        let mut vertical = zero.adds(live_mask);
+        let mut col_best = zero;
+        let mut row_counter = V::splat(delta);
+        let mut row_max = zero;
+        for (qpos, &ql) in query.iter().enumerate() {
+            let next_diagonal = score_row[qpos + 1];
+            let mut substitution = profile[(ql & LETTER_MASK) as usize].adds(live_mask);
+            if HAS_CBS {
+                substitution = substitution.adds(V::splat(V::from_i8(cbs[qpos])));
+            }
+            let diagonal_score = diagonal.adds(substitution);
+            let horizontal = hgap_row[qpos + 1].adds(live_mask);
+            let score = diagonal_score.max(horizontal).max(vertical);
+            col_best = col_best.max(score);
+            row_max = V::select_eq(row_max, row_counter, col_best, score);
+            row_counter = row_counter.adds(one);
+            let opened = score.subs(go);
+            hgap_row[qpos + 1] = horizontal.subs(ge).max(opened);
+            vertical = vertical.subs(ge).max(opened);
+            score_row[qpos + 1] = score;
+            diagonal = next_diagonal;
+        }
+        let mut scores = [delta; 32];
+        let mut rows = [delta; 32];
+        col_best.store(&mut scores);
+        row_max.store(&mut rows);
+        for lane in 0..targets.len() {
+            if live[lane] && scores[lane] > best[lane] {
+                best[lane] = scores[lane];
+                best_query_end[lane] = rows[lane].widen() - delta.widen() + 1;
+                best_subject_end[lane] = column as i32 + 1;
+            }
+        }
+    }
+    let mut out = EndpointBatch::empty(targets.len());
+    for lane in 0..targets.len() {
+        out.endpoints[lane] = Endpoint {
+            score: best[lane].widen() - delta.widen(),
+            query_end: if track_query { best_query_end[lane] } else { 1 },
+            subject_end: best_subject_end[lane],
+        };
+        if best[lane] == V::L::MAX {
+            overflow |= 1 << lane;
+        }
+    }
+    out.overflow_mask = overflow;
+    out
+}
+
+/// Mirror of `endpoint_i8_impl` / `endpoint_i16_impl` (upstream
+/// `banded_swipe.h`, no-trace VectorRowCounter configuration).
+#[inline(always)]
+fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STANDARD_ONLY: bool>(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    let g = geometry::<32>(query.len(), targets);
+    let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
+    let zero = V::splat(delta);
+    let (score_row, hgap_row) = V::rows(scratch);
+    score_row.clear();
+    hgap_row.clear();
+    score_row.resize(g.band, zero);
+    hgap_row.resize(g.band + 1, zero);
+    let max = V::L::MAX.widen();
+
+    let mut gap_open = [V::L::ZERO; 32];
+    let mut gap_extend = [V::L::ZERO; 32];
+    let mut overflow = 0u32;
+    let mut standard_lanes = [V::L::ZERO; 32];
+    for lane in 0..targets.len() {
+        let scale = if targets[lane].matrix.is_some() {
+            targets[lane].matrix_scale.max(1)
+        } else {
+            1
+        };
+        let go = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
+        let ge = matrix.gap_extend().saturating_mul(scale);
+        if !(0..=max).contains(&go) || !(0..=max).contains(&ge) {
+            overflow |= 1 << lane;
+        }
+        gap_open[lane] = V::L::wrap(go.clamp(0, max));
+        gap_extend[lane] = V::L::wrap(ge.clamp(0, max));
+        if targets[lane].matrix.is_none() {
+            standard_lanes[lane] = V::L::wrap(-1);
+        }
+    }
+    let go = V::load(&gap_open);
+    let ge = V::load(&gap_extend);
+    let standard_mask = V::load(&standard_lanes);
+    let one = V::splat(V::L::wrap(1));
+
+    let mut sorted_offsets = g.band_offset;
+    sorted_offsets[..targets.len()].sort_unstable();
+    let mut part_bounds = [0usize; 34];
+    let mut part_masks = [zero; 33];
+    let mut part_count = 0;
+    let mut part_begin = 0;
+    let lane_mask = |part_begin: usize| {
+        let mut lanes = [V::L::MIN; 32];
+        for lane in 0..targets.len() {
+            if part_begin >= g.band_offset[lane] {
+                lanes[lane] = V::L::ZERO;
+            }
+        }
+        V::load(&lanes)
+    };
+    for &offset in &sorted_offsets[..targets.len()] {
+        let offset = offset.min(g.band);
+        if offset <= part_begin || offset == g.band {
+            continue;
+        }
+        part_bounds[part_count] = part_begin;
+        part_masks[part_count] = lane_mask(part_begin);
+        part_count += 1;
+        part_begin = offset;
+    }
+    part_bounds[part_count] = part_begin;
+    part_masks[part_count] = lane_mask(part_begin);
+    part_count += 1;
+    part_bounds[part_count] = g.band;
+
+    let score_row = &mut score_row[..g.band];
+    let hgap_row = &mut hgap_row[..g.band + 1];
+    let mut best = [delta; 32];
+    let mut best_col = [0usize; 32];
+    let mut best_row = [0i32; 32];
+    for column in 0..g.columns {
+        let mut subject = [0u8; 32];
+        let mut live_add = [V::L::MIN; 32];
+        let mut live = [false; 32];
+        for lane in 0..targets.len() {
+            let pos = g.subject_start[lane] + column as i32;
+            if pos >= 0 && pos < targets[lane].subject.len() as i32 {
+                subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as u8;
+                live_add[lane] = V::L::ZERO;
+                live[lane] = true;
+            }
+        }
+        let moving_i0 = g.i0 + column as i32;
+        let query_begin = moving_i0.max(0);
+        let query_end = (g.i1 + column as i32).min(query.len() as i32 - 1) + 1;
+        if query_begin >= query_end {
+            continue;
+        }
+        let live_mask = V::load(&live_add);
+        let profile = if STANDARD_ONLY {
+            V::standard_profile(matrix, &subject)
+        } else {
+            gathered_profile::<V>(matrix, targets, &subject, &live, zero)
+        };
+        let active_begin = (query_begin - moving_i0) as usize;
+        let active_end = (query_end - moving_i0) as usize;
+        let mut vertical = zero;
+        let mut col_best = zero;
+        // C++ integer-promotes `zero_score() + Score(i)` and narrows into
+        // the lane (wraps); VectorRowCounter::inc then saturates.
+        let initial_row = V::L::wrap(delta.widen() + active_begin as i32);
+        let mut row_counter = V::splat(initial_row);
+        let mut row_max = zero;
+        for part in 0..part_count {
+            let row_begin = part_bounds[part].max(active_begin);
+            let row_end = part_bounds[part + 1].min(active_end);
+            if row_begin >= row_end {
+                continue;
+            }
+            let cell_add = part_masks[part].adds(live_mask);
+            vertical = vertical.adds(cell_add);
+            let q = &query[(moving_i0 + row_begin as i32) as usize
+                ..(moving_i0 + row_end as i32) as usize];
+            let c: &[i8] = if HAS_CBS {
+                &cbs[(moving_i0 + row_begin as i32) as usize
+                    ..(moving_i0 + row_end as i32) as usize]
+            } else {
+                &[]
+            };
+            let scores = &mut score_row[row_begin..row_end];
+            let hgaps = &mut hgap_row[row_begin..row_end + 1];
+            for k in 0..q.len() {
+                let mut substitution = profile[(q[k] & LETTER_MASK) as usize].adds(cell_add);
+                if HAS_CBS {
+                    let bias = V::splat(V::from_i8(c[k])).and(standard_mask);
+                    substitution = substitution.adds(bias);
+                }
+                let diagonal = scores[k].adds(substitution);
+                let horizontal = hgaps[k + 1].adds(cell_add);
+                let score = diagonal.max(horizontal).max(vertical);
+                col_best = col_best.max(score);
+                row_max = V::select_eq(row_max, row_counter, col_best, score);
+                row_counter = row_counter.adds(one);
+                let opened = score.subs(go);
+                let next_horizontal = horizontal.subs(ge).max(opened);
+                vertical = vertical.subs(ge).max(opened);
+                scores[k] = score;
+                hgaps[k] = next_horizontal;
+            }
+        }
+        let mut scores = [delta; 32];
+        let mut rows = [delta; 32];
+        col_best.store(&mut scores);
+        row_max.store(&mut rows);
+        for lane in 0..targets.len() {
+            if live[lane] && scores[lane] > best[lane] {
+                best[lane] = scores[lane];
+                best_col[lane] = column;
+                best_row[lane] = rows[lane].widen() - delta.widen();
+            }
+        }
+    }
+    let mut out = EndpointBatch::empty(targets.len());
+    for lane in 0..targets.len() {
+        out.endpoints[lane] = Endpoint {
+            score: best[lane].widen() - delta.widen(),
+            query_end: g.i0 + best_col[lane] as i32 + best_row[lane] + 1,
+            subject_end: g.subject_start[lane] + best_col[lane] as i32 + 1,
+        };
+        if best[lane] == V::L::MAX {
+            overflow |= 1 << lane;
+        }
+    }
+    out.overflow_mask = overflow;
+    out
+}
+
+/// Upstream `full_swipe.h` with `AsyncTargetBuffer` lane refill: a lane is
+/// reloaded with the next target as soon as its subject ends or its score
+/// saturates, and its DP column state is reset (`dp.set_zero(c)`).  Every
+/// target's recurrence is independent of the lane it ran in, so results are
+/// identical to the batched kernel; they are returned in target order and
+/// `full_matrix_output_order` replays the upstream completion order.
+#[inline(always)]
+fn full_many_impl<
+    V: Vector,
+    const SEMI_GLOBAL: bool,
+    const HAS_CBS: bool,
+    const STANDARD_ONLY: bool,
+    const TRACK: bool,
+>(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    scratch: &mut EndpointScratch,
+    out: &mut Vec<(Endpoint, bool)>,
+) {
+    let lanes = V::LANES;
+    let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
+    let zero = V::splat(delta);
+    let rows_len = query.len() + 1;
+    let (score_row, hgap_row) = V::rows(scratch);
+    score_row.clear();
+    hgap_row.clear();
+    score_row.resize(rows_len, zero);
+    hgap_row.resize(rows_len, zero);
+    let score_row = &mut score_row[..rows_len];
+    let hgap_row = &mut hgap_row[..rows_len];
+    let go = V::splat(V::L::wrap(matrix.gap_open() + matrix.gap_extend()));
+    let ge = V::splat(V::L::wrap(matrix.gap_extend()));
+    let one = V::splat(V::L::wrap(1));
+    out.clear();
+    out.resize(targets.len(), (Endpoint::default(), false));
+
+    const IDLE: usize = usize::MAX;
+    let mut lane_target = [IDLE; 32];
+    let mut pos = [0usize; 32];
+    let mut best = [delta; 32];
+    let mut best_query_end = [0i32; 32];
+    let mut best_subject_end = [0i32; 32];
+    let mut next = 0usize;
+    let mut active = 0usize;
+    // Returns the next target with a non-empty subject; empty ones finish
+    // immediately with score zero.
+    let take = |next: &mut usize, out: &mut Vec<(Endpoint, bool)>| -> usize {
+        while *next < targets.len() {
+            let index = *next;
+            *next += 1;
+            if targets[index].subject.is_empty() {
+                out[index] = (
+                    Endpoint {
+                        score: 0,
+                        query_end: if TRACK { 0 } else { 1 },
+                        subject_end: 0,
+                    },
+                    false,
+                );
+                continue;
+            }
+            return index;
+        }
+        IDLE
+    };
+    for lane in 0..lanes {
+        lane_target[lane] = take(&mut next, out);
+        if lane_target[lane] != IDLE {
+            active += 1;
+        }
+    }
+    while active > 0 {
+        let mut subject = [0u8; 32];
+        let mut live = [false; 32];
+        for lane in 0..lanes {
+            let index = lane_target[lane];
+            if index != IDLE {
+                subject[lane] = (targets[index].subject[pos[lane]] & LETTER_MASK) as u8;
+                live[lane] = true;
+            }
+        }
+        let profile = if STANDARD_ONLY {
+            V::standard_profile(matrix, &subject)
+        } else {
+            let mut profile = [zero; 32];
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let mut scores = [V::L::ZERO; 32];
+                for lane in 0..lanes {
+                    if !live[lane] {
+                        continue;
+                    }
+                    let sl = subject[lane] as usize;
+                    scores[lane] = if let Some(adjusted) = targets[lane_target[lane]].matrix {
+                        V::from_i8(adjusted.scores[sl * 32 + ql])
+                    } else {
+                        V::standard_entry(matrix, ql, sl)
+                    };
+                }
+                *slot = V::load(&scores);
+            }
+            profile
+        };
+        let mut diagonal = score_row[0];
+        score_row[0] = zero;
+        hgap_row[0] = zero;
+        let mut vertical = zero;
+        let mut col_best = zero;
+        let mut row_counter = V::splat(delta);
+        let mut row_max = zero;
+        for (qpos, &ql) in query.iter().enumerate() {
+            let next_diagonal = score_row[qpos + 1];
+            let mut substitution = profile[(ql & LETTER_MASK) as usize];
+            if HAS_CBS {
+                substitution = substitution.adds(V::splat(V::from_i8(cbs[qpos])));
+            }
+            let diagonal_score = diagonal.adds(substitution);
+            let horizontal = hgap_row[qpos + 1];
+            let score = diagonal_score.max(horizontal).max(vertical);
+            col_best = col_best.max(score);
+            if TRACK {
+                row_max = V::select_eq(row_max, row_counter, col_best, score);
+                row_counter = row_counter.adds(one);
+            }
+            let opened = score.subs(go);
+            hgap_row[qpos + 1] = horizontal.subs(ge).max(opened);
+            vertical = vertical.subs(ge).max(opened);
+            score_row[qpos + 1] = score;
+            diagonal = next_diagonal;
+        }
+        let mut scores = [delta; 32];
+        let mut rows = [delta; 32];
+        col_best.store(&mut scores);
+        if TRACK {
+            row_max.store(&mut rows);
+        }
+        for lane in 0..lanes {
+            let index = lane_target[lane];
+            if index == IDLE {
+                continue;
+            }
+            if scores[lane] > best[lane] {
+                best[lane] = scores[lane];
+                best_query_end[lane] = rows[lane].widen() - delta.widen() + 1;
+                best_subject_end[lane] = pos[lane] as i32 + 1;
+            }
+            pos[lane] += 1;
+            let saturated = best[lane] == V::L::MAX;
+            if !saturated && pos[lane] < targets[index].subject.len() {
+                continue;
+            }
+            out[index] = (
+                Endpoint {
+                    score: best[lane].widen() - delta.widen(),
+                    query_end: if TRACK { best_query_end[lane] } else { 1 },
+                    subject_end: best_subject_end[lane],
+                },
+                saturated,
+            );
+            let refill = take(&mut next, out);
+            lane_target[lane] = refill;
+            if refill == IDLE {
+                active -= 1;
+                continue;
+            }
+            pos[lane] = 0;
+            best[lane] = delta;
+            best_query_end[lane] = 0;
+            best_subject_end[lane] = 0;
+            for row in score_row.iter_mut() {
+                row.set_lane(lane, delta);
+            }
+            for row in hgap_row.iter_mut() {
+                row.set_lane(lane, delta);
+            }
+        }
+    }
+}
+
+macro_rules! dispatch16 {
+    ($v:ty, $semi:expr, $cbs:expr, $std:expr, $track:expr, ($($arg:expr),*)) => {
+        match ($semi, $cbs, $std, $track) {
+            (true, true, true, true) => full_many_impl::<$v, true, true, true, true>($($arg),*),
+            (true, true, false, true) => full_many_impl::<$v, true, true, false, true>($($arg),*),
+            (true, false, true, true) => full_many_impl::<$v, true, false, true, true>($($arg),*),
+            (true, false, false, true) => full_many_impl::<$v, true, false, false, true>($($arg),*),
+            (false, true, true, true) => full_many_impl::<$v, false, true, true, true>($($arg),*),
+            (false, true, false, true) => full_many_impl::<$v, false, true, false, true>($($arg),*),
+            (false, false, true, true) => full_many_impl::<$v, false, false, true, true>($($arg),*),
+            (false, false, false, true) => full_many_impl::<$v, false, false, false, true>($($arg),*),
+            (true, true, true, false) => full_many_impl::<$v, true, true, true, false>($($arg),*),
+            (true, true, false, false) => full_many_impl::<$v, true, true, false, false>($($arg),*),
+            (true, false, true, false) => full_many_impl::<$v, true, false, true, false>($($arg),*),
+            (true, false, false, false) => full_many_impl::<$v, true, false, false, false>($($arg),*),
+            (false, true, true, false) => full_many_impl::<$v, false, true, true, false>($($arg),*),
+            (false, true, false, false) => full_many_impl::<$v, false, true, false, false>($($arg),*),
+            (false, false, true, false) => full_many_impl::<$v, false, false, true, false>($($arg),*),
+            (false, false, false, false) => full_many_impl::<$v, false, false, false, false>($($arg),*),
+        }
+    };
+}
+
+/// Refilling full-matrix kernel over any number of targets (see
+/// [`full_many_impl`]); `wide` selects the 16-bit tier.
+pub(super) fn full_many(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    track_query: bool,
+    wide: bool,
+    scratch: &mut EndpointScratch,
+    out: &mut Vec<(Endpoint, bool)>,
+) {
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    let has_cbs = !cbs.is_empty();
+    if wide {
+        dispatch16!(
+            V16,
+            semi_global,
+            has_cbs,
+            standard,
+            track_query,
+            (query, targets, matrix, cbs, scratch, out)
+        )
+    } else {
+        dispatch16!(
+            V8,
+            semi_global,
+            has_cbs,
+            standard,
+            track_query,
+            (query, targets, matrix, cbs, scratch, out)
+        )
+    }
+}
+
+macro_rules! dispatch8 {
+    ($f:ident, $v:ty, $semi:expr, $cbs:expr, $std:expr, ($($arg:expr),*)) => {
+        match ($semi, $cbs, $std) {
+            (true, true, true) => $f::<$v, true, true, true>($($arg),*),
+            (true, true, false) => $f::<$v, true, true, false>($($arg),*),
+            (true, false, true) => $f::<$v, true, false, true>($($arg),*),
+            (true, false, false) => $f::<$v, true, false, false>($($arg),*),
+            (false, true, true) => $f::<$v, false, true, true>($($arg),*),
+            (false, true, false) => $f::<$v, false, true, false>($($arg),*),
+            (false, false, true) => $f::<$v, false, false, true>($($arg),*),
+            (false, false, false) => $f::<$v, false, false, false>($($arg),*),
+        }
+    };
+}
+
+pub(super) fn available() -> bool {
+    std::arch::is_aarch64_feature_detected!("neon")
+}
+
+pub(super) fn banded_i8(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    dispatch8!(
+        banded_impl,
+        V8,
+        semi_global,
+        !cbs.is_empty(),
+        standard,
+        (query, targets, matrix, cbs, scratch)
+    )
+}
+
+pub(super) fn banded_i16(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    dispatch8!(
+        banded_impl,
+        V16,
+        semi_global,
+        !cbs.is_empty(),
+        standard,
+        (query, targets, matrix, cbs, scratch)
+    )
+}
+
+pub(super) fn full_i8(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    track_query: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    dispatch8!(
+        full_impl,
+        V8,
+        semi_global,
+        !cbs.is_empty(),
+        standard,
+        (query, targets, matrix, cbs, track_query, scratch)
+    )
+}
+
+pub(super) fn full_i16(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    track_query: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    dispatch8!(
+        full_impl,
+        V16,
+        semi_global,
+        !cbs.is_empty(),
+        standard,
+        (query, targets, matrix, cbs, track_query, scratch)
+    )
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_full_many() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let mut state = 0x1234_5678_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let query: Vec<Letter> = (0..300).map(|_| (next() % 20) as Letter).collect();
+        let cbs: Vec<i8> = (0..300).map(|_| (next() % 5) as i8 - 2).collect();
+        let subjects: Vec<Vec<Letter>> = (0..4000)
+            .map(|_| (0..50 + next() as usize % 550).map(|_| (next() % 20) as Letter).collect())
+            .collect();
+        let targets: Vec<TraceTarget<'_>> = subjects
+            .iter()
+            .map(|s| TraceTarget {
+                subject: s,
+                d_begin: -(s.len() as i32 - 1),
+                d_end: query.len() as i32,
+                matrix: None,
+                matrix_scale: 1,
+            })
+            .collect();
+        let cells: usize = subjects.iter().map(|s| s.len() * query.len()).sum();
+        let mut scratch = EndpointScratch::default();
+        let mut out = Vec::new();
+        for (track, wide) in [(false, false), (true, false), (false, true), (false, false), (true, false), (false, true), (true, true)] {
+            let t = std::time::Instant::now();
+            full_many(&query, &targets, &matrix, &cbs, false, track, wide, &mut scratch, &mut out);
+            let s = t.elapsed().as_secs_f64();
+            eprintln!("track={track} wide={wide} {:.2} Gcells/s", cells as f64 / s / 1e9);
+        }
+    }
+}
