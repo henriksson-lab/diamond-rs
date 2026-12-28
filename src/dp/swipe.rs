@@ -2974,7 +2974,8 @@ fn semi_global_traceback_bins(targets: &Targets, p: &Params<'_>) -> Option<Targe
 /// 32-bit bin, where each target is traced alone by the semi-global 32-bit
 /// recurrence (`simd_trace_narrow_portable::trace_semi_global_i32`): one trace
 /// byte per cell of that target, as the 32-bit traceback that upstream's
-/// `bin()` already selects for them when a transcript is requested. In a
+/// `bin()` already selects for them when a transcript is requested, and a
+/// checkpointed trace above `SEMI_GLOBAL_I32_TRACE_CELLS` (round 12). In a
 /// narrow SIMD batch their trace would take a byte per cell of the batch's
 /// common band and lane. The result equals what the narrow semi-global tiers
 /// give (they are batch independent and promote every saturating lane).
@@ -4126,6 +4127,104 @@ mod tests {
             simd_trace_narrow_portable::trace_semi_global_i32(&query, &target, &matrix, &[]).unwrap();
         assert_eq!((wide.score, wide.query_begin, wide.query_end), (want, 0, 4000));
         assert_eq!(wide.length, 4000);
+    }
+
+    #[test]
+    fn semi_global_i32_checkpointed_trace_matches_full_trace() {
+        // Round 12 (R12-RV-5): above the cell budget the 32-bit semi-global
+        // tier recomputes the trace block by block from checkpoints. The
+        // result (score, coordinates, statistics, transcript, promotion) must
+        // equal the full trace's, including boundary-gap walks, dead rows
+        // above/below the query and targets narrower than the band.
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0xc4ec_9017_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let summary = |r: &Option<SwResult>| {
+            r.as_ref().map(|r| {
+                (
+                    r.score,
+                    r.query_begin,
+                    r.query_end,
+                    r.subject_begin,
+                    r.subject_end,
+                    r.identities,
+                    r.mismatches,
+                    r.gap_openings,
+                    r.gaps,
+                    r.length,
+                    r.operations.clone(),
+                )
+            })
+        };
+        let (mut compared, mut boundary, mut multi_block) = (0usize, 0usize, 0usize);
+        for iteration in 0..400 {
+            let qlen = 4 + next() as usize % 400;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let cbs: Vec<i8> = if iteration % 4 == 0 {
+                (0..qlen).map(|_| (next() % 5) as i8 - 2).collect()
+            } else {
+                Vec::new()
+            };
+            let mut subject: Vec<Letter> = if next() % 4 != 0 {
+                let start = next() as usize % qlen;
+                let len = 1 + next() as usize % (qlen - start);
+                let mut s = query[start..start + len].to_vec();
+                for letter in s.iter_mut() {
+                    if next() % 5 == 0 {
+                        *letter = (next() % 20) as Letter;
+                    }
+                }
+                for _ in 0..next() % 4 {
+                    let at = next() as usize % s.len();
+                    for _ in 0..1 + next() as usize % 10 {
+                        s.insert(at, (next() % 20) as Letter);
+                    }
+                }
+                s
+            } else {
+                (0..1 + next() as usize % 400).map(|_| (next() % 20) as Letter).collect()
+            };
+            if next() % 3 == 0 {
+                let n = 1 + next() as usize % 40;
+                let flank: Vec<Letter> = (0..n).map(|_| (next() % 20) as Letter).collect();
+                subject.splice(0..0, flank);
+            }
+            let d_end = next() as i32 % (qlen as i32 + 40) - 20;
+            let width = 1 + next() as i32 % 120;
+            let target = simd_trace::TraceTarget {
+                subject: &subject,
+                d_begin: d_end - width,
+                d_end,
+                matrix: None,
+                matrix_scale: 1,
+            };
+            let full = simd_trace_narrow_portable::trace_semi_global_i32_budget(
+                &query,
+                &target,
+                &matrix,
+                &cbs,
+                usize::MAX,
+            );
+            let checkpointed = simd_trace_narrow_portable::trace_semi_global_i32_budget(
+                &query, &target, &matrix, &cbs, 0,
+            );
+            assert_eq!(summary(&full), summary(&checkpointed), "iteration {iteration}");
+            compared += 1;
+            if let Some(r) = &full {
+                if r.score > 0 && (r.query_begin > 0 && r.subject_begin > 0) {
+                    boundary += 1;
+                }
+                if r.subject_end - r.subject_begin > 60 {
+                    multi_block += 1;
+                }
+            }
+        }
+        assert!(compared == 400 && boundary > 10 && multi_block > 10, "{boundary} {multi_block}");
+        // The default budget keeps the full trace below it.
+        assert!(simd_trace_narrow_portable::SEMI_GLOBAL_I32_TRACE_CELLS >= 1 << 20);
     }
 
     /// Round 9 (SP-3/SP-4/SP-5): in semi-global mode every banded kernel

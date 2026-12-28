@@ -53,7 +53,6 @@ mod tests {
 
     #[test]
     fn test_variate_uses_cpp_second_random_number_behavior() {
-        let _guard = alp_random::TEST_RANDOM_LOCK.lock().unwrap();
         alp_random::seed(alp_random::SEED);
         let value = variate(2.0f64, 5.0);
         assert!((2.0..5.0).contains(&value));
@@ -62,7 +61,6 @@ mod tests {
 
     #[test]
     fn test_variate_swaps_bounds_and_supports_f32() {
-        let _guard = alp_random::TEST_RANDOM_LOCK.lock().unwrap();
         alp_random::seed(alp_random::SEED);
         let value = variate(5.0f32, 2.0);
         assert!((2.0..5.0).contains(&value));
@@ -70,7 +68,6 @@ mod tests {
 
     #[test]
     fn test_standard_variate_range() {
-        let _guard = alp_random::TEST_RANDOM_LOCK.lock().unwrap();
         alp_random::seed(alp_random::SEED);
         let value = standardVariate::<f64>();
         assert!((0.0..1.0).contains(&value));

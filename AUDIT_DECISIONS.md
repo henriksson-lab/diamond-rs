@@ -1910,3 +1910,138 @@ aside; R12-RV-4/5 are handled separately), `findings12/dbtools-parity.md`
   byte-identical to upstream's; plain input stays identical; upstream and the
   port give the same search output on the new database. Upstream segfaults
   (rc 139) on the old port-built database; the port does not.
+
+### Round 12 semi-global
+Findings `findings12/round11-review.md` R12-RV-4 and R12-RV-5, and a flaky
+unit test group.
+
+- **R12-RV-4 (High): `--ext global` differs from upstream on targets where
+  upstream agrees with itself (q3/t3_0: upstream 5944 for every field set,
+  the port 5942).** Not a DP difference. An instrumented upstream arm64 build
+  (`work/fix20/up`: `banded_swipe.h` prints every banded SWIPE call's band,
+  best score and end cell; NEON and generic `swipe_wrapper` objects relinked)
+  shows:
+  - Upstream's forward 16-bit semi-global kernel gives 5942 on q3/t3_0
+    (band -212..139, end column 3785), the port's score.
+  - Score-only fields then report the reversed (start coordinate) pass:
+    5944 (round 9 upstream bug: free at the alignment start).
+  - Traceback fields take upstream's 32-bit tier (DP 1.34M cells >
+    `max_swipe_dp`), which is local (round 9/11 upstream bug): 5944, with an
+    alignment that starts at 14/14, off the region boundary.
+
+  Both upstream values are at least the forward semi-global score and agree
+  whenever the local optimum ends at the semi-global end cell, so upstream
+  looks self-consistent. q7/t7_2 is the same (forward 7095, reversed 7097).
+  Round 10's "the DP is upstream's" holds; round 11's "where upstream gives
+  the same score for score-only and traceback fields, the port equals it"
+  holds only where upstream's traceback is semi-global (DP <=
+  `max_swipe_dp`).
+  - 200 random target-alone pairs (`work/fix20/genpairs.py` seed 20: 50 to
+    4500 aa, 5-45% substitutions, 0-4% indels, leading/trailing overhangs
+    of up to 300 aa and truncations on either side; `analyze.py`):
+    upstream agrees with itself (score-only, coordinate and traceback
+    fields) on 137. The port matches 133 of them in score and coordinates,
+    before and after this round. The other 4 (p124, p141, p142, p149) are
+    all the case above: upstream's DP above `max_swipe_dp`, its 32-bit
+    local traceback, and its forward 16-bit score below the printed one.
+    Against upstream's forward DP score (all 172 pairs with a hit and no
+    upstream abort): the port equals it in 154 and is higher in 18. All 18
+    are boundary-gap walks whose reported score is the printed alignment's
+    (round 10). It is never lower.
+  - No kernel change. UPSTREAM_BUGS.md (32-bit tier entry) records the
+    reproduction. Test: `native_round12_cli`
+    `ext_global_large_target_keeps_the_semi_global_alignment` (5942 at
+    9-3715 / 1-3786 for four field sets, rescored).
+- **R12-RV-5 (Medium): the 32-bit semi-global traceback used one byte per
+  DP cell with no cap**, for every field set since round 11 (10k x 10k aa
+  with `--band 10000`: 105 MB, against upstream's 11 MB for score-only
+  fields). `trace_semi_global_i32` now keeps the full trace only up to
+  `SEMI_GLOBAL_I32_TRACE_CELLS` (2^25 cells, 32 MiB per thread). Above
+  that it checkpoints:
+  - the forward pass keeps the H/E column vectors at the start of every
+    block of `ceil(sqrt(8 * columns))` columns;
+  - the walk (`finish_results`, now generic over a `TraceFlags` source)
+    recomputes one block's flags at a time from its checkpoint.
+
+  The flags are the same bytes, so score, coordinates, statistics,
+  transcript and promotion are identical to the full trace for every field
+  set. Memory is O(band * sqrt(columns)); time is one more DP pass for
+  these targets only.
+  - Max RSS, `-p 1 --ext global --comp-based-stats 0` (port before / after
+    / upstream):
+
+    | case | score-only | coordinates | traceback fields |
+    |---|---|---|---|
+    | 10k x 10k aa, `--band 10000` | 105 / 17 / 11 MB | 105 / 17 / 11 MB | 105 / 21 / 362 MB |
+    | 6k x 6.2k aa, `--band 6000 --masking 0` | 43 / 11 / 7 MB | 43 / 12 / 7 MB | 43 / 11 / 152 MB |
+
+    CPU for the 10k case: 0.27 -> 0.45 s (coordinates), 0.54 -> 0.90 s
+    (traceback fields). Outputs are byte-identical to the round 12 binary
+    in all six runs. Targets below the budget (all default-band runs
+    seen so far) are unchanged.
+  - Tests: `swipe.rs`
+    `semi_global_i32_checkpointed_trace_matches_full_trace` (400 random
+    targets including boundary-gap walks, CBS, flanks and dead rows; budget
+    0 against an unlimited one; a mutation that zeroes the H checkpoint
+    makes it fail). `native_round12_cli`
+    `ext_global_checkpointed_trace_agrees_across_field_sets`
+    (`tests/data/round12/big_*.faa`, about 36M cells: 17403 at 3-6075 /
+    38-6231 after a leading boundary gap, the same as the round 12 binary,
+    for four field sets, rescored).
+- **Flaky ALP generator tests** (`stats::alp_random`, `stats::alp_uniform`,
+  `alp::njn_random`: shifted values, then "poisoned lock" for the rest of
+  the group). The NJN generator is one global state, as in C++. Every test
+  that builds an `alp_data` or a `ScoreMatrix` with untabulated gap
+  penalties seeds it and draws from it (`sls_alp_data`
+  `init_main_class_members`, `ran2`; through `AlignmentEvaluer::initGapped`
+  from `ScoreMatrix::new`). Those tests ran in parallel with the
+  seeded-sequence tests, which held a test-only lock that the other tests
+  did not take. Test builds now give each thread its own generator state
+  (`#[cfg(test)] thread_local!`), and libtest runs every test on its own
+  thread. Production keeps the single global state, so output is
+  unchanged. The global mutex now tolerates poisoning. `TEST_RANDOM_LOCK`
+  is gone.
+
+#### Decisions
+- **R12-RV-4: keep the semi-global result; do not replicate upstream's
+  local 32-bit tier or its reversed-pass score.** Matching upstream on these
+  pairs would mean printing a local alignment (q3/t3_0 starting at 14/14)
+  in `--ext global` mode for targets above `max_swipe_dp`, and the same
+  target would then be aligned semi-globally or locally depending on its DP
+  size. The port's result is upstream's own forward semi-global DP and its
+  walk, so it meets the policy (score = printed alignment, fields agree,
+  batch-independent). *Revisitable:* only by reverting the round 11 32-bit
+  semi-global tier.
+- **R12-RV-5: checkpointed trace, not score-only kernels above the
+  budget.** The review's first option (score-only kernels for score-only
+  requests) gives the DP end score, which differs from the printed
+  alignment's in boundary-gap cases. It would bring back the field
+  dependence that rounds 10 and 11 removed, and coordinates would need a
+  separate reverse pass. The checkpointed trace gives every field set the
+  exact full-trace result. Its memory stays below upstream's for traceback
+  fields (21 vs 362 MB) and near upstream's for score-only fields (17 vs
+  11 MB), for one extra DP pass. The budget (32 MiB per thread) is a
+  constant, not tied to `--memory-limit`, because the checkpointed trace
+  is exact. *Revisitable:* the budget value.
+- **ALP generator per thread in test builds only**, not per instance in
+  production. C++ shares one generator across `alp_data` instances; a
+  per-instance generator would change nothing for the single-threaded
+  production call sequence, but it would be a structural deviation for no
+  user-visible gain.
+
+#### Verification
+- Against the f74d5a3 binary (`work/fix20/bench.sh`, the round 10-12 bench
+  list): 345 outputs are byte-identical. The list covers blastp default,
+  `--very-sensitive`, `--ext full`, `--ext global` and self, `--swipe`
+  cbs 0/1, blastx with and without `-F 15`, long reads,
+  cluster/linclust/deepclust, and the cluster-parity case lists at `-p 1`
+  and `-p 4`. CPU and RSS are unchanged within noise. The 200-pair
+  `--ext global` set gives the same rows as before (133/137 above).
+- `big20k` (gen_big 20000, `--band 20000`): 34 MB score-only and 37 MB
+  with `btop`, against 396 MB for f74d5a3; the outputs are identical.
+- x86_64 (Rosetta, `work/x86-parity/target`, `-j 2`): the semi-global and
+  ALP generator unit tests and `native_round12_cli` pass. q3/t3_0 gives
+  5942 at 9/1 (arm64 port: the same); upstream x86 gives 5944 at 14/14,
+  as upstream arm64 does.
+- The lib tests pass in five consecutive runs (before: one of the earlier
+  full runs failed 6 ALP generator tests).

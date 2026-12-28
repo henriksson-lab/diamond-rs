@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+#[cfg(not(test))]
 use std::sync::Mutex;
 
 pub const SEED: i64 = 31415;
@@ -47,32 +48,58 @@ impl RandomState {
     }
 }
 
+/// The NJN generator is one process-wide state, as in C++ (`njn_random.cpp`):
+/// `alp_data` seeds it and the ALP simulations draw from it.
+#[cfg(not(test))]
 static RANDOM_STATE: Mutex<RandomState> = Mutex::new(RandomState::new());
 
+#[cfg(not(test))]
+fn with_state<R>(f: impl FnOnce(&mut RandomState) -> R) -> R {
+    // `number`/`seed` cannot panic while holding the lock; tolerate poisoning
+    // anyway rather than propagating an unrelated panic.
+    let mut random = RANDOM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut random)
+}
+
+// Test builds give every thread its own generator (round 12): the test
+// harness runs tests on parallel threads, and every test that builds a
+// non-tabulated `ScoreMatrix` or an `alp_data` seeds and draws from the
+// generator, so a shared state made the seeded-sequence tests below fail at
+// random (shifted values, then a poisoned lock for the rest). Each test runs
+// on its own thread, so this isolates them without a lock. Production keeps
+// the single global state.
 #[cfg(test)]
-pub(crate) static TEST_RANDOM_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    static RANDOM_STATE: std::cell::RefCell<RandomState> =
+        const { std::cell::RefCell::new(RandomState::new()) };
+}
+
+#[cfg(test)]
+fn with_state<R>(f: impl FnOnce(&mut RandomState) -> R) -> R {
+    RANDOM_STATE.with(|random| f(&mut random.borrow_mut()))
+}
 
 pub fn seed(x: i64) {
-    let mut random = RANDOM_STATE.lock().unwrap();
-    random.state[0] = x;
+    with_state(|random| {
+        random.state[0] = x;
 
-    for i in 1..STATE_LEN {
-        random.state[i] = 1103515245i64
-            .wrapping_mul(random.state[i - 1])
-            .wrapping_add(12345);
-    }
+        for i in 1..STATE_LEN {
+            random.state[i] = 1103515245i64
+                .wrapping_mul(random.state[i - 1])
+                .wrapping_add(12345);
+        }
 
-    random.rJ = R_OFF;
-    random.rK = STATE_LEN - 1;
+        random.rJ = R_OFF;
+        random.rK = STATE_LEN - 1;
 
-    for _ in 0..(10 * STATE_LEN) {
-        random.number();
-    }
+        for _ in 0..(10 * STATE_LEN) {
+            random.number();
+        }
+    })
 }
 
 pub fn number() -> i64 {
-    let mut random = RANDOM_STATE.lock().unwrap();
-    random.number()
+    with_state(RandomState::number)
 }
 
 #[cfg(test)]
@@ -81,7 +108,6 @@ mod tests {
 
     #[test]
     fn test_seeded_sequence_is_repeatable() {
-        let _guard = TEST_RANDOM_LOCK.lock().unwrap();
         seed(SEED);
         let first: Vec<i64> = (0..8).map(|_| number()).collect();
         seed(SEED);
@@ -98,14 +124,12 @@ mod tests {
 
     #[test]
     fn test_default_state_number_range() {
-        let _guard = TEST_RANDOM_LOCK.lock().unwrap();
         let value = number();
         assert!((0..=0x7fffffff).contains(&value));
     }
 
     #[test]
     fn negative_and_extreme_seeds_retain_signed_long_wrapping() {
-        let _guard = TEST_RANDOM_LOCK.lock().unwrap();
         seed(-1);
         let negative: Vec<_> = (0..8).map(|_| number()).collect();
         assert_eq!(

@@ -601,6 +601,24 @@ impl<const LANES: usize> LaneTrace<LANES> {
     }
 }
 
+/// Source of the trace flags the walk (`finish_results`) reads: the full
+/// per-cell trace of the narrow tiers (`LaneTrace`) or the checkpointed trace
+/// of the 32-bit semi-global tier (`CheckpointTrace`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+trait TraceFlags {
+    /// Flags of 1-based cell (i, j) of `lane`; zero for every cell the
+    /// recurrence did not compute for that lane.
+    fn flags(&self, lane: usize, subject_len: usize, i: usize, j: usize) -> u8;
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl<const LANES: usize> TraceFlags for LaneTrace<LANES> {
+    #[inline]
+    fn flags(&self, lane: usize, subject_len: usize, i: usize, j: usize) -> u8 {
+        self.at(lane, subject_len, i, j)
+    }
+}
+
 /// Lane masks `r >= band_offset[lane]` for every row of the common band.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 fn band_offset_masks<T: Copy + Default, const LANES: usize>(
@@ -1212,7 +1230,7 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
     cbs: &[i8],
-    trace: &LaneTrace<LANES>,
+    trace: &impl TraceFlags,
     scores: &[i32],
     best_i: &[usize; LANES],
     best_j: &[usize; LANES],
@@ -1228,7 +1246,7 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
             if scores[lane] == 0 || overflow_mask & (1 << lane) != 0 {
                 return SwResult::default();
             }
-            let at = |i: usize, j: usize| trace.at(lane, target.subject.len(), i, j);
+            let at = |i: usize, j: usize| trace.flags(lane, target.subject.len(), i, j);
             let (mut i, mut j) = (best_i[lane], best_j[lane]);
             let mut out = SwResult {
                 score: scores[lane],
@@ -1349,6 +1367,13 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     (results, promote)
 }
 
+/// Cell budget of the full trace of the 32-bit semi-global tier (one byte
+/// per computed cell, so 32 MiB per worker thread). Larger targets take the
+/// checkpointed trace (`CheckpointTrace`), which gives the same result in
+/// O(band * sqrt(columns)) memory for one more pass over the DP (round 12,
+/// R12-RV-5).
+pub const SEMI_GLOBAL_I32_TRACE_CELLS: usize = 1 << 25;
+
 /// Semi-global (`--ext global`) traceback of one target in 32-bit cells
 /// (round 11, R11-RV-1). The recurrence, the boundary handling, the best-cell
 /// tie rule, the trace flags and the walk (`finish_results`) are those of the
@@ -1361,8 +1386,13 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
 /// traceback fields, or a promoted narrow lane) was aligned locally and its
 /// score depended on the output fields.
 ///
-/// Memory: one trace byte per computed cell of this target (as the local
-/// 32-bit traceback) plus O(band) cell vectors.
+/// Memory: up to `SEMI_GLOBAL_I32_TRACE_CELLS` computed cells, one trace byte
+/// per cell plus O(band) cell vectors. Above that the trace is checkpointed
+/// (round 12, R12-RV-5): the forward pass keeps the H/E column vectors at
+/// the start of every block of about `sqrt(8 * columns)` columns, and the
+/// walk recomputes the trace of one block at a time from its checkpoint. The
+/// flags, hence the result, are identical; memory is
+/// O(band * sqrt(columns)) and the time about one more DP pass.
 ///
 /// Returns `None` when the walk cannot reproduce the end score (the narrow
 /// tiers promote such a lane; there is no wider tier, so the caller falls
@@ -1374,84 +1404,276 @@ pub fn trace_semi_global_i32(
     matrix: &ScoreMatrix,
     cbs: &[i8],
 ) -> Option<SwResult> {
+    trace_semi_global_i32_budget(query, target, matrix, cbs, SEMI_GLOBAL_I32_TRACE_CELLS)
+}
+
+/// `trace_semi_global_i32` with an explicit full-trace cell budget (tests
+/// force the checkpointed trace with a small one).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn trace_semi_global_i32_budget(
+    query: &[Letter],
+    target: &TraceTarget<'_>,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    cell_budget: usize,
+) -> Option<SwResult> {
     const LANES: usize = 1;
     let targets = std::slice::from_ref(target);
     if !valid(query, targets, cbs, LANES) {
         return None;
     }
-    let qlen = query.len() as i32;
     let (band, i0, subject_start, _band_offset, cols) = geometry::<LANES>(query.len(), targets);
     let scale = target.matrix_scale.max(1);
-    let go = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
-    let ge = matrix.gap_extend().saturating_mul(scale);
-    let use_cbs = !cbs.is_empty() && target.matrix.is_none();
+    let dp = SemiGlobalI32 {
+        query,
+        target,
+        matrix,
+        cbs,
+        use_cbs: !cbs.is_empty() && target.matrix.is_none(),
+        go: (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale),
+        ge: matrix.gap_extend().saturating_mul(scale),
+        i0,
+        band,
+        subject_start: subject_start[0],
+    };
+    let cells: usize = (0..cols)
+        .map(|column| {
+            let (lo, hi) = live_rows(i0, column, query.len(), band);
+            hi - lo
+        })
+        .sum();
     let mut ph = vec![0i32; band];
     let mut ch = vec![0i32; band];
     let mut pe = vec![0i32; band + 1];
     let mut ce = vec![0i32; band + 1];
-    let mut trace = LaneTrace::<LANES>::new(i0, band, cols, query.len(), subject_start, LANES);
-    let mut best = 0i32;
-    let mut best_i = [0usize; LANES];
-    let mut best_j = [0usize; LANES];
-    for column in 0..cols {
-        let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
-        clear_rows(&mut ch, &mut ce, r_lo, r_hi, 0, 0);
-        let pos = subject_start[0] + column as i32;
-        if pos < 0 || pos >= target.subject.len() as i32 {
+    let mut best = SemiGlobalBest::default();
+    let (mut results, promote) = if cells <= cell_budget {
+        let mut trace =
+            LaneTrace::<LANES>::new(i0, band, cols, query.len(), subject_start, LANES);
+        for column in 0..cols {
+            let flags = &mut trace.data[trace.col_off[column]..trace.col_off[column + 1]];
+            dp.column(column, &ph, &pe, &mut ch, &mut ce, Some(flags), Some(&mut best));
+            std::mem::swap(&mut ph, &mut ch);
+            std::mem::swap(&mut pe, &mut ce);
+        }
+        finish_results::<true, LANES>(
+            query, targets, matrix, cbs, &trace, &[best.score], &[best.i], &[best.j], 0,
+        )
+    } else {
+        let block_cols = ((8.0 * cols as f64).sqrt().ceil() as usize).clamp(1, cols.max(1));
+        let mut checkpoints = Vec::with_capacity(cols.div_ceil(block_cols));
+        for column in 0..cols {
+            if column % block_cols == 0 {
+                checkpoints.push((ph.clone(), pe.clone()));
+            }
+            dp.column(column, &ph, &pe, &mut ch, &mut ce, None, Some(&mut best));
+            std::mem::swap(&mut ph, &mut ch);
+            std::mem::swap(&mut pe, &mut ce);
+        }
+        drop((ph, ch, pe, ce));
+        let trace = CheckpointTrace {
+            dp: &dp,
+            cols,
+            block_cols,
+            checkpoints,
+            block: std::cell::RefCell::new(CheckpointBlock {
+                block: usize::MAX,
+                data: Vec::new(),
+                col_off: Vec::with_capacity(block_cols + 1),
+                h: [vec![0i32; band], vec![0i32; band]],
+                e: [vec![0i32; band + 1], vec![0i32; band + 1]],
+            }),
+        };
+        finish_results::<true, LANES>(
+            query, targets, matrix, cbs, &trace, &[best.score], &[best.i], &[best.j], 0,
+        )
+    };
+    (promote == 0).then(|| results.pop().unwrap_or_default())
+}
+
+/// Best cell of the 32-bit semi-global recurrence (1-based end coordinates).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[derive(Default)]
+struct SemiGlobalBest {
+    score: i32,
+    i: usize,
+    j: usize,
+}
+
+/// One target's 32-bit semi-global recurrence (`trace_semi_global_i32`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+struct SemiGlobalI32<'a, 't> {
+    query: &'a [Letter],
+    target: &'a TraceTarget<'t>,
+    matrix: &'a ScoreMatrix,
+    cbs: &'a [i8],
+    use_cbs: bool,
+    go: i32,
+    ge: i32,
+    i0: i32,
+    band: usize,
+    subject_start: i32,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl SemiGlobalI32<'_, '_> {
+    /// Computes `column` from the previous column's H (`ph`) and horizontal
+    /// gap (`pe`) vectors into `ch`/`ce`. `flags`, when given, receives the
+    /// trace flags of the column's live rows; `best`, when given, is updated
+    /// with the narrow tiers' tie rule (a later row of the same column wins a
+    /// tie once the column has improved the best score).
+    #[inline]
+    fn column(
+        &self,
+        column: usize,
+        ph: &[i32],
+        pe: &[i32],
+        ch: &mut [i32],
+        ce: &mut [i32],
+        mut flags: Option<&mut [u8]>,
+        mut best: Option<&mut SemiGlobalBest>,
+    ) {
+        let qlen = self.query.len() as i32;
+        let (r_lo, r_hi) = live_rows(self.i0, column, self.query.len(), self.band);
+        clear_rows(ch, ce, r_lo, r_hi, 0, 0);
+        let pos = self.subject_start + column as i32;
+        if pos < 0 || pos >= self.target.subject.len() as i32 {
             // Dead lane: every cell is held at zero and stores no flags.
             for r in r_lo..r_hi {
                 ch[r] = 0;
                 ce[r] = 0;
-                trace.cell_mut(column, r, r_lo)[0] = 0;
             }
-            std::mem::swap(&mut ph, &mut ch);
-            std::mem::swap(&mut pe, &mut ce);
-            continue;
+            if let Some(flags) = flags {
+                flags.fill(0);
+            }
+            return;
         }
-        let sl = (target.subject[pos as usize] & LETTER_MASK) as usize;
+        let sl = (self.target.subject[pos as usize] & LETTER_MASK) as usize;
         let mut vertical = 0i32;
         let mut improved = false;
         for r in r_lo..r_hi {
-            let q = i0 + column as i32 + r as i32;
+            let q = self.i0 + column as i32 + r as i32;
             if q < 0 || q >= qlen {
                 vertical = 0;
-                trace.cell_mut(column, r, r_lo)[0] = 0;
+                if let Some(flags) = flags.as_deref_mut() {
+                    flags[r - r_lo] = 0;
+                }
                 continue;
             }
             let qpos = q as usize;
-            let ql = (query[qpos] & LETTER_MASK) as usize;
-            let mut subst = i32::from(raw_score(target, matrix, sl, ql));
-            if use_cbs {
-                subst += i32::from(cbs[qpos]);
+            let ql = (self.query[qpos] & LETTER_MASK) as usize;
+            let mut subst = i32::from(raw_score(self.target, self.matrix, sl, ql));
+            if self.use_cbs {
+                subst += i32::from(self.cbs[qpos]);
             }
             let diag = ph[r].saturating_add(subst);
             let horizontal = pe[r + 1];
             let score = diag.max(horizontal).max(vertical);
-            let open = score.saturating_sub(go);
-            let next_h = horizontal.saturating_sub(ge).max(open);
-            let next_v = vertical.saturating_sub(ge).max(open);
+            let open = score.saturating_sub(self.go);
+            let next_h = horizontal.saturating_sub(self.ge).max(open);
+            let next_v = vertical.saturating_sub(self.ge).max(open);
             ch[r] = score;
             ce[r] = next_h;
-            trace.cell_mut(column, r, r_lo)[0] = ACTIVE
-                | u8::from(score == vertical) * GAP_V
-                | u8::from(score == horizontal) * GAP_H
-                | u8::from(next_v == open) * OPEN_V
-                | u8::from(next_h == open) * OPEN_H;
-            if score > best || (score == best && improved) {
-                best = score;
-                improved = true;
-                best_i[0] = qpos + 1;
-                best_j[0] = pos as usize + 1;
+            if let Some(flags) = flags.as_deref_mut() {
+                flags[r - r_lo] = ACTIVE
+                    | u8::from(score == vertical) * GAP_V
+                    | u8::from(score == horizontal) * GAP_H
+                    | u8::from(next_v == open) * OPEN_V
+                    | u8::from(next_h == open) * OPEN_H;
+            }
+            if let Some(best) = best.as_deref_mut() {
+                if score > best.score || (score == best.score && improved) {
+                    best.score = score;
+                    improved = true;
+                    best.i = qpos + 1;
+                    best.j = pos as usize + 1;
+                }
             }
             vertical = next_v;
         }
-        std::mem::swap(&mut ph, &mut ch);
-        std::mem::swap(&mut pe, &mut ce);
     }
-    let (mut results, promote) = finish_results::<true, LANES>(
-        query, targets, matrix, cbs, &trace, &[best], &best_i, &best_j, 0,
-    );
-    (promote == 0).then(|| results.pop().unwrap_or_default())
+}
+
+/// Checkpointed trace of the 32-bit semi-global tier (round 12, R12-RV-5):
+/// the H/E vectors entering every `block_cols`-th column, and the trace of
+/// one block of columns, recomputed from its checkpoint when the walk reads
+/// a cell of another block. The walk moves towards lower columns, so each
+/// block is normally recomputed once.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+struct CheckpointTrace<'d, 'a, 't> {
+    dp: &'d SemiGlobalI32<'a, 't>,
+    cols: usize,
+    block_cols: usize,
+    checkpoints: Vec<(Vec<i32>, Vec<i32>)>,
+    block: std::cell::RefCell<CheckpointBlock>,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+struct CheckpointBlock {
+    block: usize,
+    data: Vec<u8>,
+    col_off: Vec<usize>,
+    h: [Vec<i32>; 2],
+    e: [Vec<i32>; 2],
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl CheckpointTrace<'_, '_, '_> {
+    fn load(&self, state: &mut CheckpointBlock, block: usize) {
+        let dp = self.dp;
+        let first = block * self.block_cols;
+        let last = (first + self.block_cols).min(self.cols);
+        state.col_off.clear();
+        let mut total = 0usize;
+        for column in first..last {
+            state.col_off.push(total);
+            let (lo, hi) = live_rows(dp.i0, column, dp.query.len(), dp.band);
+            total += hi - lo;
+        }
+        state.col_off.push(total);
+        state.data.clear();
+        state.data.resize(total, 0);
+        let (h0, e0) = &self.checkpoints[block];
+        let [ph, ch] = &mut state.h;
+        let [pe, ce] = &mut state.e;
+        ph.copy_from_slice(h0);
+        pe.copy_from_slice(e0);
+        for column in first..last {
+            let k = column - first;
+            let flags = &mut state.data[state.col_off[k]..state.col_off[k + 1]];
+            dp.column(column, ph, pe, ch, ce, Some(flags), None);
+            std::mem::swap(ph, ch);
+            std::mem::swap(pe, ce);
+        }
+        state.block = block;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl TraceFlags for CheckpointTrace<'_, '_, '_> {
+    fn flags(&self, _lane: usize, subject_len: usize, i: usize, j: usize) -> u8 {
+        if i == 0 || j == 0 || j > subject_len {
+            return 0;
+        }
+        let dp = self.dp;
+        let column = j as i64 - 1 - i64::from(dp.subject_start);
+        if column < 0 || column as usize >= self.cols {
+            return 0;
+        }
+        let column = column as usize;
+        let r = i as i64 - 1 - i64::from(dp.i0) - column as i64;
+        let (lo, hi) = live_rows(dp.i0, column, dp.query.len(), dp.band);
+        if r < lo as i64 || r >= hi as i64 {
+            return 0;
+        }
+        let block = column / self.block_cols;
+        let mut state = self.block.borrow_mut();
+        if state.block != block {
+            self.load(&mut state, block);
+        }
+        let k = column - block * self.block_cols;
+        state.data[state.col_off[k] + r as usize - lo]
+    }
 }
 
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1460,6 +1682,18 @@ pub fn trace_semi_global_i32(
     _target: &TraceTarget<'_>,
     _matrix: &ScoreMatrix,
     _cbs: &[i8],
+) -> Option<SwResult> {
+    None
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+#[allow(dead_code)]
+pub(crate) fn trace_semi_global_i32_budget(
+    _query: &[Letter],
+    _target: &TraceTarget<'_>,
+    _matrix: &ScoreMatrix,
+    _cbs: &[i8],
+    _cell_budget: usize,
 ) -> Option<SwResult> {
     None
 }

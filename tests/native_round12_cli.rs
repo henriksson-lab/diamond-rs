@@ -259,3 +259,127 @@ fn ext_help_line_matches_upstream() {
     assert!(text.contains("Extension mode (banded-fast/banded-slow/full)\n"), "{text}");
     assert!(!text.contains("global/none"), "{text}");
 }
+
+fn data(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/round12")
+        .join(name)
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+const BLOSUM62: &str = "\
+A 4 -1 -2 -2 0 -1 -1 0 -2 -1 -1 -1 -1 -2 -1 1 0 -3 -2 0
+R -1 5 0 -2 -3 1 0 -2 0 -3 -2 2 -1 -3 -2 -1 -1 -3 -2 -3
+N -2 0 6 1 -3 0 0 0 1 -3 -3 0 -2 -3 -2 1 0 -4 -2 -3
+D -2 -2 1 6 -3 0 2 -1 -1 -3 -4 -1 -3 -3 -1 0 -1 -4 -3 -3
+C 0 -3 -3 -3 9 -3 -4 -3 -3 -1 -1 -3 -1 -2 -3 -1 -1 -2 -2 -1
+Q -1 1 0 0 -3 5 2 -2 0 -3 -2 1 0 -3 -1 0 -1 -2 -1 -2
+E -1 0 0 2 -4 2 5 -2 0 -3 -3 1 -2 -3 -1 0 -1 -3 -2 -2
+G 0 -2 0 -1 -3 -2 -2 6 -2 -4 -4 -2 -3 -3 -2 0 -2 -2 -3 -3
+H -2 0 1 -1 -3 0 0 -2 8 -3 -3 -1 -2 -1 -2 -1 -2 -2 2 -3
+I -1 -3 -3 -3 -1 -3 -3 -4 -3 4 2 -3 1 0 -3 -2 -1 -3 -1 3
+L -1 -2 -3 -4 -1 -2 -3 -4 -3 2 4 -2 2 0 -3 -2 -1 -2 -1 1
+K -1 2 0 -1 -3 1 1 -2 -1 -3 -2 5 -1 -3 -1 0 -1 -3 -2 -2
+M -1 -1 -2 -3 -1 0 -2 -3 -2 1 2 -1 5 0 -2 -1 -1 -1 -1 1
+F -2 -3 -3 -3 -2 -3 -3 -3 -1 0 0 -3 0 6 -4 -2 -2 1 3 -1
+P -1 -2 -2 -1 -3 -1 -1 -2 -2 -3 -3 -1 -2 -4 7 -1 -1 -4 -3 -2
+S 1 -1 1 0 -1 0 0 0 -1 -2 -2 0 -1 -2 -1 4 1 -3 -2 -2
+T 0 -1 0 -1 -1 -1 -1 -2 -2 -1 -1 -1 -1 -2 -1 1 5 -2 -2 0
+W -3 -3 -4 -4 -2 -2 -3 -2 -2 -3 -2 -3 -1 1 -4 -3 -2 11 2 -3
+Y -2 -2 -2 -3 -2 -1 -2 -3 2 -1 -1 -2 -1 3 -3 -2 -2 2 7 -1
+V 0 -3 -3 -3 -1 -2 -2 -3 -3 3 1 -2 1 -1 -2 -2 0 -3 -1 4";
+
+/// BLOSUM62 11/1 score of a printed (gapped) alignment.
+fn rescore(query: &str, subject: &str) -> i32 {
+    let rows: Vec<Vec<&str>> = BLOSUM62.lines().map(|l| l.split(' ').collect()).collect();
+    let index = |c: char| rows.iter().position(|r| r[0].starts_with(c)).unwrap();
+    let mut score = 0;
+    let mut gap: Option<bool> = None;
+    for (q, s) in query.chars().zip(subject.chars()) {
+        if q == '-' || s == '-' {
+            let in_query = q == '-';
+            score -= if gap == Some(in_query) { 1 } else { 12 };
+            gap = Some(in_query);
+        } else {
+            score += rows[index(q)][index(s) + 1].parse::<i32>().unwrap();
+            gap = None;
+        }
+    }
+    score
+}
+
+/// Runs `--ext global` with each field set and checks that every set
+/// reports `expected` (score, qstart, qend, sstart, send) and that the printed
+/// alignment rescores to the reported score.
+fn check_ext_global_field_sets(
+    label: &str,
+    query: &str,
+    target: &str,
+    extra: &[&str],
+    expected: [&str; 5],
+) {
+    let dir = WorkDir::new(label);
+    let mut base = vec![
+        "blastp", "-q", query, "-d", target, "-p", "1", "--quiet", "--ext", "global",
+        "--comp-based-stats", "0", "--masking", "0",
+    ];
+    base.extend_from_slice(extra);
+    base.extend_from_slice(&["-f", "6", "score"]);
+    for fields in [
+        &[][..],
+        &["qstart", "qend", "sstart", "send"][..],
+        &["qstart", "qend", "sstart", "send", "pident"][..],
+        &["qstart", "qend", "sstart", "send", "qseq_gapped", "sseq_gapped"][..],
+    ] {
+        let mut args = base.clone();
+        args.extend_from_slice(fields);
+        let out = String::from_utf8(run_ok(dir.path(), &args)).unwrap();
+        let row: Vec<&str> = out.trim_end().split('\t').collect();
+        assert_eq!(row[0], expected[0], "{fields:?}: {out}");
+        if row.len() >= 5 {
+            assert_eq!(row[1..5], expected[1..], "{fields:?}");
+        }
+        if row.len() == 7 {
+            assert_eq!(rescore(row[5], row[6]).to_string(), expected[0]);
+        }
+    }
+}
+
+/// R12-RV-4: upstream reports 5944 for this pair with every field set and
+/// the port 5942. Both run the same semi-global DP, whose forward score is
+/// 5942 (upstream's 16-bit kernel gives 5942 too, instrumented). Upstream's
+/// 5944 comes from two other places: score-only and coordinate fields report
+/// its reversed (start coordinate) pass, which is free at the alignment start,
+/// and traceback fields take its 32-bit tier (DP above `max_swipe_dp`), which
+/// is local and starts the alignment at 14/14, off the region boundary. They
+/// agree here because the local optimum ends at the semi-global end point.
+/// The port keeps the semi-global alignment (starting at subject position 1)
+/// for every field set (UPSTREAM_BUGS.md).
+#[test]
+fn ext_global_large_target_keeps_the_semi_global_alignment() {
+    check_ext_global_field_sets(
+        "sg-rv4",
+        &data("q3.faa"),
+        &data("t3_0.faa"),
+        &[],
+        ["5942", "9", "3715", "1", "3786"],
+    );
+}
+
+/// R12-RV-5: the 32-bit semi-global traceback of a target above its cell
+/// budget (here about 36M cells with `--band 6000`) is checkpointed. Every
+/// field set gets the full trace's result (the round 11 binary gives the same
+/// rows), including the leading boundary gap that starts the alignment at
+/// 3/38.
+#[test]
+fn ext_global_checkpointed_trace_agrees_across_field_sets() {
+    check_ext_global_field_sets(
+        "sg-rv5",
+        &data("big_q.faa"),
+        &data("big_t.faa"),
+        &["--band", "6000"],
+        ["17403", "3", "6075", "38", "6231"],
+    );
+}
