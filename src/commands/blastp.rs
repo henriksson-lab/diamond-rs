@@ -1770,7 +1770,7 @@ pub struct BlastpConfig {
     pub culling_overlap: f64,
     pub taxon_k: u64,
     pub query_or_subject_cover: f64,
-    pub reference_taxon_rank_ids: Option<std::sync::Arc<[Vec<u32>]>>,
+    pub reference_taxon_rank_ids: Option<std::sync::Arc<[crate::align::legacy::native::TargetRankIds]>>,
     pub ext_chunk_size: i64,
     pub toppercent: Option<f64>,
     pub global_ranking_targets: i64,
@@ -3415,6 +3415,7 @@ pub(crate) fn check_shape_mask_for_rounds(
     }
     let mut input = config.tuning.setup.clone();
     input.contiguous_seed_mode = config.contiguous_seed_mode;
+    input.swipe_all = config.swipe_all;
     for round in rounds {
         input.lin_stage1_target = round.linearize || config.tuning.setup.lin_stage1_target;
         sensitivity::check_shape_mask_for_round(round.sensitivity, &input)

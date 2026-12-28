@@ -706,9 +706,11 @@ pub fn soft_masking_algo_bytes(
 /// Whether stage 2 runs the left-most filter: upstream search/stage2.h:98
 /// `skip_left_most = minimizer_window || sketch_size || lin_stage1_query ||
 /// lin_stage1_target || lin_stage1_combo`, with the resolved (option or
-/// sensitivity-trait) minimizer window and sketch size.
+/// sensitivity-trait) minimizer window and sketch size. `--swipe` never
+/// reaches stage 2 (upstream run/double_indexed.cpp:155/:317 skip seeding).
 fn left_most_filter_active(minimizer_window: i32, sketch_size: i32, input: &SetupSearchInput) -> bool {
-    minimizer_window == 0
+    !input.swipe_all
+        && minimizer_window == 0
         && sketch_size == 0
         && !input.lin_stage1_query
         && !input.lin_stage1_target

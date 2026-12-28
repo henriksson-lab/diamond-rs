@@ -82,12 +82,19 @@ pub struct NativeBackend<'a> {
     config: NativeConfig,
     query_titles: Vec<&'a [u8]>,
     target_titles: Vec<&'a [u8]>,
-    target_rank_ids: Option<&'a [Vec<u32>]>,
+    target_rank_ids: Option<&'a [TargetRankIds]>,
     /// OID -> loaded-block id of every target, built once per backend and
     /// shared by every query's output (it was rebuilt per query).
     target_ids: HashMap<OId, BlockId>,
     pool: rayon::ThreadPool,
 }
+
+/// Species rank ids of one target for `--taxon-k`, or the taxonomy error
+/// that resolving them raised. The error is reported only when a query's
+/// mapper loads that target (upstream computes `rank_taxid` lazily in
+/// `QueryMapper::load_targets`, align/legacy/query_mapper.cpp:160), so a
+/// stale or too-deep taxid on a target no query seeds does not fail the run.
+pub type TargetRankIds = Result<Vec<u32>, String>;
 
 impl<'a> NativeBackend<'a> {
     pub fn new(
@@ -95,7 +102,7 @@ impl<'a> NativeBackend<'a> {
         targets: &'a Block,
         matrix: &'a ScoreMatrix,
         config: NativeConfig,
-        target_rank_ids: Option<&'a [Vec<u32>]>,
+        target_rank_ids: Option<&'a [TargetRankIds]>,
     ) -> io::Result<Self> {
         Self::new_with_query_sequences(
             queries,
@@ -115,7 +122,7 @@ impl<'a> NativeBackend<'a> {
         targets: &'a Block,
         matrix: &'a ScoreMatrix,
         mut config: NativeConfig,
-        target_rank_ids: Option<&'a [Vec<u32>]>,
+        target_rank_ids: Option<&'a [TargetRankIds]>,
     ) -> io::Result<Self> {
         if config.mapper.query_contexts != 6
             || !config.mapper.query_translated
@@ -249,6 +256,15 @@ impl<'a> NativeBackend<'a> {
             QueryMapper::new(query_id as usize, hits, self, self.config.mapper.clone());
         mapper.target_parallel = self.config.target_parallel;
         mapper.init();
+        if self.config.mapper.taxon_k != 0 {
+            if let Some(ranks) = self.target_rank_ids {
+                for target in &mapper.targets {
+                    if let Err(error) = &ranks[target.subject_block_id as usize] {
+                        return Err(io::Error::other(error.clone()));
+                    }
+                }
+            }
+        }
         let mut pipeline = Pipeline::new(mapper, dp_stat, self.config.pipeline);
         pipeline.run(
             statistics,
@@ -315,8 +331,10 @@ impl QueryMapperBackend<[u8]> for NativeBackend<'_> {
     }
     fn target_taxon_rank_ids(&self, oid: OId) -> Vec<u32> {
         let id = self.targets.oid2block_id(oid).expect("loaded target OID");
-        self.target_rank_ids
-            .map_or_else(Vec::new, |ranks| ranks[id as usize].clone())
+        // Errors were raised by `check_target_rank_ids` before culling.
+        self.target_rank_ids.map_or_else(Vec::new, |ranks| {
+            ranks[id as usize].as_ref().cloned().unwrap_or_default()
+        })
     }
     fn target_title(&self, subject: BlockId, _: OId) -> Vec<u8> {
         crate::util::sequence::c_string_bytes(self.target_titles[subject as usize]).to_vec()

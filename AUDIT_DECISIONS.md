@@ -2317,3 +2317,119 @@ Findings in `findings14/round13-review.md` (R14-RV-1, R14-RV-2),
   `tests/data/round14/`); unit test for the left-most shape check.
 - `cargo test --release -j 4 --no-fail-fast` and
   `cargo build --all-targets --all-features -j 4` pass.
+
+## Round 15 (2026-12-28)
+
+Findings in `findings15/round14-review.md` (R15-RV-1),
+`findings15/regression-matrix.md` (RM-1) and `findings15/taxonomy.md`
+(TX-1, TX-2, TX-3).
+
+### Fixed
+- **R15-RV-1 (Medium): `--swipe` with a trailing-0 `--shape-mask` was
+  refused.** Upstream never seeds in `--swipe` mode
+  (run/double_indexed.cpp:155/:317), so the left-most filter never runs.
+  `left_most_filter_active` now also requires `!swipe_all`, and
+  `check_shape_mask_for_rounds` copies `config.swipe_all` into its input (the
+  tuning copy of the setup input does not carry it). Verified
+  (`work/fix23/rm.sh`, query = db = tests/data/reassign/reference.faa):
+  `--swipe`, `--swipe --ext full` and `--swipe --iterate faster` with
+  `11111111110` give 36 rows, byte-identical to upstream. The plain seeded
+  run is still refused (round 13/14 decision).
+- **RM-1 (Medium): blastx `-F 15 --range-culling --top N` (and
+  `--long-reads`) panicked in `IntervalPartition::insert`.** Root cause:
+  upstream's 3-frame score-only traceback estimates the query range as
+  `end = min(i0 + max_col + band/2, qlen)`, `begin = max(end - (j0 + max_col), 0)`
+  (banded_3frame_swipe.cpp:412-413). `i0` and `band` belong to the whole
+  SIMD batch (round 10 BP-2 keeps that), so for a target whose diagonal band
+  lies far from the batch's widest band, `end` is negative (repro:
+  `i0=-349, band=350, max_col=148`, so `end=-26`, `begin=0`). The reversed
+  interval reaches `score_only_culling` -> `RangeCulling::add`. Upstream has
+  the same values; its `insert` loop (`while (i->first < k.end_)`) does
+  nothing for such an interval, while the port built a `BTreeMap` range with
+  start > end. `insert` now returns early for `begin >= end`. Upstream also
+  splits a node at `begin` (same value, no effect on coverage) and, for a
+  reversed interval, writes an empty node at `end`. With a negative `end`
+  that node lies before key 0, which no `covered` query reads, so the
+  outputs match. Verified: the 8 option variants of the repro and 120
+  `lr/` read cases (`-F 15 --range-culling --top 10` and `--long-reads`
+  against db126) are byte-identical to upstream (the repro gives upstream's
+  one row). Unit test in `util/interval.rs`.
+- **TX-1 (Medium): `--taxon-k` failed on a bad taxid of a target no query
+  hits.** The search computed species for every reference of the block up
+  front, so a taxid missing from nodes.dmp, or a lineage of more than 64
+  nodes, failed the run. Now only the frameshift mapper uses that table
+  (`species_rank_ids` is computed only when `frame_shift != 0`). It stores a
+  per-target `Result` (`legacy::native::TargetRankIds`), and the error is
+  raised only when a query's mapper loads that target. That matches
+  upstream's lazy `rank_taxid` call in `QueryMapper::load_targets`. The
+  join resolves species lazily for each culled target, as before.
+  Verified (`work/fix23/tx1.sh`): the stale-taxid (`v3/unhit_big`) and
+  70-deep-chain (`v_deep2`) databases now succeed for blastp (single,
+  blocked, `--algo 1`, `-f 102`) and blastx (plain, `-F 15`). Rows equal
+  upstream's except the TX-3 row.
+- **TX-2 (High, upstream bug): `--taxon-k` was ignored with a single
+  reference block.** See the decision below. Implementation
+  (`native_double_indexed.rs`, `taxon_join`): when `taxon_k != 0`, no
+  frameshift, not iterated and the block holds the whole database, the block
+  goes through the intermediate-file join (the multi-block code path), and
+  the extension runs with `max_target_seqs = unlimited`. `--top` stays as
+  given and the join applies `-k`. Documented in UPSTREAM_BUGS.md.
+- **TX-3 (Medium, upstream bug): `--taxon-k` dropped unmapped targets.**
+  `GlobalCulling::cull_target`/`cull_records` now skip the species cap for
+  a target with an empty species set. Documented in UPSTREAM_BUGS.md.
+
+### Decisions (revisitable)
+- **TX-2: apply `--taxon-k` in single-block runs, with the result of a
+  one-sequence-per-block run.** The option's meaning ("maximum number of
+  targets to report per species") should not depend on `-b`/database size.
+  The reference is the `-b 0.000001 -c 1` run, where no block truncates
+  before the species cap, so the single-block extension keeps every target.
+  This costs extension of all targets that pass the e-value filter, like
+  `-k 0`, only for `--taxon-k` runs. Multi-block runs keep upstream's
+  behaviour (per-block truncation to `-k`, then the join), so taxon-k runs
+  that upstream handles correctly stay identical to upstream. Iterated runs
+  and multiprocessing (always joined) are unchanged, as is the frameshift
+  mapper (it already culled by species). Consequence: a single-block
+  `--taxon-k` run now resolves the species of hit targets, so a stale taxid
+  on a *hit* target behaves as in upstream's blocked run. In the port
+  (P2-6/IN-8 tolerance) that target gets species 0, and a lineage longer
+  than 64 fails. To revert to upstream parity, drop `taxon_join`.
+- **TX-3: targets without a taxonomy mapping are never capped by
+  `--taxon-k`.** Upstream's `taxons_exceeded == size()` is vacuously true
+  for them. That is inconsistent with mapped targets that have no species
+  ancestor (species 0, capped at k), and it silently removes hits. They
+  are now subject only to `-k`/`--top`. This differs from upstream only for
+  unmapped targets after a query's first target. To revert, remove the
+  `!is_empty()` guards in `target_culling.rs`.
+- **RM-1: a reversed interval is a no-op in `IntervalPartition::insert`**
+  instead of upstream's overwrite of the node at `end`. Upstream's
+  overwrite could erase coverage that earlier intervals recorded if `end`
+  were inside the query, and it does not change any output when `end < 0`,
+  the only case observed.
+
+### Verification
+- Against the 0873bf3 binary (`work/fix23/bench.sh`, the round-14 list:
+  blastp default/`--very-sensitive`/`--ext full`/`global`/self/`--swipe`,
+  `--iterate`, `-g`, `--linsearch`, blocked, blastx with and without `-F 15`,
+  `--range-culling --top 10`, long reads, cluster/linclust/deepclust and the
+  cluster-parity case lists at `-p 1/4`): 351 outputs compared, all
+  byte-identical.
+- `work/fix23/tx.sh`: 13 taxon-k cases (blastp `--taxon-k 1/2`, `-k 3/100`,
+  `--top 10/50`, `-f 102`, `-f 0`, `--max-hsps 0`, `--sensitive`, `-p 4`;
+  blastx `--taxon-k 1/2`, `-k 4`, `--top 20`), each on a fully mapped and a
+  partially mapped db. The single-block run equals the blocked run in all
+  26. On the fully mapped db, blocked output is byte-identical to upstream's
+  in all 13 cases. On the partial db it differs only by the TX-3 row
+  (`q13 ACC033.1`). `work/fix23/tx2.sh`: `--swipe`, DAA (`view`),
+  `--unal 1`, `--query-cover`, `--ext full`, `--min-score`, `-e -k 2`, SAM,
+  XML and blastx `-f 102`: single == blocked == upstream blocked.
+- `tests/native_round15_cli.rs` (fixture `tests/data/round15/`, expected
+  files from upstream): swipe with a trailing-0 mask, range culling with a
+  reversed score-only range, single-block `--taxon-k` equal to upstream
+  blocked, unmapped targets kept, and bad taxonomy on unhit targets
+  tolerated (stale and deep, blastp/blastx/`-F 15`).
+- `tests/native_block_taxonomy.rs::blocked_taxon_k_without_rank_fields_matches_upstream`
+  (round 6 OD-1, frozen upstream bytes) now compares the mapped rows with
+  upstream in order. The fixture's "unmapped" target is kept by TX-3, and
+  the test checks that its rows are rows of the same search without
+  `--taxon-k`. The frozen files are unchanged.

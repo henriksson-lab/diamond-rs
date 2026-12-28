@@ -1,0 +1,59 @@
+1	|	root	|		|	scientific name	|
+1	|	root syn	|		|	synonym	|
+2	|	Bacteria	|		|	scientific name	|
+2	|	Bacteria syn	|		|	synonym	|
+543	|	Enterobacteriaceae	|		|	scientific name	|
+543	|	Enterobacteriaceae syn	|		|	synonym	|
+561	|	Escherichia	|		|	scientific name	|
+561	|	Escherichia syn	|		|	synonym	|
+562	|	Escherichia coli	|		|	scientific name	|
+562	|	Escherichia coli syn	|		|	synonym	|
+1000	|	E. coli unranked child	|		|	scientific name	|
+1000	|	E. coli unranked child syn	|		|	synonym	|
+1001	|	E. coli clade	|		|	scientific name	|
+1001	|	E. coli clade syn	|		|	synonym	|
+1002	|	E. coli O157	|		|	scientific name	|
+1002	|	E. coli O157 syn	|		|	synonym	|
+1224	|	Pseudomonadota	|		|	scientific name	|
+1224	|	Pseudomonadota syn	|		|	synonym	|
+1236	|	Gammaproteobacteria	|		|	scientific name	|
+1236	|	Gammaproteobacteria syn	|		|	synonym	|
+2759	|	Eukaryota	|		|	scientific name	|
+2759	|	Eukaryota syn	|		|	synonym	|
+3000	|	Some virus clade	|		|	scientific name	|
+3000	|	Some virus clade syn	|		|	synonym	|
+3001	|	Virus sp.	|		|	scientific name	|
+3001	|	Virus sp. syn	|		|	synonym	|
+4000	|	unclassified entries	|		|	scientific name	|
+4000	|	unclassified entries syn	|		|	synonym	|
+4001	|	uncultured organism	|		|	scientific name	|
+4001	|	uncultured organism syn	|		|	synonym	|
+5000	|	syn only	|		|	synonym	|
+7711	|	Chordata	|		|	scientific name	|
+7711	|	Chordata syn	|		|	synonym	|
+9443	|	Primates	|		|	scientific name	|
+9443	|	Primates syn	|		|	synonym	|
+9596	|	Pan	|		|	scientific name	|
+9596	|	Pan syn	|		|	synonym	|
+9598	|	Pan troglodytes	|		|	scientific name	|
+9598	|	Pan troglodytes syn	|		|	synonym	|
+9604	|	Hominidae	|		|	scientific name	|
+9604	|	Hominidae syn	|		|	synonym	|
+9605	|	Homo	|		|	scientific name	|
+9605	|	Homo syn	|		|	synonym	|
+9606	|	Homo sapiens	|		|	scientific name	|
+9606	|	Homo sapiens syn	|		|	synonym	|
+10239	|	Viruses	|		|	scientific name	|
+10239	|	Viruses syn	|		|	synonym	|
+33208	|	Metazoa	|		|	scientific name	|
+33208	|	Metazoa syn	|		|	synonym	|
+40674	|	Mammalia	|		|	scientific name	|
+40674	|	Mammalia syn	|		|	synonym	|
+63221	|	Homo sapiens neanderthalensis	|		|	scientific name	|
+63221	|	Homo sapiens neanderthalensis syn	|		|	synonym	|
+83333	|	Escherichia coli K-12	|		|	scientific name	|
+83333	|	Escherichia coli K-12 syn	|		|	synonym	|
+131567	|	cellular organisms	|		|	scientific name	|
+131567	|	cellular organisms syn	|		|	synonym	|
+2731341	|	Duplodnaviria	|		|	scientific name	|
+2731341	|	Duplodnaviria syn	|		|	synonym	|

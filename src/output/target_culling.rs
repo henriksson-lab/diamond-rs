@@ -82,7 +82,11 @@ impl GlobalCulling {
                     taxons_exceeded += 1;
                 }
             }
-            if taxons_exceeded == taxon_rank_ids.len() {
+            // A target without species (no taxonomy mapping) is never
+            // capped: upstream's `taxons_exceeded == size()` is vacuously
+            // true for it and dropped every unmapped target but the first
+            // (TX-3, upstream bug).
+            if !taxon_rank_ids.is_empty() && taxons_exceeded == taxon_rank_ids.len() {
                 return (CullingResult::Next, 0.0);
             }
         }
@@ -130,7 +134,8 @@ impl GlobalCulling {
                     taxons_exceeded += 1;
                 }
             }
-            if taxons_exceeded == taxon_ids.len() {
+            // Unmapped targets are not capped (see `cull_target`, TX-3).
+            if !taxon_ids.is_empty() && taxons_exceeded == taxon_ids.len() {
                 return CullingResult::Next;
             }
         }

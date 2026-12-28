@@ -189,7 +189,21 @@ impl IntervalPartition {
         Self { cap, nodes }
     }
 
+    /// Upstream util/geo/interval_partition.h:85-103. An empty or reversed
+    /// interval covers nothing: upstream's `while (... i->first < k.end_)`
+    /// loop does not run for it. Such intervals do occur: the 3-frame
+    /// score-only query-range estimate (banded_3frame_swipe.cpp:412-413,
+    /// computed with the batch-wide band) can end before position 0 for a
+    /// target whose band lies far from the batch's widest one. Upstream also
+    /// splits a node at `begin` (same value, no effect on coverage) and, for
+    /// a reversed interval, overwrites the node at `end` with an empty one;
+    /// that overwrite would erase coverage recorded by earlier intervals, so
+    /// the port treats the interval as a no-op instead (see AUDIT_DECISIONS
+    /// round 15, RM-1).
     pub fn insert(&mut self, k: Interval, score: i32) {
+        if k.begin >= k.end {
+            return;
+        }
         let mut i_key = self
             .nodes
             .range(k.begin..)
@@ -328,6 +342,21 @@ mod tests {
         assert!(Interval::new(8, 7).check(10).is_err());
         assert!(Interval::new(10, 10).check(10).is_err());
         assert!(Interval::new(9, 11).check(10).is_err());
+    }
+
+    /// RM-1: an empty or reversed interval (from the 3-frame score-only
+    /// range estimate) covers nothing and leaves earlier coverage intact.
+    #[test]
+    fn partition_insert_ignores_empty_and_reversed_intervals() {
+        let mut p = IntervalPartition::new(1);
+        p.insert(Interval::new(10, 50), 7);
+        p.insert(Interval::new(0, -78), 9);
+        p.insert(Interval::new(60, 30), 9);
+        p.insert(Interval::new(20, 20), 9);
+        assert_eq!(p.covered(Interval::new(0, 100)), 40);
+        assert_eq!(p.covered_max_score(Interval::new(0, 100), 8), 0);
+        assert_eq!(p.covered_min_score(Interval::new(0, 100), 7), 40);
+        assert_eq!(p.covered(Interval::new(60, 30)), 0);
     }
 
     #[test]

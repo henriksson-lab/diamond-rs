@@ -368,7 +368,9 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
             state.reference_begin = oids.first().copied().unwrap_or(0);
             state.reference_oids = Some(oids.clone().into());
         }
-        q.block_config.reference_taxon_rank_ids = if config.taxon_k != 0 {
+        // Only the frameshift mapper reads the per-target table; the join
+        // resolves species lazily per culled target (TX-1).
+        q.block_config.reference_taxon_rank_ids = if config.taxon_k != 0 && config.frame_shift != 0 {
             Some(references.species_rank_ids(&oids)?.into())
         } else {
             None
@@ -381,7 +383,26 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
         // exactly the ones the direct path applies after the block (target
         // tracking, `remap_direct`, taxonomy, `write_query_bytes`), in the
         // same query order.
+        // `--taxon-k` with a single reference block (TX-2, upstream bug: its
+        // direct path never culls by species). Route the block through the
+        // intermediate-file join, which applies `TargetCulling` with the
+        // species of each target, and extend without the target limit so
+        // the join sees every target a one-sequence-per-block run would see
+        // (`--top` and `-k` are applied by the join). The frameshift mapper
+        // already culls by species itself.
+        let taxon_join = config.taxon_k != 0
+            && config.frame_shift == 0
+            && !iterated
+            && records.len() as u64 == selected_sequence_count;
+        let search_config = if taxon_join {
+            let mut unlimited = q.block_config.clone();
+            unlimited.max_target_seqs = i64::MAX;
+            std::borrow::Cow::Owned(unlimited)
+        } else {
+            std::borrow::Cow::Borrowed(&q.block_config)
+        };
         let stream_direct = !iterated
+            && !taxon_join
             && config.global_ranking_targets == 0
             && records.len() as u64 == selected_sequence_count
             && !q.prepared
@@ -490,7 +511,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
             )
         } else {
             super::super::blastp::search_block(
-                &q.block_config,
+                &search_config,
                 records.to_records(),
                 std::mem::take(&mut q.chunk.records),
                 q.chunk.translated.take(),
@@ -541,7 +562,8 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
                 }
             }
         }
-        if !iterated && records.len() as u64 == selected_sequence_count {
+        drop(search_config);
+        if !iterated && !taxon_join && records.len() as u64 == selected_sequence_count {
             q.dictionary.remap_direct(&mut capture, &records, &oids);
             references.load_matched_taxonomy(&mut q.dictionary)?;
             q.direct = Some((capture.matches, capture.seeded));

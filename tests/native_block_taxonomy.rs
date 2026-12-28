@@ -172,11 +172,41 @@ fn blocked_taxon_k_without_rank_fields_matches_upstream() {
                 "{mode}/tk{k}: {}",
                 String::from_utf8_lossy(&result.stderr)
             );
-            assert_eq!(
-                String::from_utf8(std::fs::read(output).unwrap()).unwrap(),
-                String::from_utf8(expected).unwrap(),
-                "{mode}/tk{k}"
-            );
+            // Round 15 TX-3 (upstream bug, fixed): the target without a
+            // taxonomy mapping ("unmapped") is no longer capped by
+            // `--taxon-k`. Mapped rows must still equal upstream's frozen
+            // output in order; every "unmapped" row must be one the same
+            // search reports without `--taxon-k`.
+            let actual = String::from_utf8(std::fs::read(&output).unwrap()).unwrap();
+            let expected = String::from_utf8(expected).unwrap();
+            let is_unmapped = |line: &&str| line.split('\t').nth(1) == Some("unmapped");
+            let mapped = |text: &str| -> Vec<String> {
+                text.lines().filter(|l| !is_unmapped(l)).map(str::to_string).collect()
+            };
+            assert_eq!(mapped(&actual), mapped(&expected), "{mode}/tk{k}");
+            let unculled_path = directory.join(format!("{mode}.tk{k}.unculled.tsv"));
+            let status = Command::new(env!("CARGO_BIN_EXE_diamond"))
+                .arg(mode)
+                .arg("-q")
+                .arg(data.join(if mode == "blastp" {
+                    "query.faa"
+                } else {
+                    "query.fna"
+                }))
+                .arg("-d")
+                .arg(&database)
+                .args([
+                    "-p", "1", "-b", "0.0000001", "--masking", "0", "--algo", "0", "-f", "6",
+                    "qseqid", "sseqid", "qstart", "qend", "evalue", "bitscore", "--quiet", "-o",
+                ])
+                .arg(&unculled_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let unculled = std::fs::read_to_string(&unculled_path).unwrap();
+            for line in actual.lines().filter(is_unmapped) {
+                assert!(unculled.lines().any(|l| l == line), "{mode}/tk{k}: {line}");
+            }
         }
     }
     std::fs::remove_dir_all(directory).unwrap();

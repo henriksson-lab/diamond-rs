@@ -46,7 +46,7 @@ pub struct BlastxConfig {
     pub culling_overlap: f64,
     pub taxon_k: u64,
     pub query_or_subject_cover: f64,
-    pub reference_taxon_rank_ids: Option<std::sync::Arc<[Vec<u32>]>>,
+    pub reference_taxon_rank_ids: Option<std::sync::Arc<[crate::align::legacy::native::TargetRankIds]>>,
     pub ext_chunk_size: i64,
     pub toppercent: Option<f64>,
     pub global_ranking_targets: i64,

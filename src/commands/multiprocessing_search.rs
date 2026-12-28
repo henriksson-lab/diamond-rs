@@ -730,7 +730,7 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
                 oids.push(oid);
             }
             block_config.reference_taxon_rank_ids =
-                if config.taxon_k != 0 && cluster_owner.is_none() {
+                if config.taxon_k != 0 && config.frame_shift != 0 && cluster_owner.is_none() {
                     Some(references.species_rank_ids(&oids)?.into())
                 } else {
                     None

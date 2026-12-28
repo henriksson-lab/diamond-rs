@@ -1041,7 +1041,16 @@ impl ReferenceSource {
         self.accession_spool()
             .map_or_else(Default::default, |spool| spool.io_errors())
     }
-    fn species_rank_ids(&mut self, oids: &[u64]) -> io::Result<Vec<Vec<u32>>> {
+    /// Species rank ids of every reference in `oids`, for the frameshift
+    /// mapper's `--taxon-k` culling. A taxonomy error (a taxid missing from
+    /// nodes.dmp, a lineage longer than 64) is stored per target and raised
+    /// only if a query's mapper loads that target, as upstream's lazy
+    /// `rank_taxid` call does (TX-1). Reading the taxid list itself still
+    /// fails the run.
+    pub(crate) fn species_rank_ids(
+        &mut self,
+        oids: &[u64],
+    ) -> io::Result<Vec<crate::align::legacy::native::TargetRankIds>> {
         let mut output = Vec::with_capacity(oids.len());
         for &oid in oids {
             let taxids = match self {
@@ -1055,42 +1064,47 @@ impl ReferenceSource {
                     ))
                 }
             };
-            let mut species = BTreeSet::new();
-            for mut taxid in taxids {
-                let mut resolved = false;
-                for _ in 0..=64 {
-                    let rank = match self {
-                        Self::Blast { file, .. } => file.rank(taxid),
-                        Self::Database { file, .. } => {
-                            file.rank(taxid).map_err(io::Error::other)?
-                        }
-                        Self::Fasta(_) | Self::Memory { .. } => unreachable!(),
-                    };
-                    if rank == crate::data::taxonomy::Rank::Species as i32 {
-                        species.insert(taxid as u32);
-                        resolved = true;
-                        break;
-                    }
-                    if taxid <= 1 {
-                        species.insert(0);
-                        resolved = true;
-                        break;
-                    }
-                    taxid = match self {
-                        Self::Blast { file, .. } => file.get_parent(taxid),
-                        Self::Database { file, .. } => {
-                            file.get_parent(taxid).map_err(io::Error::other)?
-                        }
-                        Self::Fasta(_) | Self::Memory { .. } => unreachable!(),
-                    };
-                }
-                if !resolved {
-                    return Err(io::Error::other("Path in taxonomy too long (rank_taxid)."));
-                }
-            }
-            output.push(species.into_iter().collect());
+            output.push(self.species_of_taxids(taxids));
         }
         Ok(output)
+    }
+
+    fn species_of_taxids(
+        &mut self,
+        taxids: Vec<crate::basic::value::TaxId>,
+    ) -> crate::align::legacy::native::TargetRankIds {
+        let mut species = BTreeSet::new();
+        for mut taxid in taxids {
+            let mut resolved = false;
+            for _ in 0..=64 {
+                let rank = match self {
+                    Self::Blast { file, .. } => file.rank(taxid),
+                    Self::Database { file, .. } => file.rank(taxid).map_err(|e| e.to_string())?,
+                    Self::Fasta(_) | Self::Memory { .. } => unreachable!(),
+                };
+                if rank == crate::data::taxonomy::Rank::Species as i32 {
+                    species.insert(taxid as u32);
+                    resolved = true;
+                    break;
+                }
+                if taxid <= 1 {
+                    species.insert(0);
+                    resolved = true;
+                    break;
+                }
+                taxid = match self {
+                    Self::Blast { file, .. } => file.get_parent(taxid),
+                    Self::Database { file, .. } => {
+                        file.get_parent(taxid).map_err(|e| e.to_string())?
+                    }
+                    Self::Fasta(_) | Self::Memory { .. } => unreachable!(),
+                };
+            }
+            if !resolved {
+                return Err("Path in taxonomy too long (rank_taxid).".to_string());
+            }
+        }
+        Ok(species.into_iter().collect())
     }
 
     fn load_matched_taxonomy(&mut self, dictionary: &mut ReferenceDictionary) -> io::Result<()> {
