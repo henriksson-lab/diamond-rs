@@ -1684,28 +1684,28 @@ pub fn alloc_size<T>(_x: &T) -> usize {
 }
 
 pub fn alloc_size_string_u32_pair(x: &(String, u32)) -> usize {
-    4 + source_string_object_size() + x.0.len()
+    4 + string_size_estimate() + x.0.len()
 }
 
-// Spill thresholds use C++ object sizes, not Rust's String/tuple layouts.
-// The pinned GNU ABI has pointer + size + 16-byte SSO storage; Apple's
-// libc++ string has three machine words. MSVC has the same object size as
-// the GNU layout on the supported 32/64-bit targets.
-const fn source_string_object_size() -> usize {
-    if cfg!(target_vendor = "apple") {
-        3 * std::mem::size_of::<usize>()
-    } else {
-        16 + 2 * std::mem::size_of::<usize>()
-    }
+// Spill thresholds charge each string a fixed per-object estimate plus, where
+// upstream does, its payload. Upstream uses `sizeof(std::string)`, which
+// differs between C++ libraries (32 bytes for 64-bit libstdc++ and MSVC, 24
+// for libc++); the port uses one target-independent value instead of
+// reproducing either ABI (round 24 ES-5). It only decides when an external
+// sort spills a run to disk: the sorted output is the same either way.
+const STRING_SIZE_ESTIMATE: usize = 32;
+
+const fn string_size_estimate() -> usize {
+    STRING_SIZE_ESTIMATE
 }
 
-const fn source_string_pair_size<T>() -> usize {
-    let alignment = if std::mem::align_of::<T>() > std::mem::align_of::<usize>() {
+const fn string_pair_size_estimate<T>() -> usize {
+    let alignment = if std::mem::align_of::<T>() > 8 {
         std::mem::align_of::<T>()
     } else {
-        std::mem::align_of::<usize>()
+        8
     };
-    let size = source_string_object_size() + std::mem::size_of::<T>();
+    let size = STRING_SIZE_ESTIMATE + std::mem::size_of::<T>();
     size.div_ceil(alignment) * alignment
 }
 
@@ -1761,7 +1761,7 @@ external_sort_integer!(i32, u32, i64, u64, usize);
 
 impl ExternalSortField for String {
     fn external_alloc_size(&self) -> usize {
-        source_string_object_size()
+        string_size_estimate()
     }
 
     fn write_external<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
@@ -1794,7 +1794,7 @@ impl ExternalSortField for String {
 
 impl ExternalSortField for Vec<u8> {
     fn external_alloc_size(&self) -> usize {
-        source_string_object_size()
+        string_size_estimate()
     }
 
     fn write_external<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
@@ -1875,23 +1875,23 @@ macro_rules! external_sort_pair {
 
 // These are the three concrete pair instantiations in taxonomy-enabled
 // `makedb`.  Upstream's generic `alloc_size` counts only sizeof(Type) for
-// them, even for the string pairs; reproduce that threshold exactly rather
-// than silently choosing a different spill boundary.
-external_sort_pair!(String, u64, |_: &(String, u64)| source_string_pair_size::<
+// them, even for the string pairs, without the payload; the port does the
+// same with its portable string estimate.
+external_sort_pair!(String, u64, |_: &(String, u64)| string_pair_size_estimate::<
     u64,
 >());
-external_sort_pair!(String, i32, |_: &(String, i32)| source_string_pair_size::<
+external_sort_pair!(String, i32, |_: &(String, i32)| string_pair_size_estimate::<
     i32,
 >());
 external_sort_pair!(
     Vec<u8>,
     u64,
-    |_: &(Vec<u8>, u64)| source_string_pair_size::<u64>()
+    |_: &(Vec<u8>, u64)| string_pair_size_estimate::<u64>()
 );
 external_sort_pair!(
     Vec<u8>,
     i32,
-    |_: &(Vec<u8>, i32)| source_string_pair_size::<i32>()
+    |_: &(Vec<u8>, i32)| string_pair_size_estimate::<i32>()
 );
 external_sort_pair!(u64, i32, |_: &(u64, i32)| std::mem::size_of::<(u64, i32,)>(
 ));
@@ -2811,7 +2811,7 @@ mod tests {
         let p = ("abc".to_string(), 7u32);
         assert_eq!(
             alloc_size_string_u32_pair(&p),
-            4 + source_string_object_size() + 3
+            4 + string_size_estimate() + 3
         );
         assert_eq!(alloc_size(&7u32), std::mem::size_of::<u32>());
     }
@@ -2914,12 +2914,12 @@ mod tests {
         let accession_oid = ("long-accession".to_string(), 1u64);
         assert_eq!(
             ExternalSortValue::external_alloc_size(&accession_oid),
-            source_string_pair_size::<u64>()
+            string_pair_size_estimate::<u64>()
         );
         let legacy_specialization = ("long-accession".to_string(), 1u32);
         assert_eq!(
             ExternalSortValue::external_alloc_size(&legacy_specialization),
-            4 + source_string_object_size() + legacy_specialization.0.len()
+            4 + string_size_estimate() + legacy_specialization.0.len()
         );
     }
 

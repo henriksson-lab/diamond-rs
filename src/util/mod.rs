@@ -1,8 +1,6 @@
 pub mod algo;
 pub mod binary_buffer;
 pub mod command_line_parser;
-#[doc(hidden)]
-pub mod compat_rng;
 pub mod data_structures;
 pub mod endianness;
 pub mod enum_utils;
@@ -24,6 +22,7 @@ pub mod optional;
 pub mod options;
 pub mod panic_guard;
 pub mod parallel;
+pub mod process_rng;
 pub mod profiler;
 pub mod range;
 pub mod scores;

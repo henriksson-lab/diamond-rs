@@ -10,6 +10,12 @@ use crate::output::xml_format::XmlFormat;
 use crate::stats::score_matrix::ScoreMatrix;
 use crate::util::sequence::AccessionParsing;
 
+/// Taxonomy used by `-f 102` when the taxon filter selected no database
+/// sequence. The tree is built per loaded reference block, and there is none;
+/// with no hits every query's LCA is taxid 0 either way.
+static EMPTY_TAXONOMY: crate::data::taxonomy::TaxonomyTree =
+    crate::data::taxonomy::TaxonomyTree::empty();
+
 /// Actual reference metadata consumed by native rendering. Block merging only
 /// retains matched reference titles/lengths, without fabricating sequence data.
 pub(crate) trait SearchSubjects {
@@ -673,9 +679,7 @@ impl SearchFormat {
                     Self::Taxon { .. } => taxon.as_mut().expect("taxonomy format").print_match(
                         &context,
                         database.taxids(target_id),
-                        database
-                            .taxonomy()
-                            .ok_or_else(|| io::Error::other("Missing search taxonomy metadata"))?,
+                        database.taxonomy().unwrap_or(&EMPTY_TAXONOMY),
                     ),
                     Self::Sam => crate::output::sam_format::SamFormat.print_match_bytes(
                         &mut out,
@@ -705,9 +709,7 @@ impl SearchFormat {
                 .print_query_epilog_bytes(
                     &mut out,
                     title,
-                    database
-                        .taxonomy()
-                        .ok_or_else(|| io::Error::other("Missing search taxonomy metadata"))?,
+                    database.taxonomy().unwrap_or(&EMPTY_TAXONOMY),
                 )?,
             Self::Paf | Self::Sam | Self::Null | Self::Edge | Self::Bin1 | Self::Clustering => (),
         }

@@ -929,9 +929,7 @@ impl ScoreMatrix {
             return Err("Numerical error in area computation.");
         }
         // AlignmentEvaluer::log_area passes subject/query lengths in that order.
-        // The pinned -march=native oracle contracts lambda*score-ln(K) into
-        // one FMA. Make its rounding explicit for binary edge records.
-        Ok((self.lambda.mul_add(raw_score as f64, -self.ln_k) - log_area) / LN_2)
+        Ok((self.lambda * raw_score as f64 - self.ln_k - log_area) / LN_2)
     }
 
     /// Convert bit score to raw score.

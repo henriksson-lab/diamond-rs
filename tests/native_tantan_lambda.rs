@@ -1,11 +1,12 @@
-//! Original-object TANTAN scale/probability fixtures, without runtime C++ FFI.
+//! TANTAN `LambdaCalculator` scale/probability fixtures, without C++ FFI.
 //!
-//! The original GNU/Linux object uses FMA in LU decomposition and triangular
-//! solves. Full bit patterns and RNG continuation are retained deliberately:
-//! platform math differences must be investigated rather than hidden by a
-//! loose lambda tolerance.
+//! The inputs were derived against the original GNU/Linux object; the states
+//! were regenerated in round 24 for the port's plain arithmetic and specified
+//! RNG (tests/data/tantan_lambda/README.md). Full bit patterns and RNG
+//! continuation are retained deliberately: platform math differences must be
+//! investigated rather than hidden by a loose lambda tolerance.
 use diamond::tantan::LambdaCalculator;
-use diamond::util::compat_rng;
+use diamond::util::process_rng;
 
 fn bits_list(value: &str) -> Option<Vec<u64>> {
     (value != "-").then(|| {
@@ -17,8 +18,8 @@ fn bits_list(value: &str) -> Option<Vec<u64>> {
 }
 
 #[test]
-fn scale_probabilities_state_and_rng_match_original_object() {
-    // Keep every RNG-consuming fixture in this one test. The compatibility RNG
+fn scale_probabilities_state_and_rng_match_fixture() {
+    // Keep every RNG-consuming fixture in this one test. The RNG
     // is process-global; separate parallel tests must not reseed it mid-call.
     let inputs = include_str!("data/tantan_lambda/matrices.tsv");
     let expected = include_str!("data/tantan_lambda/states.tsv");
@@ -36,7 +37,7 @@ fn scale_probabilities_state_and_rng_match_original_object() {
         let seed: i64 = columns[1].parse().unwrap();
         let size: usize = columns[2].parse().unwrap();
         if seed >= 0 {
-            compat_rng::seed(seed as u32);
+            process_rng::seed(seed as u32);
         }
         let scores: Vec<i32> = columns[3]
             .split(',')
@@ -68,7 +69,7 @@ fn scale_probabilities_state_and_rng_match_original_object() {
             );
         }
         assert_eq!(
-            compat_rng::next_i31(),
+            process_rng::next_i31(),
             result[5].parse::<i32>().unwrap(),
             "{label}: RNG continuation"
         );

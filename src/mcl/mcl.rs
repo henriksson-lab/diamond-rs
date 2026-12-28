@@ -112,6 +112,15 @@ impl SparseMatrix {
         self.n
     }
 
+    /// Per-column entries `(row, value)`, each column in ascending row order.
+    fn columns(&self) -> Vec<Vec<(usize, f32)>> {
+        let mut columns = vec![Vec::new(); self.n];
+        for (&(row, col), &value) in &self.values {
+            columns[col].push((row, value));
+        }
+        columns
+    }
+
     pub fn triplets(&self) -> impl Iterator<Item = Triplet> + '_ {
         let mut entries = self
             .values
@@ -283,17 +292,21 @@ impl Mcl {
         thread: usize,
         threads: usize,
     ) -> Vec<Triplet> {
+        Self::sparse_columns_get_gamma(&input.columns(), r, thread, threads)
+    }
+
+    fn sparse_columns_get_gamma(
+        columns: &[Vec<(usize, f32)>],
+        r: f32,
+        thread: usize,
+        threads: usize,
+    ) -> Vec<Triplet> {
         assert!(threads > 0 && thread < threads);
         let mut result = Vec::new();
-        for col in (thread..input.n).step_by(threads) {
-            let column: Vec<_> = input
-                .values
-                .iter()
-                .filter(|((_, entry_col), _)| *entry_col == col)
-                .map(|(&(row, _), &value)| (row, value))
-                .collect();
+        for col in (thread..columns.len()).step_by(threads) {
+            let column = &columns[col];
             let sum = column.iter().map(|(_, value)| value.powf(r)).sum::<f32>();
-            for (row, value) in column {
+            for &(row, value) in column {
                 let value = value.powf(r) / sum;
                 if value.abs() > f32::EPSILON {
                     result.push(Triplet::new(row, col, value));
@@ -304,9 +317,10 @@ impl Mcl {
     }
 
     pub fn get_gamma_sparse(input: &SparseMatrix, r: f32, threads: usize) -> SparseMatrix {
+        let columns = input.columns();
         let mut values = BTreeMap::new();
         for thread in 0..threads.max(1) {
-            for triplet in Self::sparse_matrix_get_gamma(input, r, thread, threads.max(1)) {
+            for triplet in Self::sparse_columns_get_gamma(&columns, r, thread, threads.max(1)) {
                 values.insert((triplet.row, triplet.col), triplet.value);
             }
         }
@@ -320,30 +334,46 @@ impl Mcl {
         threads: usize,
     ) -> Vec<Triplet> {
         assert_eq!(lhs.n, rhs.n);
+        Self::sparse_columns_multiply(&lhs.columns(), &rhs.columns(), thread, threads)
+    }
+
+    /// Column `col` of `lhs * rhs`: for each rhs entry `(k, col)` in ascending
+    /// `k`, add `lhs[(row, k)] * rhs[(k, col)]` for the lhs column `k` in
+    /// ascending `row`. Each coefficient is therefore a sequential f32 sum in
+    /// ascending `k`. Work is proportional to the number of products, using
+    /// one dense accumulator plus the list of rows it touched.
+    fn sparse_columns_multiply(
+        lhs: &[Vec<(usize, f32)>],
+        rhs: &[Vec<(usize, f32)>],
+        thread: usize,
+        threads: usize,
+    ) -> Vec<Triplet> {
+        assert_eq!(lhs.len(), rhs.len());
         assert!(threads > 0 && thread < threads);
         let mut result = Vec::new();
-        for col in (thread..rhs.n).step_by(threads) {
-            let rhs_column: Vec<_> = rhs
-                .values
-                .iter()
-                .filter(|((_, entry_col), _)| *entry_col == col)
-                .map(|(&(row, _), &value)| (row, value))
-                .collect();
-            let mut column = vec![0.0f32; lhs.n];
-            for (k, y) in rhs_column {
-                for (&(row, _), &x) in lhs
-                    .values
-                    .iter()
-                    .filter(|((_, entry_col), _)| *entry_col == k)
-                {
+        let mut column = vec![0.0f32; lhs.len()];
+        let mut touched = vec![false; lhs.len()];
+        let mut rows = Vec::new();
+        for col in (thread..rhs.len()).step_by(threads) {
+            for &(k, y) in &rhs[col] {
+                for &(row, x) in &lhs[k] {
                     column[row] += x * y;
+                    if !touched[row] {
+                        touched[row] = true;
+                        rows.push(row);
+                    }
                 }
             }
-            for (row, value) in column.into_iter().enumerate() {
+            rows.sort_unstable();
+            for &row in &rows {
+                let value = column[row];
                 if value.abs() > f32::EPSILON {
                     result.push(Triplet::new(row, col, value));
                 }
+                column[row] = 0.0;
+                touched[row] = false;
             }
+            rows.clear();
         }
         result
     }
@@ -357,11 +387,17 @@ impl Mcl {
             return Err("Eigen does not provide an eigenvalue solver for sparse matrices".into());
         }
         let mut output = input.clone();
+        let input_columns = input.columns();
         for _ in 1..r as u32 {
+            let output_columns = output.columns();
             let mut values = BTreeMap::new();
             for thread in 0..threads.max(1) {
-                for triplet in Self::sparse_matrix_multiply(input, &output, thread, threads.max(1))
-                {
+                for triplet in Self::sparse_columns_multiply(
+                    &input_columns,
+                    &output_columns,
+                    thread,
+                    threads.max(1),
+                ) {
                     values.insert((triplet.row, triplet.col), triplet.value);
                 }
             }
@@ -888,6 +924,129 @@ mod tests {
         assert_eq!(
             Mcl::get_exp_sparse(&matrix, 1.5, 1).unwrap_err(),
             "Eigen does not provide an eigenvalue solver for sparse matrices"
+        );
+    }
+
+    /// The pre-round-24 kernels, which scanned the whole map per column. The
+    /// column-indexed kernels must give the same triplets, bit for bit.
+    fn reference_multiply(lhs: &SparseMatrix, rhs: &SparseMatrix) -> Vec<Triplet> {
+        let mut result = Vec::new();
+        for col in 0..rhs.n {
+            let rhs_column: Vec<_> = rhs
+                .values
+                .iter()
+                .filter(|((_, entry_col), _)| *entry_col == col)
+                .map(|(&(row, _), &value)| (row, value))
+                .collect();
+            let mut column = vec![0.0f32; lhs.n];
+            for (k, y) in rhs_column {
+                for (&(row, _), &x) in lhs.values.iter().filter(|((_, c), _)| *c == k) {
+                    column[row] += x * y;
+                }
+            }
+            for (row, value) in column.into_iter().enumerate() {
+                if value.abs() > f32::EPSILON {
+                    result.push(Triplet::new(row, col, value));
+                }
+            }
+        }
+        result
+    }
+
+    fn reference_gamma(input: &SparseMatrix, r: f32) -> Vec<Triplet> {
+        let mut result = Vec::new();
+        for col in 0..input.n {
+            let column: Vec<_> = input
+                .values
+                .iter()
+                .filter(|((_, entry_col), _)| *entry_col == col)
+                .map(|(&(row, _), &value)| (row, value))
+                .collect();
+            let sum = column.iter().map(|(_, value)| value.powf(r)).sum::<f32>();
+            for (row, value) in column {
+                let value = value.powf(r) / sum;
+                if value.abs() > f32::EPSILON {
+                    result.push(Triplet::new(row, col, value));
+                }
+            }
+        }
+        result
+    }
+
+    fn random_sparse(n: usize, per_column: usize, seed: u64) -> SparseMatrix {
+        let mut rng = crate::util::process_rng::Mt19937_64::new(seed);
+        let mut triplets = Vec::new();
+        for col in 0..n {
+            for _ in 0..per_column {
+                let row = (rng.next_u64() % n as u64) as usize;
+                // Mixed signs exercise cancellation to (near) zero.
+                let value = rng.uniform(-1.0, 1.0) as f32;
+                triplets.push(Triplet::new(row, col, value));
+            }
+        }
+        SparseMatrix::from_triplets(n, &triplets, true)
+    }
+
+    fn bits(triplets: &[Triplet]) -> Vec<(usize, usize, u32)> {
+        let mut out: Vec<_> = triplets
+            .iter()
+            .map(|t| (t.row, t.col, t.value.to_bits()))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn column_indexed_sparse_kernels_match_full_scan_bit_for_bit() {
+        for (n, per_column, seed) in [(1, 1, 1), (7, 2, 2), (60, 3, 3), (150, 9, 4)] {
+            let lhs = random_sparse(n, per_column, seed);
+            let rhs = random_sparse(n, per_column, seed + 100);
+            let expected = bits(&reference_multiply(&lhs, &rhs));
+            for threads in [1, 2, 3] {
+                let actual: Vec<_> = (0..threads)
+                    .flat_map(|thread| Mcl::sparse_matrix_multiply(&lhs, &rhs, thread, threads))
+                    .collect();
+                assert_eq!(bits(&actual), expected, "multiply n={n} threads={threads}");
+                for r in [1.0f32, 2.0, 1.7] {
+                    let actual: Vec<_> = (0..threads)
+                        .flat_map(|thread| Mcl::sparse_matrix_get_gamma(&lhs, r, thread, threads))
+                        .collect();
+                    assert_eq!(
+                        bits(&actual),
+                        bits(&reference_gamma(&lhs, r)),
+                        "gamma n={n} r={r} threads={threads}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_markov_process_scales_with_nonzeros() {
+        // A 20000-node chain (about 3 entries per column). The full-scan
+        // kernels needed minutes for this; the indexed ones take well under a
+        // second in release builds.
+        let n = 20_000;
+        let mut triplets = Vec::new();
+        for i in 0..n {
+            triplets.push(Triplet::new(i, i, 1.0));
+            if i + 1 < n {
+                triplets.push(Triplet::new(i, i + 1, 0.5));
+            }
+        }
+        let mut matrix = SparseMatrix::from_triplets(n, &triplets, true);
+        let start = std::time::Instant::now();
+        let mut mcl = Mcl::default();
+        mcl.markov_process_sparse(&mut matrix, 2.0, 2.0, 3, 1).unwrap();
+        assert!(matrix.values.len() >= n);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(if cfg!(debug_assertions) {
+                120
+            } else {
+                20
+            }),
+            "sparse MCL took {:?}",
+            start.elapsed()
         );
     }
 }

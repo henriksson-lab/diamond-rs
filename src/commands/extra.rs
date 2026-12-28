@@ -121,7 +121,7 @@ mod enabled {
         ToolsConfig,
     };
     use crate::util::command_line_parser::ReadOption;
-    use crate::util::compat_rng;
+    use crate::util::process_rng;
     use crate::util::io::{Compressor, OutputFile};
 
     /// Concrete file-backed backend for the translated generic tools.
@@ -263,17 +263,12 @@ mod enabled {
         }
 
         fn random_index(&mut self, count: usize) -> usize {
-            // Source rand()*RAND_MAX+rand() overflows signed int on GNU.
-            // Specify the observed wrapping arithmetic safely, followed by
-            // its size_t conversion, using the translated GNU RNG stream.
-            let first = compat_rng::next_i31();
-            let second = compat_rng::next_i31();
-            let index = first
-                .wrapping_mul(compat_rng::RAND_MAX)
-                .wrapping_add(second) as usize
-                % count;
-            // The source set stores unsigned, even when r.size() is size_t.
-            index as u32 as usize
+            // Source draws `(rand()*RAND_MAX + rand()) % r.size()`, which
+            // overflows signed int (UB). Combine the two draws without
+            // wrapping: a 62-bit value modulo the count.
+            let first = process_rng::next_i31() as u64;
+            let second = process_rng::next_i31() as u64;
+            ((first * (process_rng::RAND_MAX as u64 + 1) + second) % count as u64) as usize
         }
 
         fn pairwise_alignment(

@@ -3675,3 +3675,139 @@ libc++/libstdc++ sort, heap or hashtable behavior any more.
   --features mcl --no-fail-fast` pass. So do `cargo build --all-targets
   --all-features` and `cargo check --target x86_64-apple-darwin
   --all-targets --features mcl`.
+
+### Round 24 (audit)
+Findings: `findings24/emulation-sweep.md` (ES-1..ES-5), `round23-review.md`
+(RR-1, RR-2), `blastp-fuzz3.md` (BF3-1, BF3-2). Scripts and logs in
+`work/fix37`.
+
+- **ES-1 (Medium, fixed): GCC FMA contraction emulated in the ALP area and
+  the corrected bit score.** `stats/pvalues.rs::compute_log_area` used seven
+  `mul_add`s and `ScoreMatrix::bitscore_corrected` fused
+  `lambda*score - ln K`, reproducing what GCC `-march=native` did to the
+  reference object. Both are now written as upstream's source expressions
+  (`a*b + c`, `lambda*raw - ln K - log_area`); Rust does not contract.
+  Effect: `corrected_bitscore` moves by at most 3 ULP. In `work/fix37/cmp1`
+  (69 blastp/blastx/cluster cases, `-p 1/2`) only the binary edge format
+  shows it (919 of 3209 records, offset 24, <= 3 ULP); every text output,
+  including `corrected_bitscore` at `%.1f`, is byte-identical.
+  Regenerated fixtures (binary edge records, all differing only in the f64
+  at offset 24 of a record by 1-3 ULP; checked with `work/fix37/analyze.py`
+  on the dumped actual/expected pairs, record order and count unchanged):
+  `tests/data/edge_null` (68 files), `archive_titles` (6),
+  `output_options` (10 cases: `.wire` and `.decoded`; the gzip `.wire`
+  files differ as streams, their decoded content only in those ULPs),
+  `global_ranking` (2), `search_controls` (2). Each README notes this.
+- **ES-2 (Medium, fixed): tantan `LambdaCalculator` FMA and glibc `rand()`
+  emulation.** The LU decomposition and both triangular solves are plain
+  `a - b*c` as in `LambdaCalculator.cc`. `util/compat_rng.rs` (a model of
+  glibc's TYPE_3 `random()`, which did not even match the macOS reference
+  runtime) is removed (moved to `work/fix37/moved`). Its replacement
+  `util/process_rng.rs` keeps the process-global `seed`/`next_i31` API but
+  draws the top 31 bits of a standard MT19937-64 (default seed 5489,
+  `RAND_MAX = i32::MAX`). The engine moved there from `masking/lambda.rs`,
+  which now imports it. Users: tantan lambda, `pvalues::ran3` (library API
+  `init_parameters_with_errors`), `random-seqs` and the SWIPE benchmark
+  (`extra`). Effect on `tests/data/tantan_lambda/states.tsv` (regenerated,
+  old copy in `work/fix37/moved`): every bad state and every probability
+  vector is bit-identical; lambda is bit-identical for BLOSUM62 (the default),
+  BLOSUM80/90 and PAM30, and moves by 1-53 ULP for BLOSUM45/50, PAM70 and
+  the small synthetic matrices, because the bisection stops at a tolerance
+  and its last bits depend on the random brackets (the old fixture already
+  differed by 52 ULP between seeds 1 and 12345 for BLOSUM45). The degenerate
+  `zero-axis` case picks a different valid lambda (0.052 vs 0.304), as the
+  README predicted. No mask decision changed in `cmp1` (default masking and
+  `--soft-masking tantan` with BLOSUM45/50/80/90 and PAM30/70, blastp,
+  blastx, cluster). `tests/compat_rng_vectors.rs` became
+  `tests/process_rng_vectors.rs` with regenerated snapshots (the TANTAN
+  BLOSUM62 lambda and probabilities are unchanged from the original GNU
+  capture).
+- **ES-3 (Medium, fixed): tantan scalar steps fused in `+fma` x86 builds.**
+  The scalar tails, the `b` updates and `z`/`pf` in `masking/tantan.rs` and
+  `tantan_simd.rs` are plain arithmetic in every build. Only DIAMOND's own
+  vector `SIMD::fmadd` still follows `uses_fma()`. The default build is
+  unchanged. The two x86 tests that pinned the GCC `-march=native` object's
+  mask boundaries (column 4, position 190) now apply only to non-FMA builds:
+  no upstream object has the port's `+fma` arithmetic profile.
+- **ES-4 (Medium, fixed; upstream UB): `random-seqs` emulated signed `int`
+  overflow.** The index is `(first * 2^31 + second) % count` in `u64` from
+  two `process_rng` draws. Deterministic on every target, not upstream's
+  subset (which is UB- and libc-dependent). UPSTREAM_BUGS.md, ES-4.
+- **ES-5 and RR note (Medium, fixed): `std::string` size per C++ library.**
+  `util/algo.rs` switched between 24 (Apple libc++) and 32 (libstdc++) bytes
+  per string for external-sort spill thresholds. It is now one constant
+  (`STRING_SIZE_ESTIMATE = 32`) on every target. It only decides when a run
+  spills; the sort key is the full tuple, so the output is the same.
+  `cluster/external/output.rs` `SOURCE_ACC_MAPPING_SIZE` was already a single
+  value; it is renamed `ACC_MAPPING_SIZE_ESTIMATE` and documented as a fixed
+  estimate (96, upstream's 64-bit libstdc++ `sizeof(AccMapping)`). It decides
+  radix passes and how output is split into bucket/volume files, not record
+  content or order. Kept at 96 so files and logs are unchanged.
+- **RR-1 (Medium, fixed): MCL sparse expansion/inflation was quadratic.**
+  `sparse_matrix_multiply` and `sparse_matrix_get_gamma` scanned the whole
+  BTreeMap per column (and per rhs entry). They now build per-column
+  `(row, value)` lists once per call (`SparseMatrix::columns`, ascending
+  rows) and multiply with one reused dense accumulator plus a touched-row
+  list, sorted before emission. Accumulation order is unchanged (rhs rows
+  ascending, lhs rows ascending), so results are bit-identical.
+  `work/round23-review` 6000-sequence chain (`--cluster-algo mcl -p 1`):
+  26.7 s -> 2.1 s user (p2: 28.0 -> 2.2 s), output byte-identical.
+  `work/fix35/cmp.sh` (238 MCL runs) is byte-identical to round 24's
+  `fix36/out_new1`. Pinned by
+  `mcl::tests::column_indexed_sparse_kernels_match_full_scan_bit_for_bit`
+  (the old full-scan kernels as reference, random signed matrices, 1-3
+  thread strides) and `sparse_markov_process_scales_with_nonzeros` (20000
+  nodes, time bound).
+- **RR-2 (Medium, documentation): GS-1 text corrected.** Verified with
+  `work/round23-review/dmnd/db_UX.dmnd` (prefix 56): upstream non-EXTRA
+  `getseq` prints `AAGIVG...` for `MKVLAAGIVG...`, so an upstream non-EXTRA
+  reader also misreads upstream EXTRA files. UPSTREAM_BUGS.md GS-1 now says
+  so. The port reads all variants correctly (unchanged).
+- **BF3-1 (Medium, fixed): `-f 102` failed when the taxon filter selected no
+  database sequence.** No reference block is loaded, so no taxonomy tree was
+  built and the LCA epilog returned "Missing search taxonomy metadata". The
+  two `Self::Taxon` arms in `commands/search_output.rs` fall back to a static
+  empty tree (`TaxonomyTree::empty`). With no hits the LCA is 0, so each query
+  prints `q\t0\t0`, the port's existing no-hit output (D18-1; upstream prints
+  nothing because it drops unaligned queries, in single-block and here also
+  blocked runs). blastp and blastx, default, `-b 0.000002 -c 1`, `-g 10`,
+  `--iterate`, `--unal 1` all exit 0 (`work/fix37/f102.sh`). Pinned by
+  `native_round24_cli::taxon_filter_removing_every_sequence_keeps_lca_output`.
+- **BF3-2 (Medium, fixed): 32-bit SWIPE endpoint tier scanned the whole
+  `qlen+slen` band.** `endpoint_i32` now visits only rows with a query
+  position inside the query (`lo..hi` per column, vertical gap reset at
+  `lo`), takes per-batch masked query letters and biases from the scratch,
+  and builds a 32-entry substitution row per column (standard matrix
+  `score(ql, sl)` or the adjusted row `scores[sl*32 + ql]`). Skipped rows
+  never wrote state, so results are bit-identical. Pinned by
+  `simd_endpoint::tests::i32_tier_visits_only_query_rows_and_matches_full_band_kernel`
+  (old kernel as reference; full-matrix and random bands, asymmetric
+  adjusted matrix, CBS, matrix scale). `work/fix37/perf2.sh` (`-p 1`, user
+  CPU; output equal to the old build and to upstream): `--ext full` 23.7/25.7/
+  24.3/22.7 s -> 17.5/18.4/18.9/17.5 s (upstream 14.5-15.6 s); `--swipe`
+  19.4/16.7 -> 18.1/15.1 s (upstream 10.7-11.5 s); `--ext full
+  --comp-based-stats 0` 25.7/22.0 -> 18.4/16.8 s (upstream 15.2 s). A
+  line-table profile (`work/fix37/perf2/dbg_*.sample`, `leaves.py`) no longer
+  shows `endpoint_i32`; the remaining gap is in other kernels: the 4-lane
+  full-matrix statistics pass (`stat_full.rs::lanes_impl`, about 57% of
+  `--ext full`), the scalar `full_score_endpoint_i32` in `dp/swipe.rs`
+  (26%), and `full_matrix_saturation_column` (11%). Left for a later round.
+
+#### Verification
+- `cargo test --release -j 4 --no-fail-fast`: 2169 passed, 0 failed.
+  `cargo test --release -j 4 --features mcl --no-fail-fast`
+  (`--target-dir work/fix37/target`): 0 failed. `cargo build --all-targets
+  --all-features -j 4` and `cargo check --target x86_64-apple-darwin
+  --all-targets -j 2` succeed.
+- `work/fix37/cmp.sh` (reference binary `work/fix37/diamond.ref` = HEAD
+  78d2347 build, against the new build, `-p 1` and `-p 2`; 69 cases: blastp
+  and blastx at all sensitivities, six other matrices with and without
+  `--soft-masking tantan`, `-g`, `--iterate`, `--swipe`, `--ext full`,
+  cbs 0/3/4, SEG, `-f 0/5/101/102/103/edge`, taxonomy outputs and
+  `--taxon-exclude`, `-F 15`, `--long-reads`, long proteins, cluster with six
+  matrices, `--approx-id/--member-cover`, linclust, deepclust, cluster soft
+  masking and `--masking 0`). 67 cases are byte-identical. `bp_f101` (SAM)
+  differs only in the `@PG CL:` line, which echoes the output path.
+  `bp_edge` differs in 919 of 3209 binary corrected bit scores by <= 3 ULP
+  (ES-1). Every new `-p 1` output equals its `-p 2` output (for SAM, apart
+  from the `@PG` line).

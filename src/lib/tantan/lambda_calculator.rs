@@ -4,7 +4,7 @@
 //! intentionally separate from `masking::lambda`, which mirrors the unrelated
 //! standalone helper in `diamond/src/masking/lambda.cpp`.
 
-const RAND_MAX_F64: f64 = crate::util::compat_rng::RAND_MAX as f64;
+const RAND_MAX_F64: f64 = crate::util::process_rng::RAND_MAX as f64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LambdaCalculator {
@@ -126,9 +126,7 @@ fn lu_pivoting(matrix: &mut [Vec<f64>], indices: &mut [usize]) -> bool {
         for j in i + 1..matrix.len() {
             matrix[j][i] *= matrix[i][i];
             for k in i + 1..matrix.len() {
-                // The pinned source object contracts this subtract-product
-                // into FMA. Spell it out for the same rounding on every ISA.
-                matrix[j][k] = (-matrix[j][i]).mul_add(matrix[i][k], matrix[j][k]);
+                matrix[j][k] -= matrix[j][i] * matrix[i][k];
             }
         }
     }
@@ -141,14 +139,14 @@ fn solve_p(matrix: &[Vec<f64>], rhs: &[f64]) -> Vec<f64> {
     for i in 0..n {
         y[i] = rhs[i];
         for j in 0..i {
-            y[i] = (-matrix[i][j]).mul_add(y[j], y[i]);
+            y[i] -= matrix[i][j] * y[j];
         }
     }
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         x[i] = y[i];
         for j in i + 1..n {
-            x[i] = (-matrix[i][j]).mul_add(x[j], x[i]);
+            x[i] -= matrix[i][j] * x[j];
         }
         x[i] *= matrix[i][i];
     }
@@ -237,8 +235,9 @@ fn find_upper_bound(matrix: &[Vec<i32>]) -> Option<f64> {
 }
 
 fn random_between(lower: f64, upper: f64) -> f64 {
-    // The source uses C `rand()` and intentionally does not seed it here.
-    lower + (upper - lower) * f64::from(crate::util::compat_rng::next_i31()) / RAND_MAX_F64
+    // The source uses C `rand()` and intentionally does not seed it here;
+    // the port draws from the specified process-global generator instead.
+    lower + (upper - lower) * f64::from(crate::util::process_rng::next_i31()) / RAND_MAX_F64
 }
 
 fn check_lambda(

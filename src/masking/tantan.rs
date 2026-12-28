@@ -523,13 +523,6 @@ pub fn mask(
                 super::tantan_simd::sum_neon(&f)
             }
         };
-        #[cfg(target_arch = "x86_64")]
-        let z = if matches!(x86_backend(), X86Backend::Avx2) && super::tantan_simd::uses_fma() {
-            b.mul_add(b2b, f_total * p_repeat_end)
-        } else {
-            b * b2b + f_total * p_repeat_end
-        };
-        #[cfg(not(target_arch = "x86_64"))]
         let z = b * b2b + f_total * p_repeat_end;
         let zinv = 1.0 / z;
 
@@ -538,14 +531,6 @@ pub fn mask(
         f.fill(p_repeat_end);
 
         for i in (0..len).rev() {
-            #[cfg(target_arch = "x86_64")]
-            let pf = if matches!(x86_backend(), X86Backend::Avx2) && super::tantan_simd::uses_fma()
-            {
-                (pb[i] * b).mul_add(-zinv, 1.0)
-            } else {
-                1.0 - (pb[i] * b * zinv)
-            };
-            #[cfg(not(target_arch = "x86_64"))]
             let pf = 1.0 - (pb[i] * b * zinv);
 
             // Rescale
@@ -615,11 +600,14 @@ mod tests {
         );
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
         let masker = TantanMasker::from_score_matrix(&matrix, DEFAULT_MIN_MASK_PROB);
-        let expected_column = if super::super::tantan_simd::uses_fma() {
-            4
-        } else {
-            3
-        };
+        if super::super::tantan_simd::uses_fma() {
+            // Column 4 was captured from a GCC -march=native object, which also
+            // contracts upstream's scalar statements. The port fuses only
+            // DIAMOND's explicit vector `fmadd` (AUDIT_DECISIONS.md, round 24
+            // ES-3), so no captured column applies to `+fma` builds.
+            return;
+        }
+        let expected_column = 3;
         let mut count = 0;
         for line in include_str!("../../tests/data/tantan_mask/natural_boundary.tsv").lines() {
             if line.starts_with('#') {
@@ -965,13 +953,14 @@ mod tests {
             .collect();
 
         // Actual immutable Source Masking/ScoreMatrix objects: the default
-        // non-FMA build includes position189, while -march=native does not.
-        let begin = if super::super::tantan_simd::uses_fma() {
-            190
-        } else {
-            189
-        };
-        assert_eq!(masked, (begin..197).collect::<Vec<_>>());
+        // non-FMA build includes position 189. A GCC -march=native object
+        // starts at 190 because GCC also contracts the scalar statements,
+        // which the port does not reproduce (round 24 ES-3), so `+fma` builds
+        // are not pinned here.
+        if super::super::tantan_simd::uses_fma() {
+            return;
+        }
+        assert_eq!(masked, (189..197).collect::<Vec<_>>());
     }
 
     #[test]

@@ -74,6 +74,9 @@ pub struct EndpointScratch {
     portable_hgap16: Vec<pair::P16>,
     i32_score: Vec<i32>,
     i32_hgap: Vec<i32>,
+    i32_query: Vec<u8>,
+    i32_bias: Vec<i32>,
+    i32_zero: Vec<i32>,
 }
 
 /// Whether the banded endpoint dispatchers below run the 128-bit pair
@@ -1612,18 +1615,29 @@ pub fn endpoint_batch_i32(
     if targets.is_empty() || targets.len() > 32 || (!cbs.is_empty() && cbs.len() < query.len()) {
         return None;
     }
+    // Query letters and composition biases, laid out once per batch.
+    scratch.i32_query.clear();
+    scratch
+        .i32_query
+        .extend(query.iter().map(|&ql| (ql & LETTER_MASK) as u8));
+    scratch.i32_bias.clear();
+    scratch
+        .i32_bias
+        .extend((0..query.len()).map(|q| cbs.get(q).copied().unwrap_or(0) as i32));
+    scratch.i32_zero.clear();
+    scratch.i32_zero.resize(query.len(), 0);
     let mut out = EndpointBatch::empty(targets.len());
     for (lane, &target) in targets.iter().enumerate() {
-        out.endpoints[lane] = endpoint_i32(query, target, matrix, cbs, scratch)?;
+        out.endpoints[lane] = endpoint_i32(target, matrix, scratch)?;
     }
     Some(out)
 }
 
+/// One lane of the 32-bit tier, using the batch's prepared query letters and
+/// biases in `scratch`.
 fn endpoint_i32(
-    query: &[Letter],
     target: TraceTarget<'_>,
     matrix: &ScoreMatrix,
-    cbs: &[i8],
     scratch: &mut EndpointScratch,
 ) -> Option<Endpoint> {
     let scale = if target.matrix.is_some() {
@@ -1638,43 +1652,53 @@ fn endpoint_i32(
     let extend = matrix.gap_extend().checked_mul(scale)?;
     let neg = i32::MIN / 4;
     let band = target.d_end.saturating_sub(target.d_begin).max(0) as usize;
-    scratch.i32_score.resize(band, 0);
-    scratch.i32_hgap.resize(band + 1, neg);
-    scratch.i32_score.fill(0);
-    scratch.i32_hgap.fill(neg);
+    let EndpointScratch {
+        i32_score,
+        i32_hgap,
+        i32_query,
+        i32_bias,
+        i32_zero,
+        ..
+    } = scratch;
+    i32_score.resize(band, 0);
+    i32_hgap.resize(band + 1, neg);
+    i32_score.fill(0);
+    i32_hgap.fill(neg);
+    // Composition biases apply to the standard matrix only.
+    let bias = if target.matrix.is_some() {
+        &i32_zero[..]
+    } else {
+        &i32_bias[..]
+    };
+    let gaps = I32Gaps { open, extend, neg };
+    let qlen = i32_query.len() as i64;
     let mut best = Endpoint::default();
     for (column, &sl) in target.subject.iter().enumerate() {
-        let mut vertical = neg;
-        let mut col_score = 0;
-        let mut col_query_end = 0;
-        for row in 0..band {
-            let qpos = target.d_begin + column as i32 + row as i32;
-            if qpos < 0 || qpos >= query.len() as i32 {
-                vertical = neg;
-                continue;
-            }
-            let qpos = qpos as usize;
-            let ql = query[qpos];
-            let subst = if let Some(adjusted) = target.matrix {
-                adjusted.scores[(sl & LETTER_MASK) as usize * 32 + (ql & LETTER_MASK) as usize]
-                    as i32
-            } else {
-                matrix.score(ql & LETTER_MASK, sl & LETTER_MASK)
-                    + cbs.get(qpos).copied().unwrap_or(0) as i32
-            };
-            let score = (scratch.i32_score[row] + subst)
-                .max(scratch.i32_hgap[row + 1])
-                .max(vertical)
-                .max(0);
-            let opened = score - open;
-            scratch.i32_hgap[row] = (scratch.i32_hgap[row + 1] - extend).max(opened);
-            scratch.i32_score[row] = score;
-            vertical = (vertical - extend).max(opened);
-            if score >= col_score {
-                col_score = score;
-                col_query_end = qpos as i32 + 1;
-            }
+        // Only rows whose query position is inside the query are cells of the
+        // matrix. The valid rows form one contiguous range; the vertical gap
+        // starts at `neg` there, as it does after any skipped row.
+        let first_qpos = i64::from(target.d_begin) + column as i64;
+        let lo = (-first_qpos).clamp(0, band as i64) as usize;
+        let hi = (qlen - first_qpos).clamp(0, band as i64) as usize;
+        if lo >= hi {
+            continue;
         }
+        let q_lo = (first_qpos + lo as i64) as usize;
+        let q_hi = q_lo + (hi - lo);
+        let sl = (sl & LETTER_MASK) as usize;
+        let row: [i32; 32] = match target.matrix {
+            Some(adjusted) => std::array::from_fn(|ql| adjusted.scores[sl * 32 + ql] as i32),
+            None => std::array::from_fn(|ql| matrix.score(ql as Letter, sl as Letter)),
+        };
+        let (col_score, col_query_end) = i32_column(
+            &mut i32_score[lo..hi],
+            &mut i32_hgap[lo..=hi],
+            &i32_query[q_lo..q_hi],
+            &bias[q_lo..q_hi],
+            &row,
+            q_lo,
+            gaps,
+        );
         if col_score > best.score {
             best = Endpoint {
                 score: col_score,
@@ -1684,6 +1708,49 @@ fn endpoint_i32(
         }
     }
     Some(best)
+}
+
+#[derive(Clone, Copy)]
+struct I32Gaps {
+    open: i32,
+    extend: i32,
+    neg: i32,
+}
+
+/// One column of the 32-bit endpoint recurrence over the valid rows: `h` and
+/// `e` are the band rows (with `e` one longer for the next row's horizontal
+/// gap), `query`/`bias` the matching query letters and biases, starting at
+/// query position `q_lo`. Returns the column's best score and the query end
+/// of its last maximum.
+#[inline(always)]
+fn i32_column(
+    h: &mut [i32],
+    e: &mut [i32],
+    query: &[u8],
+    bias: &[i32],
+    row: &[i32; 32],
+    q_lo: usize,
+    gaps: I32Gaps,
+) -> (i32, i32) {
+    let len = h.len();
+    assert!(e.len() == len + 1 && query.len() == len && bias.len() == len);
+    let mut vertical = gaps.neg;
+    let mut col_score = 0;
+    let mut col_query_end = 0;
+    for i in 0..len {
+        let next_gap = e[i + 1];
+        let subst = row[(query[i] & 31) as usize] + bias[i];
+        let score = (h[i] + subst).max(next_gap).max(vertical).max(0);
+        let opened = score - gaps.open;
+        e[i] = (next_gap - gaps.extend).max(opened);
+        h[i] = score;
+        vertical = (vertical - gaps.extend).max(opened);
+        if score >= col_score {
+            col_score = score;
+            col_query_end = (q_lo + i) as i32 + 1;
+        }
+    }
+    (col_score, col_query_end)
 }
 
 #[cfg(test)]
@@ -2929,6 +2996,137 @@ mod tests {
                     assert_eq!(a.endpoints[0], b.endpoints[0], "{name} it {iteration} wide {wide}");
                     assert!(a.endpoints[0].score > 0);
                 }
+            }
+        }
+    }
+
+    /// The pre-round-24 32-bit kernel, which visited every band row of every
+    /// column and skipped those outside the query.
+    fn endpoint_i32_full_band(
+        query: &[Letter],
+        target: TraceTarget<'_>,
+        matrix: &ScoreMatrix,
+        cbs: &[i8],
+    ) -> Endpoint {
+        let scale = if target.matrix.is_some() {
+            target.matrix_scale.max(1)
+        } else {
+            1
+        };
+        let open = (matrix.gap_open() + matrix.gap_extend()) * scale;
+        let extend = matrix.gap_extend() * scale;
+        let neg = i32::MIN / 4;
+        let band = target.d_end.saturating_sub(target.d_begin).max(0) as usize;
+        let mut h = vec![0; band];
+        let mut e = vec![neg; band + 1];
+        let mut best = Endpoint::default();
+        for (column, &sl) in target.subject.iter().enumerate() {
+            let mut vertical = neg;
+            let mut col_score = 0;
+            let mut col_query_end = 0;
+            for row in 0..band {
+                let qpos = target.d_begin + column as i32 + row as i32;
+                if qpos < 0 || qpos >= query.len() as i32 {
+                    vertical = neg;
+                    continue;
+                }
+                let qpos = qpos as usize;
+                let ql = query[qpos];
+                let subst = if let Some(adjusted) = target.matrix {
+                    adjusted.scores[(sl & LETTER_MASK) as usize * 32 + (ql & LETTER_MASK) as usize]
+                        as i32
+                } else {
+                    matrix.score(ql & LETTER_MASK, sl & LETTER_MASK)
+                        + cbs.get(qpos).copied().unwrap_or(0) as i32
+                };
+                let score = (h[row] + subst).max(e[row + 1]).max(vertical).max(0);
+                let opened = score - open;
+                e[row] = (e[row + 1] - extend).max(opened);
+                h[row] = score;
+                vertical = (vertical - extend).max(opened);
+                if score >= col_score {
+                    col_score = score;
+                    col_query_end = qpos as i32 + 1;
+                }
+            }
+            if col_score > best.score {
+                best = Endpoint {
+                    score: col_score,
+                    query_end: col_query_end,
+                    subject_end: column as i32 + 1,
+                };
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn i32_tier_visits_only_query_rows_and_matches_full_band_kernel() {
+        let matrices = [
+            ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap(),
+            ScoreMatrix::new("PAM30", 9, 1, 0, 1, 10_000).unwrap(),
+        ];
+        // Asymmetric, so a transposed lookup would be caught.
+        let asymmetric = TargetMatrix::new(
+            (0..1024).map(|i| ((i * 7) % 13) as i8 - 6).collect(),
+            -6,
+            6,
+        );
+        let mut state = 0x2545_f491_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut scratch = EndpointScratch::default();
+        for iteration in 0..200 {
+            let matrix = &matrices[iteration % matrices.len()];
+            let qlen = 1 + next() as usize % 260;
+            let query = random_letters(&mut next, qlen, 25);
+            let cbs: Vec<i8> = if iteration % 3 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
+            };
+            let count = 1 + next() as usize % 8;
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|lane| {
+                    if lane % 3 == 1 {
+                        query.clone()
+                    } else {
+                        let len = 1 + next() as usize % 300;
+                        random_letters(&mut next, len, 25)
+                    }
+                })
+                .collect();
+            let targets: Vec<_> = subjects
+                .iter()
+                .enumerate()
+                .map(|(lane, subject)| {
+                    let slen = subject.len() as i32;
+                    // Full-matrix band, or a random band that may extend
+                    // past either end of the query or be empty.
+                    let (d_begin, d_end) = if iteration % 2 == 0 {
+                        (-(slen - 1), qlen as i32)
+                    } else {
+                        let d_begin = next() as i32 % 400 - 300;
+                        (d_begin, d_begin + next() as i32 % 120)
+                    };
+                    TraceTarget {
+                        subject,
+                        d_begin,
+                        d_end,
+                        matrix: (iteration % 4 == 1 && lane % 2 == 0).then_some(&asymmetric),
+                        matrix_scale: 1 + (iteration % 3) as i32,
+                    }
+                })
+                .collect();
+            let batch = endpoint_batch_i32(&query, &targets, matrix, &cbs, &mut scratch).unwrap();
+            for (lane, &target) in targets.iter().enumerate() {
+                assert_eq!(
+                    batch.endpoints[lane],
+                    endpoint_i32_full_band(&query, target, matrix, &cbs),
+                    "iteration {iteration} lane {lane}"
+                );
             }
         }
     }

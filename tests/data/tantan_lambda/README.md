@@ -18,15 +18,24 @@ fixture hashes and the driver hash. Derivation diagnostics remain under
 registered standard matrices, asymmetric/transposed and simple DNA matrices,
 zero-axis and singular cases, positive/negative/empty invalid states, reseeding
 and continuation. `states.tsv` retains bad state, full lambda bits, both complete
-probability-vector bit arrays and the next GNU RNG draw. One sequential native
-integration test owns every RNG-consuming case; the RNG is process-global.
-Reset behavior is checked after every calculation. Runtime tests require no C++.
+probability-vector bit arrays and the next draw of the port's process-global
+RNG. One sequential native integration test owns every RNG-consuming case; the
+RNG is process-global. Reset behavior is checked after every calculation.
+Runtime tests require no C++.
 
-Baseline Rust differed in seven states. Explicit fused subtract-products in
-LU and both triangular solves match the pinned object's instructions and fix
-all 36 states in standalone diagnostics. A zero-axis case previously chose a
-different valid lambda and consumed a different number of random draws;
-a loose tolerance would have concealed that behavioral difference.
+Round 24 (ES-2, AUDIT_DECISIONS.md): `states.tsv` was regenerated from the
+port, and no longer pins the GNU/Linux object's bits. The object fused the LU
+and triangular-solve subtract-products into FMA (a GCC contraction choice) and
+drew from glibc's `rand()`. The port now writes those statements as plain
+`a - b*c`, as the C++ source does, and draws from a specified MT19937-64
+(`util::process_rng`), because C `rand()` differs between C runtimes. Against
+the object's values: every bad state and every probability vector is
+bit-identical; lambda is identical for BLOSUM62/80/90 and PAM30 and moves by
+1-53 ULP elsewhere (the bisection stops at a tolerance, so its last bits
+depend on the random brackets, as the old seed1/seed12345 pairs already
+showed); the degenerate zero-axis case picks a different valid lambda.
+`source-provenance.json` describes the original derivation and its hashes
+refer to the original fixture.
 
 `rounding.tsv` retains 19 exact snprintf("%g")/atof probes: halfway neighbors,
 exponent carry and notation boundaries, subnormal/1e-300, signed zero, infinity
@@ -47,10 +56,7 @@ factors owned matrix construction/inversion for reuse by these routines.
 Rust rejects malformed dimensions and nonfinite probabilities safely, and frees
 failed-path allocations. Source assumes valid pointers and leaks some failed
 allocations; these are defined safety decisions, not omitted source functions.
-The deterministic GNU-compatible RNG remains an explicit portability choice.
+The process-global RNG is a specified Rust algorithm, identical on every target.
 
-Fused rounding is specified on every ISA, but exp/ln still depend on target
-math libraries. Exact GNU/Linux vectors are retained on every platform without
-skips/tolerance; macOS/Windows bit parity remains a hosted evidence gate.
-Standalone derivation is complete; coordinated Cargo and pipeline validation
-is recorded separately by the parent batch.
+Exact vectors are retained on every platform without skips/tolerance; exp/ln
+still come from the target math library.

@@ -158,6 +158,17 @@ impl TaxonomyTree {
         Self::default()
     }
 
+    /// A tree without nodes, for runs whose taxon filter selected no
+    /// database sequence: no reference block is loaded, so no tree is built.
+    pub const fn empty() -> Self {
+        Self {
+            nodes: Vec::new(),
+            parent_map: Vec::new(),
+            node_index: Vec::new(),
+            named_index: Vec::new(),
+        }
+    }
+
     /// Add a node to the tree.
     pub fn add_node(&mut self, node: TaxonomyNode) {
         self.add_node_bytes(TaxonomyNode {

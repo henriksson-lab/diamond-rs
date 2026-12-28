@@ -176,11 +176,15 @@ fn output_oids_owned(
     Ok(clusters)
 }
 
-// The pinned GNU64 Source ABI charges two uint64_t fields and two
-// std::pmr::strings (40 bytes each). This is an allocation heuristic, not the
-// serialized size or Rust's String/Vec layout. The reference object performs
-// the corresponding multiply by 96 in radix_sort<AccMapping>.
-const SOURCE_ACC_MAPPING_SIZE: u64 = 96;
+// Memory charge per accession mapping record (two u64 fields and two
+// strings) for the radix-sort pass and bucket-size decisions. Upstream uses
+// `sizeof(AccMapping)`, which depends on the C++ library's `std::pmr::string`
+// size (96 bytes with 64-bit libstdc++). The port uses that value as one
+// fixed, target-independent estimate (round 24 ES-5). It decides only how
+// buckets are split into radix passes and output volumes, not the record
+// order or content of the clustering result. It is not the serialized size or
+// Rust's String/Vec layout.
+const ACC_MAPPING_SIZE_ESTIMATE: u64 = 96;
 
 #[derive(Debug, Eq, PartialEq)]
 struct SourceAccMapping {
@@ -504,7 +508,7 @@ fn radix_sort_accessions(
         };
         let volumes = accession_volumes_owned(&bucket.path, &job.io_errors())?;
         let count: u64 = volumes.iter().map(|(_, n)| *n).sum();
-        let bytes = count.wrapping_mul(SOURCE_ACC_MAPPING_SIZE);
+        let bytes = count.wrapping_mul(ACC_MAPPING_SIZE_ESTIMATE);
         job.log(&format!(
             "Radix sorting. Bucket={}/{} Records={} Size={}",
             index + 1,
@@ -625,7 +629,7 @@ pub fn output_accs_with_threads(
             round1.len(),
             crate::util::string::format(entries.len() as u64),
             crate::util::string::format(
-                (entries.len() as u64).wrapping_mul(SOURCE_ACC_MAPPING_SIZE)
+                (entries.len() as u64).wrapping_mul(ACC_MAPPING_SIZE_ESTIMATE)
             )
         ))?;
         if entries.is_empty() {
@@ -959,7 +963,7 @@ mod tests {
     #[test]
     fn source_nonpod_memory_charge_adds_one_radix_pass_and_changes_owner_boundaries() {
         let count = 65_536_u64;
-        assert_eq!(count * SOURCE_ACC_MAPPING_SIZE, 6_291_456);
+        assert_eq!(count * ACC_MAPPING_SIZE_ESTIMATE, 6_291_456);
         let ids: Vec<u8> = (0..count)
             .flat_map(|i| format!("A{i}\n").into_bytes())
             .collect();

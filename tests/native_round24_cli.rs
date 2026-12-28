@@ -133,3 +133,73 @@ fn mcl_cluster_numbering_is_independent_of_threads() {
         }
     }
 }
+
+/// BF3-1: `-f 102` with a taxon filter that selects no database sequence.
+/// No reference block is loaded, so no taxonomy tree was built and the query
+/// epilog failed with "Missing search taxonomy metadata". The run now prints
+/// the same unaligned `query\t0\t0` rows as a no-hit run without a filter
+/// (D18-1), for blastp and blastx, single-block and blocked, `-g` and
+/// `--iterate`.
+#[test]
+fn taxon_filter_removing_every_sequence_keeps_lca_output() {
+    let dir = WorkDir::new("bf31");
+    std::fs::write(dir.join("q.faa"), ">q1\nMKVLAAGIVGLLLAQWERTYIPASDFGHKLCVNM\n").unwrap();
+    std::fs::write(
+        dir.join("r.fna"),
+        ">r1\nATGAAAGTTCTGGCTGCTGGTATCGTTGGTCTGCTGCTGGCTCAGTGGGAACGTACCTACATCCCGGCTTCTGACTTCGGTCACAAACTGTGCGTTAACATG\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("t.faa"), ">t1\nPPPPGGGGSSSSTTTTNNNNQQQQ\n").unwrap();
+    std::fs::write(dir.join("map.tsv"), "accession.version\ttaxid\nt1\t562\n").unwrap();
+    std::fs::write(
+        dir.join("nodes.dmp"),
+        "1\t|\t1\t|\tno rank\t|\t\t|\n562\t|\t1\t|\tspecies\t|\t\t|\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n",
+    )
+    .unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    run_ok(
+        dir.path(),
+        &[
+            "makedb", "--in", &path("t.faa"), "-d", &path("t"), "--taxonmap", &path("map.tsv"),
+            "--taxonnodes", &path("nodes.dmp"), "--taxonnames", &path("names.dmp"), "--quiet",
+        ],
+    );
+    let out = path("o.txt");
+    for (command, query, name) in [("blastp", "q.faa", "q1"), ("blastx", "r.fna", "r1")] {
+        for extra in [
+            &[][..],
+            &["-b", "0.000002", "-c", "1"][..],
+            &["-g", "10"][..],
+            &["--iterate"][..],
+        ] {
+            for filter in [&["--taxon-exclude", "562"][..], &["--taxonlist", "1234"][..]] {
+                let mut args: Vec<String> = [
+                    command.to_owned(),
+                    "-q".to_owned(),
+                    path(query),
+                    "-d".to_owned(),
+                    path("t"),
+                    "-f".to_owned(),
+                    "102".to_owned(),
+                    "-o".to_owned(),
+                    out.clone(),
+                    "--quiet".to_owned(),
+                ]
+                .into();
+                args.extend(filter.iter().chain(extra).map(|s| s.to_string()));
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_ok(dir.path(), &args);
+                assert_eq!(
+                    std::fs::read_to_string(&out).unwrap(),
+                    format!("{name}\t0\t0\n"),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+}

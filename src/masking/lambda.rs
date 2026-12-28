@@ -4,6 +4,8 @@
 //! implementation intentionally remains self-contained: the original accepts
 //! any square integer matrix, rather than a DIAMOND `ScoreMatrix`.
 
+use crate::util::process_rng::Mt19937_64;
+
 /// Result of [`LambdaCalculator::compute`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Result {
@@ -373,54 +375,6 @@ impl std::ops::IndexMut<(usize, usize)> for Matrix {
     }
 }
 
-/// Minimal standard MT19937-64 engine used by the C++ source.  Keeping this
-/// local avoids adding a crate solely for deterministic bracket sampling.
-struct Mt19937_64 {
-    state: [u64; 312],
-    index: usize,
-}
-
-impl Mt19937_64 {
-    fn new(seed: u64) -> Self {
-        let mut state = [0; 312];
-        state[0] = seed;
-        for i in 1..312 {
-            state[i] = 6_364_136_223_846_793_005u64
-                .wrapping_mul(state[i - 1] ^ (state[i - 1] >> 62))
-                .wrapping_add(i as u64);
-        }
-        Self { state, index: 312 }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        if self.index >= 312 {
-            for i in 0..312 {
-                let x = (self.state[i] & 0xffff_ffff_8000_0000)
-                    | (self.state[(i + 1) % 312] & 0x7fff_ffff);
-                let mut xa = x >> 1;
-                if x & 1 != 0 {
-                    xa ^= 0xB502_6F5A_A966_19E9;
-                }
-                self.state[i] = self.state[(i + 156) % 312] ^ xa;
-            }
-            self.index = 0;
-        }
-        let mut x = self.state[self.index];
-        self.index += 1;
-        x ^= (x >> 29) & 0x5555_5555_5555_5555;
-        x ^= (x << 17) & 0x71D6_7FFF_EDA6_0000;
-        x ^= (x << 37) & 0xFFF7_EEE0_0000_0000;
-        x ^ (x >> 43)
-    }
-
-    fn uniform(&mut self, lower: f64, upper: f64) -> f64 {
-        // libstdc++'s uniform_real_distribution uses generate_canonical; one
-        // 64-bit engine draw supplies all 53 significant bits for `double`.
-        let unit = (self.next_u64() as f64) / 18_446_744_073_709_551_616.0;
-        lower + (upper - lower) * unit
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,13 +452,5 @@ mod tests {
         let mut matrix = Matrix::new(2);
         matrix.data = vec![1.0, 2.0, 2.0, 4.0];
         assert!(LambdaCalculator::invert(&matrix).is_none());
-    }
-
-    #[test]
-    fn mt19937_64_matches_standard_engine_sequence() {
-        // First values from std::mt19937_64 seeded with 0xC001D00D.
-        let mut rng = Mt19937_64::new(0xC001_D00D);
-        assert_eq!(rng.next_u64(), 2_086_989_319_759_027_617);
-        assert_eq!(rng.next_u64(), 12_351_143_575_849_470_403);
     }
 }

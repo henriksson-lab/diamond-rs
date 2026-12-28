@@ -252,20 +252,12 @@ pub unsafe fn forward_step_avx2(
 
     // Scalar tail for elements 48, 49
     for off in 48..50 {
-        let vf = if uses_fma() {
-            f[off].mul_add(f2f, b_old * d[off])
-        } else {
-            f[off] * f2f + b_old * d[off]
-        } * e_seg[off];
+        let vf = (f[off] * f2f + b_old * d[off]) * e_seg[off];
         f[off] = vf;
         f_sum_new += vf;
     }
 
-    *b = if uses_fma() {
-        b_old.mul_add(b2b, f_sum_prev * p_repeat_end)
-    } else {
-        b_old * b2b + f_sum_prev * p_repeat_end
-    };
+    *b = b_old * b2b + f_sum_prev * p_repeat_end;
     f_sum_new
 }
 
@@ -304,18 +296,10 @@ pub unsafe fn backward_step_avx2(
     for off in 48..50 {
         let vf = f[off] * e_seg[off];
         tsum += vf * d[off];
-        f[off] = if uses_fma() {
-            vf.mul_add(f2f, p_repeat_end * *b)
-        } else {
-            vf * f2f + p_repeat_end * *b
-        };
+        f[off] = vf * f2f + p_repeat_end * *b;
     }
 
-    *b = if uses_fma() {
-        b2b.mul_add(*b, tsum)
-    } else {
-        b2b * *b + tsum
-    };
+    *b = b2b * *b + tsum;
 }
 
 /// AVX2 scale: multiply all 50 elements by s (matches C++ SIMD::scale)

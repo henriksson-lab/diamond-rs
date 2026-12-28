@@ -43,7 +43,7 @@ pub(crate) fn run_with_startup_os(
             // rand() sequence and Source's one-million iteration count.
             std::hint::black_box(crate::tools::benchmark_swipe::swipe_cell_update_with_rng(
                 1_000_000,
-                &mut || crate::util::compat_rng::next_i31() as u32,
+                &mut || crate::util::process_rng::next_i31() as u32,
             ));
         }
         return Ok(());
