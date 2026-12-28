@@ -2569,3 +2569,69 @@ separately), `findings16/round15-review.md` (R16-RV-1, RV-2, RV-3) and
   equivalence, F3-4 numbering, F3-5 XML.
 - `tests/native_round15_cli.rs::taxon_k_keeps_unmapped_targets` updated for
   RV-2.
+
+### Round 16 performance
+Finding `findings16/frameshift-deep.md` FD-2. CPU = user+sys
+(`/usr/bin/time -l`, best of 3), arm64, `-p 1` unless noted; RSS = peak
+resident. Format: before -> after (upstream). Inputs are in
+`work/frameshift-deep` (db `r.dmnd`); scripts in `work/fix25`.
+- **FD-2: blastx `-F` / `--long-reads` used about 2x upstream CPU.** 75% of
+  the samples were in the scalar 3-frame traceback kernel
+  `banded_3frame_swipe_range`, which called a branchy index closure (five
+  range tests) for each of the ~6 H reads/writes per cell, with bounds
+  checks on every access. The H matrix itself must stay: the affine-gap
+  traceback (`traceback_3frame_with_index`) walks H back along rows and
+  columns, as Source's TracebackMatrix keeps its scores. The kernel now
+  stores H and the trace column-major with one all-zero pad column in front
+  and an all-zero pad row on each side of every column (`(band + 2) * 3`
+  slots per column), so every predecessor of an in-band cell (rows
+  `r-1..=r+1` of the previous column, row `r-1` of the current one) is a
+  fixed offset and a cell that is never computed reads 0, which is what the
+  old out-of-band slot 0 gave. Per row it takes one 9-slot window of the
+  previous column, the 3-slot H/trace/hgap windows (one bounds check per
+  row instead of per access), keeps the cell above in registers, and reads
+  the score from a per-column 32-entry profile. Rows with
+  `2 <= i <= min frame length` take the check-free path; the edge rows keep
+  the reference's per-frame skip / frame-shift-predecessor checks
+  (`three_frame_cell` takes the shift candidates as `Option`). Comparison
+  order, ties, end point selection and the traceback are unchanged. The
+  round-15 kernel is kept as `banded_3frame_swipe_range_reference`
+  (`#[cfg(test)]`); `randomized_range_kernel_matches_reference` compares
+  the whole result (score, end points, frames, coordinates, transcript) on
+  6000 random cases (unequal and out-of-order frame lengths, masked
+  letters, bands crossing both ends, widths up to 200, five gap /
+  frame-shift settings including `-F 0` and `-F 1`).
+  Results: reads (520) `-F 15` 0.53 -> 0.27 s (0.25); reads4 (2080) `-F 15`
+  2.00 -> 1.05 (0.90), 36 MB both (22); reads4 `--long-reads` 1.67 -> 0.96
+  (0.82); long1 `-F 15` 0.70 -> 0.35 (0.33); long2 `-F 15` 0.62 -> 0.30
+  (0.29); long2 `-F 15 --max-hsps 0 -k 0` 1.13 -> 0.45 (0.41); reads
+  `-F 15 --band 1000 -p 2` 2.43 -> 1.03 (1.05), 75 -> 79 MB (261); reads4
+  `-F 15 -p 4` 2.22 -> 1.26 (1.14); reads4 `--long-reads -p 4` 1.94 -> 1.21
+  (1.07); plain blastx reads4 0.37 -> 0.37 (0.43). RSS is otherwise
+  unchanged (the pad rows/column add `2/band` to the traceback matrix).
+  All within 1.17x of upstream.
+- Verification against the dcd853c binary (`work/fix25/all.sh`, `daa.sh`):
+  the auditor's case lists 1-7 (`-F 1..30`, strands, gencodes, range
+  culling/cover/top, `--max-hsps 0/1/2/3`, `-k`, sensitivities, matrices,
+  gap penalties, masking, cbs 0-4, `--band 1/3/8/1000`, blocks, `-f 0/5/101-104`,
+  `--long-reads` variants) on the 520-read and short/edge sets, list 1 at
+  `-p 4` on 520 reads and on long2, list 6 at `-p 1`; an extra list
+  (`-F 1/15/30`, `--max-hsps 0/3`, strand plus/minus, range culling with
+  `--top`, `-f 0/5/6` with all frame fields, `--long-reads`, plain blastx)
+  at `-p 1` and `-p 4` on 520/2080 reads, long1, long2, short and one-read
+  inputs; blastp default/`-f 0`/`--max-hsps 0 -k 0`/`--very-sensitive` at
+  `-p 1/4`; DAA + `view` (`-f 6` all fields, `-f 0`) for `-F 1/15/30`,
+  `--long-reads`, `--max-hsps 0`, range culling at `-p 1/4` on 520, 2080
+  and long2. 397 search outputs and 108 DAA/view files: all byte-identical
+  except the SAM `@PG` command line (binary path).
+- Profile after the change (`sample`, reads4 x4, `-F 15`): the kernel is
+  1239 of ~2050 busy samples (60%), the SIMD score-only kernel 442 (22%);
+  nothing else above 3%. Not pursued further (target met).
+- *Deferred / revisit:*
+  - The kernel is still scalar i32 like Source's traceback; per-target
+    `h`/`trace` allocation is zeroed and freed per target (`madvise` ~3%).
+    A reusable per-thread buffer would save that.
+  - Observed, not changed (upstream does the same): `view` of a `-F 1` DAA
+    on the 520-read set fails with "Query sequence index out of bounds"
+    after the first row (upstream aborts, rc 134). The `-F 15/30` DAAs view
+    fine.

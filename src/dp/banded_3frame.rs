@@ -618,7 +618,301 @@ pub fn banded_3frame_swipe(
     }
 }
 
+/// Outcome of one three-frame cell: the stored H value and its trace flag.
+/// `fwd`/`rev` are `None` where the reference skips the frame-shift
+/// candidate (its predecessor lies before the query or past its frame).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn three_frame_cell(
+    match_score: i32,
+    diag: i32,
+    fwd: Option<i32>,
+    rev: Option<i32>,
+    left: i32,
+    hgap_prev: i32,
+    up: i32,
+    vgap: &mut i32,
+    hgap_out: &mut i32,
+    gap_open: i32,
+    gap_extend: i32,
+    frame_shift: i32,
+) -> (i32, Trace) {
+    let mut score = diag + match_score;
+    let mut source = Trace::Diag;
+    if let Some(fwd) = fwd {
+        let candidate = fwd + match_score - frame_shift;
+        if candidate > score {
+            score = candidate;
+            source = Trace::ForwardShift;
+        }
+    }
+    if let Some(rev) = rev {
+        let candidate = rev + match_score - frame_shift;
+        if candidate > score {
+            score = candidate;
+            source = Trace::ReverseShift;
+        }
+    }
+    let h_open = left - gap_open;
+    let h_extend = hgap_prev - gap_extend;
+    if h_open >= h_extend {
+        *hgap_out = h_open;
+        if h_open > score {
+            score = h_open;
+            source = Trace::HGapOpen;
+        }
+    } else {
+        *hgap_out = h_extend;
+        if h_extend > score {
+            score = h_extend;
+            source = Trace::HGapExtend;
+        }
+    }
+    let v_open = up - gap_open;
+    let v_extend = *vgap - gap_extend;
+    if v_open >= v_extend {
+        *vgap = v_open;
+        if v_open > score {
+            score = v_open;
+            source = Trace::VGapOpen;
+        }
+    } else {
+        *vgap = v_extend;
+        if v_extend > score {
+            score = v_extend;
+            source = Trace::VGapExtend;
+        }
+    }
+    if score <= 0 {
+        (0, Trace::Zero)
+    } else {
+        (score, source)
+    }
+}
+
+/// Banded three-frame Smith-Waterman with traceback (Source
+/// `banded_3frame_swipe<int32_t, TracebackMatrix>`).
+///
+/// Storage is column-major: subject column `k = j - column_begin` (column 0
+/// is an all-zero pad) holds `band + 2` rows of three frames, row `r + 1`
+/// for band row `r = i - j - d_begin`, with an all-zero pad row on each
+/// side. Every predecessor of an in-band cell (rows `r - 1 ..= r + 1` of
+/// the previous column, row `r - 1` of the current one) is therefore a
+/// plain offset from the cell, and a cell that is never computed (outside
+/// the query, past a shorter frame, before the first column) reads 0 —
+/// exactly what the previous closure-indexed version read through its
+/// out-of-band slot 0. The full H matrix is kept because the affine-gap
+/// traceback walks H back along rows and columns, as Source's
+/// TracebackMatrix keeps its scores. Rows `2 <= i <= min frame length`
+/// take the branch-free path; the edge rows keep the per-frame checks.
 pub fn banded_3frame_swipe_range(
+    query: [&[Letter]; 3],
+    subject: &[Letter],
+    d_begin: i32,
+    d_end: i32,
+    score_matrix: &ScoreMatrix,
+) -> ThreeFrameSwResult {
+    let qlen = query[0].len();
+    let slen = subject.len();
+    if qlen == 0 || slen == 0 || d_end <= d_begin {
+        return ThreeFrameSwResult::default();
+    }
+
+    let gap_open = score_matrix.gap_open() + score_matrix.gap_extend();
+    let gap_extend = score_matrix.gap_extend();
+    let frame_shift = score_matrix.frame_shift();
+    let neg_inf = i32::MIN / 4;
+    let band = (i64::from(d_end) - i64::from(d_begin)) as usize;
+    // DpTarget::banded_cols excludes subject prefixes and suffixes that
+    // never intersect the query. A distant seed must not allocate storage
+    // for its whole (potentially very long) target prefix.
+    let column_begin = (1 - i64::from(d_end)).clamp(0, slen as i64) as usize;
+    let column_end = (qlen as i64 - i64::from(d_begin)).clamp(0, slen as i64) as usize;
+    if column_begin >= column_end {
+        return ThreeFrameSwResult::default();
+    }
+    let stride = band
+        .checked_add(2)
+        .and_then(|rows| rows.checked_mul(3))
+        .expect("Three-frame band storage overflow");
+    let states = (column_end - column_begin + 1)
+        .checked_mul(stride)
+        .and_then(|cells| cells.checked_add(1))
+        .expect("Three-frame band storage overflow");
+    // Slot 0 stays 0: every cell outside the band or the columns.
+    let idx = |frame: usize, i: usize, j: usize| -> usize {
+        let diagonal = i as i64 - j as i64;
+        if i == 0
+            || j <= column_begin
+            || j > column_end
+            || diagonal < i64::from(d_begin)
+            || diagonal >= i64::from(d_end)
+        {
+            0
+        } else {
+            1 + (j - column_begin) * stride
+                + ((diagonal - i64::from(d_begin)) as usize + 1) * 3
+                + frame
+        }
+    };
+
+    let mut h = vec![0i32; states];
+    let mut trace = vec![Trace::Zero; states];
+    // One extra row: band row `band` has no horizontal-gap state.
+    let mut previous_hgap = vec![neg_inf; (band + 1) * 3];
+    let mut current_hgap = vec![neg_inf; (band + 1) * 3];
+    let lens = [query[0].len(), query[1].len(), query[2].len()];
+    let fast_end = lens[0].min(lens[1]).min(lens[2]);
+    let matrix = score_matrix.matrix32();
+    let mut profile = [0i32; 32];
+    let mut best_score = 0i32;
+    let mut best_frame = 0usize;
+    let mut best_i = 0usize;
+    let mut best_j = 0usize;
+
+    for j in column_begin + 1..=column_end {
+        let subject_pos = j as i32 - 1;
+        let lower = (d_begin + subject_pos).max(0);
+        let upper = (d_end + subject_pos - 1).min(qlen as i32 - 1);
+        if lower > upper {
+            current_hgap[..band * 3].fill(neg_inf);
+            std::mem::swap(&mut previous_hgap, &mut current_hgap);
+            continue;
+        }
+        let i_begin = lower as usize + 1;
+        let i_end = upper as usize + 1;
+        let row_begin = (lower - subject_pos - d_begin) as usize;
+        let row_end = row_begin + (i_end - i_begin) + 1;
+        // Rows outside [row_begin, row_end) keep no horizontal-gap state.
+        current_hgap[..row_begin * 3].fill(neg_inf);
+        current_hgap[row_end * 3..band * 3].fill(neg_inf);
+
+        let s = (subject[j - 1] & LETTER_MASK) as usize;
+        for (q, slot) in profile.iter_mut().enumerate() {
+            *slot = matrix[q * 32 + s];
+        }
+
+        let col = 1 + (j - column_begin) * stride;
+        let (head, tail) = h.split_at_mut(col);
+        let prev = &head[col - stride..];
+        let cur = &mut tail[..stride];
+        let tr = &mut trace[col..col + stride];
+        let mut vgap = [neg_inf; 3];
+        // H of the cell above (i - 1, j) per frame; 0 before the first row.
+        let mut up = [0i32; 3];
+
+        for (n, i) in (i_begin..=i_end).enumerate() {
+            let r = row_begin + n;
+            let p = r + 1;
+            let pw: &[i32; 9] = (&prev[(p - 1) * 3..(p + 2) * 3]).try_into().unwrap();
+            let ph: &[i32; 3] = (&previous_hgap[(r + 1) * 3..(r + 2) * 3]).try_into().unwrap();
+            let ch: &mut [i32; 3] = (&mut current_hgap[r * 3..(r + 1) * 3]).try_into().unwrap();
+            let cw: &mut [i32; 3] = (&mut cur[p * 3..(p + 1) * 3]).try_into().unwrap();
+            let tw: &mut [Trace; 3] = (&mut tr[p * 3..(p + 1) * 3]).try_into().unwrap();
+            if i >= 2 && i <= fast_end {
+                let q = [
+                    query[0][i - 1] & LETTER_MASK,
+                    query[1][i - 1] & LETTER_MASK,
+                    query[2][i - 1] & LETTER_MASK,
+                ];
+                // Predecessors: diagonal (f, i-1), forward shift (f-1, i-1)
+                // or (2, i-2), reverse shift (f+1, i-1) or (0, i), all in
+                // column j-1; left (f, i, j-1); above (f, i-1, j).
+                const DIAG: [usize; 3] = [3, 4, 5];
+                const FWD: [usize; 3] = [2, 3, 4];
+                const REV: [usize; 3] = [4, 5, 6];
+                const LEFT: [usize; 3] = [6, 7, 8];
+                for f in 0..3 {
+                    let (score, source) = three_frame_cell(
+                        profile[q[f] as usize],
+                        pw[DIAG[f]],
+                        Some(pw[FWD[f]]),
+                        Some(pw[REV[f]]),
+                        pw[LEFT[f]],
+                        ph[f],
+                        up[f],
+                        &mut vgap[f],
+                        &mut ch[f],
+                        gap_open,
+                        gap_extend,
+                        frame_shift,
+                    );
+                    cw[f] = score;
+                    tw[f] = source;
+                    up[f] = score;
+                    if score > best_score {
+                        best_score = score;
+                        best_frame = f;
+                        best_i = i;
+                        best_j = j;
+                    }
+                }
+            } else {
+                for f in 0..3 {
+                    if i > lens[f] {
+                        // Never computed: stays 0 / Zero, no gap state.
+                        ch[f] = neg_inf;
+                        up[f] = 0;
+                        continue;
+                    }
+                    let q = query[f][i - 1] & LETTER_MASK;
+                    let fwd = match f {
+                        0 => (i >= 2 && i - 2 <= lens[2]).then_some(pw[2]),
+                        1 => (i - 1 <= lens[0]).then_some(pw[3]),
+                        _ => (i - 1 <= lens[1]).then_some(pw[4]),
+                    };
+                    let rev = match f {
+                        0 => (i - 1 <= lens[1]).then_some(pw[4]),
+                        1 => (i - 1 <= lens[2]).then_some(pw[5]),
+                        _ => (i <= lens[0]).then_some(pw[6]),
+                    };
+                    let (score, source) = three_frame_cell(
+                        profile[q as usize],
+                        pw[3 + f],
+                        fwd,
+                        rev,
+                        pw[6 + f],
+                        ph[f],
+                        up[f],
+                        &mut vgap[f],
+                        &mut ch[f],
+                        gap_open,
+                        gap_extend,
+                        frame_shift,
+                    );
+                    cw[f] = score;
+                    tw[f] = source;
+                    up[f] = score;
+                    if score > best_score {
+                        best_score = score;
+                        best_frame = f;
+                        best_i = i;
+                        best_j = j;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut previous_hgap, &mut current_hgap);
+    }
+
+    traceback_3frame_with_index(
+        query,
+        subject,
+        &h,
+        &trace,
+        idx,
+        Some((score_matrix.gap_open(), gap_extend)),
+        best_score,
+        best_frame,
+        best_i,
+        best_j,
+    )
+}
+
+/// Round 15 implementation of [`banded_3frame_swipe_range`] (full-matrix
+/// closure indexing), kept as the reference for the randomized test.
+#[cfg(test)]
+fn banded_3frame_swipe_range_reference(
     query: [&[Letter]; 3],
     subject: &[Letter],
     d_begin: i32,
@@ -1852,5 +2146,86 @@ mod tests {
         );
         assert_eq!(traceback.len(), 1);
         assert_eq!(out[0].score, traceback[0].score);
+    }
+
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+
+    /// The column-major kernel against the round 15 closure-indexed one:
+    /// scores, end points, frames, coordinates and transcripts (the whole
+    /// result) on random frames (including unequal and out-of-order frame
+    /// lengths), masked letters, bands crossing either end of the query and
+    /// subject, and several gap / frame-shift penalties.
+    #[test]
+    fn randomized_range_kernel_matches_reference() {
+        let matrices: Vec<ScoreMatrix> = [(11, 1, 15), (11, 1, 1), (11, 1, 30), (7, 2, 5), (11, 1, 0)]
+            .iter()
+            .map(|&(open, extend, shift)| ScoreMatrix::new("blosum62", open, extend, shift, 1, 0).unwrap())
+            .collect();
+        let mut seed = 0x3f2a_91c7_u64;
+        let mut cases = 0usize;
+        let mut positive = 0usize;
+        for round in 0..6000 {
+            let sm = &matrices[round % matrices.len()];
+            let qlen = 1 + (lcg(&mut seed) % if round % 10 == 0 { 300 } else { 60 }) as usize;
+            let similar = lcg(&mut seed) % 2 == 0;
+            let base: Vec<Letter> = (0..qlen + 2).map(|_| (lcg(&mut seed) % 25) as Letter).collect();
+            let mut frames: [Vec<Letter>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for (f, frame) in frames.iter_mut().enumerate() {
+                let len = if lcg(&mut seed) % 8 == 0 {
+                    (qlen + 2).saturating_sub((lcg(&mut seed) % 4) as usize)
+                } else {
+                    qlen.saturating_sub((f + (lcg(&mut seed) as usize & 1)) / 2)
+                };
+                frame.extend((0..len).map(|x| {
+                    let letter = if similar && lcg(&mut seed) % 4 != 0 {
+                        base[(x + f) % base.len()]
+                    } else {
+                        (lcg(&mut seed) % 25) as Letter
+                    };
+                    if lcg(&mut seed) % 16 == 0 {
+                        letter | crate::basic::value::SEED_MASK
+                    } else {
+                        letter
+                    }
+                }));
+            }
+            if frames[0].is_empty() {
+                continue;
+            }
+            let slen = 1 + (lcg(&mut seed) % if round % 10 == 0 { 300 } else { 70 }) as usize;
+            let shift = (lcg(&mut seed) % 5) as usize;
+            let subject: Vec<Letter> = (0..slen)
+                .map(|x| {
+                    if similar && lcg(&mut seed) % 3 != 0 {
+                        base[(x + shift) % base.len()]
+                    } else {
+                        (lcg(&mut seed) % 25) as Letter
+                    }
+                })
+                .collect();
+            let span = (qlen + slen) as i32;
+            let d_begin = (lcg(&mut seed) % (span as u32 + 1)) as i32 - slen as i32;
+            let width = 1 + (lcg(&mut seed) % if round % 7 == 0 { 200 } else { 40 }) as i32;
+            let q = [&frames[0][..], &frames[1][..], &frames[2][..]];
+            let new = banded_3frame_swipe_range(q, &subject, d_begin, d_begin + width, sm);
+            let old = banded_3frame_swipe_range_reference(q, &subject, d_begin, d_begin + width, sm);
+            assert_eq!(
+                format!("{new:?}"),
+                format!("{old:?}"),
+                "round {round}: qlen {qlen} lens {:?} slen {slen} band {d_begin}..{}",
+                [frames[0].len(), frames[1].len(), frames[2].len()],
+                d_begin + width
+            );
+            cases += 1;
+            if new.sw.score > 0 {
+                positive += 1;
+            }
+        }
+        assert!(cases > 5000 && positive > 2000, "{cases} cases, {positive} positive");
     }
 }
