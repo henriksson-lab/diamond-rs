@@ -3,7 +3,7 @@
 //! Fixtures in `tests/data/round22`:
 //! - `cf1_q.faa`/`cf1_t.faa`/`cf1_pair.faa`: a query with two exact copies of
 //!   a domain and a target matching both; their only shared sketch seed
-//!   occurs at both copies.
+//!   occurs at both copies (the copy extended is a tie-order choice).
 //! - `cf2_pair.faa`: two identical sequences ending in a 32-residue poly-R run.
 
 use std::path::{Path, PathBuf};
@@ -73,26 +73,28 @@ fn run(dir: &WorkDir, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// CF-1: the `--faster` sketch keeps equal-hash kmers in libc++ `std::sort`
-/// order (the reference binaries' library), which lists the second copy of
-/// the repeated seed first; `--lin-stage1` extends only the first query
-/// location of a seed bucket, so upstream reports the second copy.
+/// CF-1: `--lin-stage1` extends only the first query location of a seed
+/// bucket, so the sketch's order of equal-hash kmers picks the repeat copy.
+/// Upstream's order is its C++ library's `std::sort` tie order (libc++ lists
+/// the second copy first: 88-135, 86.3 bits). The port does not emulate it
+/// (round 23 policy): ties keep sequence order, so the first copy is
+/// extended, at every thread count.
 #[test]
-fn lin_stage1_sketch_tie_order_picks_upstream_repeat_copy() {
+fn lin_stage1_sketch_tie_order_keeps_sequence_order() {
     let dir = WorkDir::new("cf1");
     let tmp = dir.str("");
     let (q, t) = (data("cf1_q.faa"), data("cf1_t.faa"));
-    let out = run(
-        &dir,
-        &[
-            "blastp", "-q", &q, "-d", &t, "-t", &tmp, "--faster", "--lin-stage1", "-k", "0", "--ext",
-            "banded-fast", "-p", "1", "-f", "6", "qseqid", "sseqid", "qstart", "qend", "sstart", "send",
-            "bitscore",
-        ],
-    );
-    assert_eq!(out, "f1_m25\tf1_m18\t88\t135\t14\t61\t86.3\n");
     let pair = data("cf1_pair.faa");
     for threads in ["1", "2"] {
+        let out = run(
+            &dir,
+            &[
+                "blastp", "-q", &q, "-d", &t, "-t", &tmp, "--faster", "--lin-stage1", "-k", "0",
+                "--ext", "banded-fast", "-p", threads, "-f", "6", "qseqid", "sseqid", "qstart",
+                "qend", "sstart", "send", "bitscore",
+            ],
+        );
+        assert_eq!(out, "f1_m25\tf1_m18\t10\t70\t1\t61\t107\n");
         let out = run(
             &dir,
             &[
@@ -100,7 +102,7 @@ fn lin_stage1_sketch_tie_order_picks_upstream_repeat_copy() {
                 "faster_lin", "-p", threads,
             ],
         );
-        assert_eq!(out, "f1_m18\tf1_m18\nf1_m25\tf1_m25\n");
+        assert_eq!(out, "f1_m25\tf1_m18\nf1_m25\tf1_m25\n");
     }
 }
 

@@ -214,67 +214,28 @@ where
             .collect::<io::Result<Vec<_>>>(),
         errors,
     )?;
-    // Source merge_sorted_files uses std::priority_queue with comparator
-    // `!(a < b)`; equal keys (all rows of one centroid) come out in the order
-    // libc++'s heap algorithms produce. Port those algorithms exactly
-    // (__sift_up and __floyd_sift_down based pop_heap) so multi-block output
-    // order matches upstream.
-    let mut heap: Vec<(HspContext, usize)> = Vec::new();
-    fn comp(a: &(HspContext, usize), b: &(HspContext, usize)) -> bool {
-        !(a.0 < b.0)
-    }
-    fn sift_up(heap: &mut [(HspContext, usize)], len: usize) {
-        if len <= 1 {
-            return;
-        }
-        let mut hole = len - 1;
-        while hole > 0 {
-            let parent = (hole - 1) / 2;
-            if !comp(&heap[parent], &heap[hole]) {
-                break;
-            }
-            heap.swap(parent, hole);
-            hole = parent;
-        }
-    }
-    fn push(heap: &mut Vec<(HspContext, usize)>, value: (HspContext, usize)) {
-        heap.push(value);
-        let len = heap.len();
-        sift_up(heap, len);
-    }
-    fn pop(heap: &mut Vec<(HspContext, usize)>) -> Option<(HspContext, usize)> {
-        let len = heap.len();
-        if len > 1 {
-            // Floyd sift-down: move the larger child up until a leaf.
-            let mut hole = 0;
-            loop {
-                let mut child = 2 * hole + 1;
-                if child + 1 < len && comp(&heap[child], &heap[child + 1]) {
-                    child += 1;
-                }
-                heap.swap(hole, child);
-                hole = child;
-                if child > (len - 2) / 2 {
-                    break;
-                }
-            }
-            let last = len - 1;
-            if hole != last {
-                heap.swap(hole, last);
-                sift_up(heap, hole + 1);
-            }
-        }
-        heap.pop()
-    }
+    // Source merge_sorted_files pops a std::priority_queue keyed on
+    // `query_oid`; the order of equal keys (rows of one centroid from several
+    // blocks) is left to the C++ library's heap. The port does not emulate it
+    // (round 23 policy): equal keys come out in file order, and each file's
+    // rows in their stored order.
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    let mut heads: Vec<Option<HspContext>> = Vec::with_capacity(readers.len());
+    let mut heap = BinaryHeap::with_capacity(readers.len());
     for (index, reader) in readers.iter_mut().enumerate() {
-        if let Some(value) = capture_io(read_context(reader), errors)? {
-            push(&mut heap, (value, index));
+        let head = capture_io(read_context(reader), errors)?;
+        if let Some(value) = &head {
+            heap.push(Reverse((value.query_oid, index)));
         }
+        heads.push(head);
     }
-    while let Some((value, index)) = pop(&mut heap) {
+    while let Some(Reverse((_, index))) = heap.pop() {
+        let value = heads[index].take().expect("heap entry has a head row");
         callback(&value)?;
         if let Some(next) = capture_io(read_context(&mut readers[index]), errors)? {
-            push(&mut heap, (next, index));
+            heap.push(Reverse((next.query_oid, index)));
+            heads[index] = Some(next);
         }
     }
     drop(readers);

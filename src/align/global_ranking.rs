@@ -511,7 +511,7 @@ mod tests {
     /// Round 23 TO-1: hits of different frames with the same (diag, j) are
     /// tied under SeedHit's comparator and only the first is extended. The
     /// port's stable sort keeps the load_hits order for them, also when the
-    /// list is long enough for introsort partitioning.
+    /// list is long enough that an unstable sort would partition it.
     #[test]
     fn test_target_score_cross_frame_tie_keeps_input_order() {
         let score_matrix = sm();

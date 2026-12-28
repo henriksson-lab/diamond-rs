@@ -536,12 +536,11 @@ impl Aligner<'_> {
             .enumerate()
             .filter_map(|(i, diagonal)| (diagonal.rel_score() >= cutoff).then_some(i))
             .collect();
-        // Upstream `std::sort(top_nodes, DiagonalNode::cmp_rel_score)`. Nodes
-        // of equal rel_score (tandem repeats) are traced in the order libc++
-        // leaves them, which decides the reported copy (round 10 R10-RR-1).
-        crate::util::algo::libcxx_sort::sort_by(&mut top_nodes, |&x, &y| {
-            self.diags.nodes[x].rel_score() > self.diags.nodes[y].rel_score()
-        });
+        // Upstream `std::sort(top_nodes, DiagonalNode::cmp_rel_score)`. The
+        // order of equal rel_score nodes (tandem repeats) is unspecified in
+        // C++ and decides the reported copy; the stable sort traces them in
+        // node order (round 23 policy, no library emulation).
+        top_nodes.sort_by_key(|&x| std::cmp::Reverse(self.diags.nodes[x].rel_score()));
 
         let mut max_score = 0;
         let mut traits_begin = traits.len();

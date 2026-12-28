@@ -1062,9 +1062,10 @@ impl BlastDB {
     }
 
     pub fn taxids(&self, oid: usize) -> Vec<TaxId> {
-        // Insertion order per OID, as libc++'s unordered_multimap (the
-        // reference build) iterates equal keys: constructor-loaded taxids
-        // come from a sorted set, so they are ascending, as for .dmnd input.
+        // Insertion order per OID. Upstream's unordered_multimap leaves the
+        // order of equal keys to the C++ library; the port does not emulate
+        // one (round 23 policy). Constructor-loaded taxids come from a sorted
+        // set, so they are ascending, as for .dmnd input.
         let taxids: Vec<_> = if self.taxon_mapping_sorted {
             let begin = self
                 .taxon_mapping
@@ -2023,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn early_taxonomy_mapping_deduplicates_deflines_in_libcxx_group_order() {
+    fn early_taxonomy_mapping_deduplicates_deflines_in_insertion_order() {
         let dir = temp_dir("early-taxonomy-deflines");
         let prefix = dir.join("db");
         let mut first = vec![0x30, 0];
@@ -2045,8 +2046,7 @@ mod tests {
         );
         let mut database =
             BlastDB::new(prefix.to_str().unwrap(), SequenceFileFlags::TAXON_MAPPING).unwrap();
-        // RawChunk's sorted set inserts 7 then 9; libc++ unordered_multimap
-        // (the reference build) iterates equal keys in insertion order.
+        // RawChunk's sorted set inserts 7 then 9; taxids keep insertion order.
         assert_eq!(database.taxids(0), [7, 9]);
         assert_eq!(database.taxids(1), [9]);
         assert!(!database.flags().contains(SequenceFileFlags::TAXON_MAPPING));

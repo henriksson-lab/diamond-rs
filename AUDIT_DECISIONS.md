@@ -229,7 +229,8 @@ accepts go behind the opt-in `validateinput` cargo feature.
   which matters only below ~1e-308.
 - **realign/recluster/reassign multi-block merge** uses an exact port of
   libc++'s priority_queue heap algorithms, so rows that tie on the key come
-  out in upstream's order.
+  out in upstream's order. *Superseded* by "Round 23 policy: no C++ library
+  emulation" (BinaryHeap, ties in block order).
 - **merge-daa** rejects inputs whose mode, matrix, gap penalties, database
   letters or Lambda/K differ from the first input (the source silently
   rescored rows with the first file's matrix or wrote a corrupt file).
@@ -3396,7 +3397,8 @@ upstream DF-1/DF-2 checks).
   accepted, not bugs on either side. This replaces the round-10/22
   "libc++ tie order is replayed" rule for the sites below. The existing
   `util::algo::libcxx_sort` users (chaining, `seed_iterator` sketch kmers)
-  are unchanged for now; a separate pass handles them.
+  were handled in a separate pass ("Round 23 policy: no C++ library
+  emulation" below).
 - **TO-1 (accepted difference): global ranking `target_score` tie order.**
   Upstream `global_ranking/table.cpp:98` calls `std::sort` with
   `SeedHit::operator<` (diag, j). In blastx, seed hits of different frames
@@ -3457,3 +3459,88 @@ upstream DF-1/DF-2 checks).
   --member-cover 50`), linclust (default and `--approx-id 50`), deepclust
   and realign. Each at `-p 1` and `-p 2`. Only the constructed
   cross-frame tie case (TO-1, `gr.sh`) differs.
+
+### Round 23 policy: no C++ library emulation
+The owner policy above now covers every site. Nothing in the port replays
+libc++/libstdc++ sort, heap or hashtable behavior any more.
+`util::algo::libcxx_sort` has no callers and is removed. Scripts are in
+`work/fix34` (`diff.sh`, `diff_mb.sh`, `perf.sh`).
+- **Chaining (`chaining/backtrace.rs`, `chaining/greedy_align.rs`).**
+  `top_nodes` (`cmp_rel_score`), the two `cmp_score` node sorts in
+  `Aligner::run_with_config` and `DiagGraph::sort` (`cmp_subject`) were
+  libc++ introsort replays (round 10 R10-RR-1). They are now stable
+  `sort_by_key` with upstream's key (descending `rel_score`, descending
+  `score`, `(j, i)`), so ties keep node order. *Known difference:* the
+  perfect tandem repeat rq3/rt3 reports another equal-score copy (17884, q
+  1-3000): s 6001-9000 by default (upstream 6701-9700) and 5901-8900 with
+  `--ultra-sensitive` (upstream 6601-9600). `--ext full` is unchanged (s
+  1-3000). Pinned by `tandem_repeat_reports_a_full_copy_deterministically`
+  (`-p 1` and `-p 2`).
+- **Sketch kmers (`basic/seed_iterator.rs`).** `cpp_sort_sketch_kmers`
+  (libc++ replay, round 22 CF-1) and its bottom-N fast path are replaced
+  by `select_bottom_kmers`: `select_nth_unstable_by_key` plus
+  `sort_unstable_by_key` on `(hash, pos)`. That key is a total order equal to
+  a stable sort by hash, because positions are unique and ascending, so ties
+  keep sequence order. The unused hash-only `Ord` for `SketchKmer`, which
+  disagreed with its `Eq`, is removed. *Known difference:* round 22 CF-1
+  differs from upstream again. `--lin-stage1` extends the first copy of a
+  repeated seed (cf1: q10-70, 107 bits; upstream q88-135, 86.3 bits), and
+  `cluster --cluster-steps faster_lin --linclust-banded-ext` on
+  `cf1_pair.faa` now clusters f1_m25 into f1_m18. Pinned by
+  `lin_stage1_sketch_tie_order_keeps_sequence_order`. Unit tests now check
+  the selection against a stable sort plus truncation (all-tied, retained
+  ties, ties at the cutoff, distinct hashes, n = 0 and n >= len). They no
+  longer check libc++ permutations.
+- **Cluster output merge (`cluster/context_stream.rs`).** The
+  realign/recluster/reassign multi-block merge ported libc++'s
+  `priority_queue` `__sift_up`/`__floyd_sift_down` (an earlier round's
+  decision, "realign/recluster/reassign multi-block merge"). It is now a
+  `BinaryHeap` of `Reverse((query_oid, file index))`: rows with equal
+  `query_oid` come out in block (file) order, and each file keeps its own
+  order. *Known difference:* with several member blocks (`-M 1K`/`16K`/`40K`
+  on 689 proteins), rows of one centroid can be in a different order than
+  upstream. The set of rows is identical (checked by sorting both
+  outputs), and `-p 1` equals `-p 2`. The `tests/data/realign` fixtures
+  (`-M 1K`/`16K`) still match.
+- **BLAST-db taxids (`data/blastdb/blastdb.rs`).** The code already used
+  insertion order per OID. Only the comments and test name, which cited
+  libc++ `unordered_multimap`, changed. No behavior change.
+- **Left in place (not library tie or iteration behavior):** the
+  `KmerHasher` identity hash in `masking/motifs.rs` (membership only, never
+  iterated). The masking `Mt19937_64` (the engine is specified) and its
+  `x / 2^64` uniform draw (the straightforward formula). Hardware
+  concurrency in `util/system`. The Eigen packet arithmetic in `mcl/`.
+  *Open for the owner:* `mcl/eigen_complex.rs` still models GCC's
+  `__divsc3` complex division, libstdc++'s `complex<float>` pow overload
+  and glibc's `clogf` reduction. These are numeric library behavior, not
+  tie order. They are deterministic in the port, and the reference binary
+  has no MCL to compare against. Replacing them would change MCL numerics,
+  so they were not touched.
+
+#### Verification
+- `cargo test --release --no-fail-fast`, `cargo build --all-targets
+  --all-features`, `cargo test --release --features mcl --lib` and `cargo
+  check --target x86_64-apple-darwin --all-targets` pass.
+- `work/fix34/diff.sh`: 562 valid runs (blastp and blastx at default and every
+  sensitivity, `--faster`, `--lin-stage1` x2, `--sketch-size 20`, `-g 3`,
+  `-k 3 --ext full`, `--max-hsps 0`; blastx `-F 15`, `--long-reads`, `-F 15
+  --max-hsps 0`; the round 10 BP-1/BP-2 long-read data; cluster default,
+  `--approx-id 40`, `faster_lin` with and without banded ext; linclust x3;
+  deepclust; realign; recluster; plus 6 sketch/lin modes on 40 cluster-fuzz
+  sets; each at `-p 1/2`; 8 further `-b` runs were invalid and moved to
+  `diff_mb.sh` as `-M`). 30 runs differ from the round-23 binary, all of
+  them sketch tie cases: `--lin-stage1` x18, `--sketch-size 20` x4,
+  `--faster -k 0` x2, `faster_lin --linclust-banded-ext` x2, linclust
+  banded ext x2, and r22 cf1 x2. In every one the previous binary equaled
+  upstream. A sketch difference needs equal hashes, because both sorts give
+  the same permutation when all hashes are distinct. The diffs show another
+  copy of a repeated region being extended (for example
+  `f0_m9`/`f0_m9_dup`). No chaining-only run differs outside the
+  constructed tandem repeat.
+  `diff_mb.sh`: multi-block realign at `-M 16K` and `-M 1K` differ by row
+  order within a centroid only. Cluster, deepclust, reassign and recluster
+  multi-block runs are identical. No new `-p 1` vs `-p 2` difference.
+- `perf.sh` (user CPU, ref/new): blastx `--long-reads` 0.42/0.42-0.43 s,
+  `-F 15 --max-hsps 0` 0.39/0.39-0.40 s, cluster `faster_lin` 0.16-0.20/
+  0.15-0.16 s, blastp `--lin-stage1` on 6934 proteins 1.67-1.71/1.64-1.67 s.
+  No regression.

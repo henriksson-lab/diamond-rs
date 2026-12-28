@@ -147,26 +147,32 @@ fn long_reads_range_culling_keeps_upstream_batches() {
     assert!(out.iter().any(|row| row == "t3_12\t3192"), "{out:?}");
 }
 
-/// R10-RR-1: chaining sorts equal-score diagonal nodes with libc++
-/// `std::sort`, whose tie order decides which copy of a perfect tandem
-/// repeat the banded extension reports.
+/// R10-RR-1: chaining sorts equal-score diagonal nodes with `std::sort`,
+/// whose tie order decides which copy of a perfect tandem repeat the banded
+/// extension reports. Upstream's copy is its C++ library's tie order
+/// (libc++: 6701-9700 by default, 6601-9600 with `--ultra-sensitive`); the
+/// port uses stable sorts (round 23 policy, no library emulation), so it
+/// reports an equal-score copy chosen by node order, the same at every
+/// thread count.
 #[test]
-fn tandem_repeat_reports_the_upstream_copy() {
+fn tandem_repeat_reports_a_full_copy_deterministically() {
     let dir = WorkDir::new("rr1");
     let unit = "IWVFNYSWDYASKVIHSVVSPFIFTPADGWCLAKSYPQPWRFNECFSHKQLQTPWNVWQWIMAKYGMVWWEHWKLEDSSDNDQFALQQECYYCPWMVKTI";
     std::fs::write(dir.join("q.faa"), format!(">q\n{}\n", unit.repeat(30))).unwrap();
     std::fs::write(dir.join("t.faa"), format!(">t\n{}\n", unit.repeat(100))).unwrap();
     let fields = ["-f", "6", "score", "qstart", "qend", "sstart", "send"];
     for (extra, expected) in [
-        (&[][..], "17884\t1\t3000\t6701\t9700"),
-        (&["--ultra-sensitive"][..], "17884\t1\t3000\t6601\t9600"),
+        (&[][..], "17884\t1\t3000\t6001\t9000"),
+        (&["--ultra-sensitive"][..], "17884\t1\t3000\t5901\t8900"),
         (&["--ext", "full"][..], "17884\t1\t3000\t1\t3000"),
     ] {
-        let mut args = vec!["blastp", "-q", "q.faa", "-d", "t.faa", "-p", "1", "--quiet"];
-        args.extend_from_slice(extra);
-        args.extend_from_slice(&fields);
-        let out = rows(&run_ok(dir.path(), &args));
-        assert_eq!(out, [expected], "{extra:?}");
+        for threads in ["1", "2"] {
+            let mut args = vec!["blastp", "-q", "q.faa", "-d", "t.faa", "-p", threads, "--quiet"];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&fields);
+            let out = rows(&run_ok(dir.path(), &args));
+            assert_eq!(out, [expected], "{extra:?} -p {threads}");
+        }
     }
 }
 

@@ -232,10 +232,9 @@ impl DiagGraph {
 
     /// Matches C++ `DiagGraph::sort()`.
     pub fn sort(&mut self) {
-        // Upstream `std::sort(nodes, DiagonalSegment::cmp_subject)` (libc++).
-        crate::util::algo::libcxx_sort::sort_by_cloned(&mut self.nodes, |x, y| {
-            x.j < y.j || (x.j == y.j && x.i < y.i)
-        });
+        // Upstream `std::sort(nodes, DiagonalSegment::cmp_subject)`; equal
+        // (j, i) keep their order (stable sort, no library emulation).
+        self.nodes.sort_by_key(|x| (x.j, x.i));
     }
 
     /// Matches C++ `DiagGraph::prune()`.
@@ -885,15 +884,19 @@ impl<'a> Aligner<'a> {
         config: &GreedyAlignConfig,
     ) -> i32 {
         if config.max_nodes > 0 {
-            crate::util::algo::libcxx_sort::sort_by_cloned(&mut self.diags.nodes, |a, b| {
-                a.segment.score > b.segment.score
-            });
+            // Upstream `std::sort(.., cmp_score)` (descending score); ties
+            // keep their order (stable sort, no library emulation).
+            self.diags
+                .nodes
+                .sort_by_key(|a| std::cmp::Reverse(a.segment.score));
             self.diags.nodes.truncate(config.max_nodes);
         }
         if config.length_cap > 0.0 && self.diags.nodes.len() > config.min_nodes {
-            crate::util::algo::libcxx_sort::sort_by_cloned(&mut self.diags.nodes, |a, b| {
-                a.segment.score > b.segment.score
-            });
+            // Upstream `std::sort(.., cmp_score)` (descending score); ties
+            // keep their order (stable sort, no library emulation).
+            self.diags
+                .nodes
+                .sort_by_key(|a| std::cmp::Reverse(a.segment.score));
             let cap = self.query.len() as f64 * config.length_cap;
             let mut total_len = 0.0_f64;
             let mut idx = 0usize;
