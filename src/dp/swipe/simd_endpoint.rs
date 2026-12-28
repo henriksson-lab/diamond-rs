@@ -97,6 +97,40 @@ pub fn banded_pair_native() -> bool {
     }
 }
 
+/// Score-only banded batch on the 128-bit pair kernels where
+/// [`banded_pair_native`] holds: the scores and overflow lanes of
+/// [`endpoint_batch_avx2_i8`] / [`endpoint_batch_avx2_i16`] (`wide`), without
+/// row tracking, so any band width is accepted (upstream `DummyRowCounter`
+/// score-only configuration). Endpoint coordinates are not meaningful.
+pub fn banded_score_batch_pair(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    wide: bool,
+    scratch: &mut EndpointScratch,
+) -> Option<EndpointBatch> {
+    if targets.is_empty()
+        || targets.len() > if wide { 16 } else { 32 }
+        || (!cbs.is_empty() && cbs.len() < query.len())
+        || targets.iter().any(|target| target.d_end <= target.d_begin)
+        || !banded_pair_native()
+    {
+        return None;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        // SAFETY: `banded_pair_native` implies `pair::available()`.
+        Some(unsafe { pair::banded_score(query, targets, matrix, cbs, semi_global, wide, scratch) })
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (matrix, semi_global, scratch);
+        None
+    }
+}
+
 pub fn endpoint_batch_avx2_i8(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
@@ -666,6 +700,65 @@ pub(super) fn endpoint_full_many(
             scratch,
             out,
         );
+        false
+    }
+}
+
+/// Score-only [`endpoint_full_many`] (no row tracking) as one of several
+/// streams sharing the target counter `next` (`pair::full_many_stream`).
+/// Returns `false`, having claimed no target, wherever
+/// [`endpoint_full_many`] would not run its refilling kernel or would
+/// promote every target (penalties that do not fit the tier); the caller
+/// then dispatches as before.
+pub(super) fn endpoint_full_many_stream(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    matrix_scale: i32,
+    score_bin: usize,
+    next: &std::sync::atomic::AtomicUsize,
+    scratch: &mut EndpointScratch,
+    out: &mut Vec<(Endpoint, bool)>,
+    done: &mut Vec<usize>,
+) -> bool {
+    if score_bin > 1
+        || (!cbs.is_empty() && cbs.len() < query.len())
+        || matrix_scale != 1
+        || !super::full_matrix_gaps_fit(matrix, score_bin)
+    {
+        return false;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return false;
+        }
+        if !pair::available() {
+            return false;
+        }
+        // SAFETY: `pair::available()` was checked above.
+        unsafe {
+            pair::full_many_stream(
+                query,
+                targets,
+                matrix,
+                cbs,
+                semi_global,
+                score_bin == 1,
+                next,
+                scratch,
+                out,
+                done,
+            )
+        };
+        true
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (targets, semi_global, next, scratch, out, done);
         false
     }
 }

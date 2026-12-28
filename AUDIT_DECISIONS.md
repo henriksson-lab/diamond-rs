@@ -2826,3 +2826,110 @@ handled separately). Scripts in `work/fix26`.
   refused), `xml::tests::test_print_header` and
   `byte_tests::xml_headers_keep_raw_database_and_cut_query_def_before_escaping`
   (query-def cut before escaping).
+
+### Round 17 performance
+Findings `findings17/blastp-parity-final.md` BP-2 and BP-3. CPU = user+sys
+(`/usr/bin/time -l`, best of 2), arm64 (NEON), `-p 1` unless noted; RSS =
+peak resident. Format: before (245d7dd) -> after (upstream). Inputs in
+`work/blastp-parity-final` (`d2`, `d3`, `nl/dblong.faa`); scripts in
+`work/fix27` (`bench.sh`, `p4.sh`, `suite.sh`).
+- **BP-2: `--more/very/ultra-sensitive` used 1.6-2.7x upstream CPU.** A
+  byte-tier score-only banded batch with any band wider than 255 (127
+  semi-global) left the pair kernels (`banded_score_pair`: the row counter
+  of `pair::banded_i8` only counts to the lane maximum) for the portable
+  per-lane-gather kernel `score_batch_portable_i8`. Score-only batches do
+  not need the row counter at all (upstream uses `DummyRowCounter` there).
+  `pair::banded_impl` now has a `TRACK` switch. The new score-only entry
+  `pair::banded_score` (`simd_endpoint::banded_score_batch_pair`) skips the
+  row counter, its `select_eq` and the row-max store; the recurrence,
+  part masks, semi-global handling, gap-penalty overflow lanes and the
+  overflow mask are unchanged. `banded_score_pair` uses it for every
+  score-only batch it took before, which is faster with the same scores.
+  The byte tier now also takes bands wider than the row counter, but only
+  where the portable byte kernel would have run (at most 16 lanes, `go`
+  and `ge` in 0..=63, CBS long enough). Batches outside that keep their
+  old route (portable, or the scalar fallback). The word tier keeps its
+  65535 / 32767 band limit (it is only hit with queries over 32k).
+  `wide_band_score_pair_matches_portable_and_endpoint_kernels` runs 600
+  random batches: queries up to 900, subjects up to 1200 (plus saturating
+  query copies), widths up to 2000 inside and overhanging the matrix,
+  masked letters, CBS, local and semi-global. Wide batches must give the
+  portable kernel's scores and overflow lanes, and narrow ones the
+  row-tracking endpoint kernel's.
+  Results: d2 `--very-sensitive` 6.53 -> 3.88 (3.60), 107 -> 105 MB (117);
+  d3 `--very-sensitive` 9.51 -> 3.92 (3.62); d3 `--more-sensitive`
+  6.55 -> 4.11 (4.09); d2 `--ultra-sensitive` 19.72 -> 10.93 (11.11),
+  124 MB both (144); d3 `--ultra-sensitive` 31.18 -> 10.96 (11.38); the
+  six long targets (`nl/dblong.faa`) `--very-sensitive` 2.42 -> 0.80
+  (0.72), 43 -> 44 MB (32). At `-p 4`: d3 `--very-sensitive`
+  9.93 -> 4.12 (4.91); d3 `--ultra-sensitive` 32.12 -> 11.59 (13.50).
+  Unchanged: `--sensitive` 3.50 -> 3.46 (6.57), default 1.08 -> 1.06 (1.32).
+- **BP-3: `--swipe` used 1.5-1.8x upstream CPU.** The kernel was not the
+  cause. `pair::full_many` runs at about 16 Gcells/s on the d3 data when
+  called once over the whole database, against an effective 12.6 for
+  upstream. The cause was the PARALLEL target split. `--swipe` runs
+  `full_db_align` with `Flags::PARALLEL`, and on 128-bit hosts
+  `swipe_threads_with_config` handed each worker fixed ranges of
+  `channels * 4` = 64 targets. Each range was one `full_many` call. Its
+  32 byte lanes refilled only from those 64 targets, so most lanes idled
+  behind the range's longest target (a 30k-aa target kept 31 idle lanes
+  busy for 30k columns). The effective rate dropped to about 6.6 Gcells/s.
+  Upstream's PARALLEL workers each run one `AsyncTargetBuffer` stream
+  that pulls targets from a shared atomic counter. Now, when the range
+  dispatch would run the score-only refilling kernel (`HspValues::NONE`,
+  full matrix, byte/word tier, 128-bit host, `full_many_streamable`),
+  `full_many_stream` first runs one stream per worker over all targets.
+  The workers share one counter (`pair::full_many_stream`; `full_many_impl`
+  takes a fetch callback in place of its sequential index). Each target's
+  `(endpoint, saturated)` is stored. Then the same 64-target ranges are
+  dispatched as before (`dispatch_swipe_precomputed`): HSPs, promotion to
+  the next tier and `full_matrix_output_order` per range are unchanged.
+  Only the kernel call is replaced by the stored results. A lane's
+  recurrence does not depend on its lane or stream, so the result is the
+  same. Where `endpoint_full_many` would not run its kernel (AVX2, cbs
+  shorter than the query, matrix scale != 1, penalties outside the tier),
+  `endpoint_full_many_stream` claims no target and the ranges are
+  dispatched as before.
+  Tests: `shared_counter_streams_match_single_refilling_call` (1-4 threads
+  sharing a counter against one `full_many` call: empty, 2-5k-long and
+  saturating subjects, CBS, local/semi-global, byte/word; each target
+  claimed exactly once) and
+  `precomputed_full_matrix_dispatch_matches_direct_dispatch` (HSPs,
+  overflow targets and their order per 64-target range, bins 0 and 1).
+  Results: d3 `qt.faa` `--swipe` 11.99 -> 3.94 (6.61), 36 -> 37 MB (28);
+  d2 `qt.faa` 9.14 -> 3.45 (6.17), 37 -> 38 MB (27); d3 at `-p 4`
+  12.11 -> 5.46 (7.65), 47 -> 50 MB (49). The port is now faster than
+  upstream here, mostly because its 32-lane byte tier does the same cells
+  in fewer passes than upstream's 16-lane NEON tier.
+- Verification against the 245d7dd binary (`work/fix27/suite.sh`, 949
+  files):
+  - `extra3.sh` (new):
+    - `--swipe` cbs 0/1 on d3, plus d2 plain, `-k 5 --max-hsps 0` and
+      `--ext global` (rejected in both), with 25 fields.
+    - `--more/very/ultra-sensitive` against the long-target db, plain and
+      with `--ext global`, `--ext full`, `--max-hsps 0`.
+    - The same modes on d3 with cbs 0/2/3/4 and `--ext global`.
+    - blastx in these modes, with and without `-F 15`.
+    - All of the above at `-p 1` and `-p 4`.
+    - The auditor's `cases1.txt` (d2) and `cases3.txt` (d3).
+  - The round 16/17 suites (`bench_all.sh`, `extra.sh`, `extra2.sh`): all
+    sensitivities, `--ext full/global`, `--swipe` cbs 0/1 at `-p 1/4`, self
+    search, blastx with and without `-F` (long reads, range culling), DAA
+    and `view`, cluster/linclust/deepclust and the cluster-parity case
+    lists at `-p 1/4`.
+  - All byte-identical except the SAM `@PG` line (binary path). Exit codes
+    are identical too.
+  - x86_64 build (Rosetta, SSE4.1, no AVX2, so the SSE pair kernels run):
+    the new and existing kernel tests pass, and the 561 `extra3.sh`
+    outputs equal the arm64 reference.
+- *Deferred / revisit:*
+  - `--very-sensitive` remaining gap: `trace_batch_i16` (the traced word
+    tier) is about 830 samples on d2 against upstream's ~370 for its traced
+    i16 SWIPE; `pair::banded_score` is now ~670.
+  - `full_many_impl` reloads the query/CBS pointers and loop bounds from
+    the stack in its inner loop (register pressure across the 16 inlined
+    variants). The kernel runs at about 16-17 Gcells/s, so this was left.
+  - Non-PARALLEL full-matrix callers and AVX2 hosts are unchanged. On
+    AVX2 hosts the batched 256-bit kernels take 32 targets per call with
+    no refill, so lanes idle behind the longest target of each batch,
+    where upstream refills them. Not measured (no AVX2 host here).

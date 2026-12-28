@@ -781,10 +781,19 @@ fn full_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STAN
     out
 }
 
+/// No target (refilling kernels).
+const IDLE: usize = usize::MAX;
+
 /// Mirror of `endpoint_i8_impl` / `endpoint_i16_impl` (upstream
 /// `banded_swipe.h`, no-trace VectorRowCounter configuration).
 #[inline(always)]
-fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STANDARD_ONLY: bool>(
+fn banded_impl<
+    V: Vector,
+    const SEMI_GLOBAL: bool,
+    const HAS_CBS: bool,
+    const STANDARD_ONLY: bool,
+    const TRACK: bool,
+>(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -962,8 +971,10 @@ fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const ST
                     score = score.and(keep);
                 }
                 col_best = col_best.max(score);
-                row_max = V::select_eq(row_max, row_counter, col_best, score);
-                row_counter = row_counter.adds(one);
+                if TRACK {
+                    row_max = V::select_eq(row_max, row_counter, col_best, score);
+                    row_counter = row_counter.adds(one);
+                }
                 let opened = score.subs(go);
                 let mut next_horizontal = horizontal.subs(ge).max(opened);
                 vertical = vertical.subs(ge).max(opened);
@@ -978,7 +989,9 @@ fn banded_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const ST
         let mut scores = [delta; 32];
         let mut rows = [delta; 32];
         col_best.store(&mut scores);
-        row_max.store(&mut rows);
+        if TRACK {
+            row_max.store(&mut rows);
+        }
         for lane in 0..targets.len() {
             if live[lane] && scores[lane] > best[lane] {
                 best[lane] = scores[lane];
@@ -1021,7 +1034,8 @@ fn full_many_impl<
     matrix: &ScoreMatrix,
     cbs: &[i8],
     scratch: &mut EndpointScratch,
-    out: &mut Vec<(Endpoint, bool)>,
+    out: &mut [(Endpoint, bool)],
+    fetch: &mut dyn FnMut() -> usize,
 ) {
     let lanes = V::LANES;
     let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
@@ -1037,23 +1051,21 @@ fn full_many_impl<
     let go = V::splat(V::L::wrap(matrix.gap_open() + matrix.gap_extend()));
     let ge = V::splat(V::L::wrap(matrix.gap_extend()));
     let one = V::splat(V::L::wrap(1));
-    out.clear();
-    out.resize(targets.len(), (Endpoint::default(), false));
 
-    const IDLE: usize = usize::MAX;
     let mut lane_target = [IDLE; 32];
     let mut pos = [0usize; 32];
     let mut best = [delta; 32];
     let mut best_query_end = [0i32; 32];
     let mut best_subject_end = [0i32; 32];
-    let mut next = 0usize;
     let mut active = 0usize;
     // Returns the next target with a non-empty subject; empty ones finish
     // immediately with score zero.
-    let take = |next: &mut usize, out: &mut Vec<(Endpoint, bool)>| -> usize {
-        while *next < targets.len() {
-            let index = *next;
-            *next += 1;
+    let mut take = |out: &mut [(Endpoint, bool)]| -> usize {
+        loop {
+            let index = fetch();
+            if index == IDLE {
+                return IDLE;
+            }
             if targets[index].subject.is_empty() {
                 out[index] = (
                     Endpoint {
@@ -1067,10 +1079,9 @@ fn full_many_impl<
             }
             return index;
         }
-        IDLE
     };
     for lane in 0..lanes {
-        lane_target[lane] = take(&mut next, out);
+        lane_target[lane] = take(out);
         if lane_target[lane] != IDLE {
             active += 1;
         }
@@ -1162,7 +1173,7 @@ fn full_many_impl<
                 },
                 saturated,
             );
-            let refill = take(&mut next, out);
+            let refill = take(out);
             lane_target[lane] = refill;
             if refill == IDLE {
                 active -= 1;
@@ -1222,6 +1233,77 @@ pub(super) unsafe fn full_many(
     scratch: &mut EndpointScratch,
     out: &mut Vec<(Endpoint, bool)>,
 ) {
+    out.clear();
+    out.resize(targets.len(), (Endpoint::default(), false));
+    let mut next = 0usize;
+    let len = targets.len();
+    let mut fetch = || {
+        if next < len {
+            next += 1;
+            next - 1
+        } else {
+            IDLE
+        }
+    };
+    full_many_with(
+        query, targets, matrix, cbs, semi_global, track_query, wide, scratch, out, &mut fetch,
+    )
+}
+
+/// [`full_many`] as one stream of a set of workers sharing `next`: the
+/// lanes are refilled with the targets this call claims from the counter
+/// (their indices are appended to `done`), so that a worker's lanes only
+/// idle once the counter is exhausted (upstream PARALLEL `swipe` workers).
+/// `out` is indexed by target; entries of other workers' targets are left
+/// as they are.
+/// # Safety
+/// [`available`] must have returned `true`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+pub(super) unsafe fn full_many_stream(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    wide: bool,
+    next: &std::sync::atomic::AtomicUsize,
+    scratch: &mut EndpointScratch,
+    out: &mut Vec<(Endpoint, bool)>,
+    done: &mut Vec<usize>,
+) {
+    out.clear();
+    out.resize(targets.len(), (Endpoint::default(), false));
+    done.clear();
+    let len = targets.len();
+    let mut fetch = || {
+        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if index < len {
+            done.push(index);
+            index
+        } else {
+            IDLE
+        }
+    };
+    full_many_with(
+        query, targets, matrix, cbs, semi_global, false, wide, scratch, out, &mut fetch,
+    )
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+unsafe fn full_many_with(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    track_query: bool,
+    wide: bool,
+    scratch: &mut EndpointScratch,
+    out: &mut [(Endpoint, bool)],
+    fetch: &mut dyn FnMut() -> usize,
+) {
     let standard = targets.iter().all(|target| target.matrix.is_none());
     let has_cbs = !cbs.is_empty();
     if wide {
@@ -1231,7 +1313,7 @@ pub(super) unsafe fn full_many(
             has_cbs,
             standard,
             track_query,
-            (query, targets, matrix, cbs, scratch, out)
+            (query, targets, matrix, cbs, scratch, out, fetch)
         )
     } else {
         dispatch16!(
@@ -1240,7 +1322,7 @@ pub(super) unsafe fn full_many(
             has_cbs,
             standard,
             track_query,
-            (query, targets, matrix, cbs, scratch, out)
+            (query, targets, matrix, cbs, scratch, out, fetch)
         )
     }
 }
@@ -1256,6 +1338,22 @@ macro_rules! dispatch8 {
             (false, true, false) => $f::<$v, false, true, false>($($arg),*),
             (false, false, true) => $f::<$v, false, false, true>($($arg),*),
             (false, false, false) => $f::<$v, false, false, false>($($arg),*),
+        }
+    };
+}
+
+/// [`dispatch8`] for [`banded_impl`] with its row-tracking switch.
+macro_rules! dispatch_banded {
+    ($v:ty, $semi:expr, $cbs:expr, $std:expr, $track:literal, ($($arg:expr),*)) => {
+        match ($semi, $cbs, $std) {
+            (true, true, true) => banded_impl::<$v, true, true, true, $track>($($arg),*),
+            (true, true, false) => banded_impl::<$v, true, true, false, $track>($($arg),*),
+            (true, false, true) => banded_impl::<$v, true, false, true, $track>($($arg),*),
+            (true, false, false) => banded_impl::<$v, true, false, false, $track>($($arg),*),
+            (false, true, true) => banded_impl::<$v, false, true, true, $track>($($arg),*),
+            (false, true, false) => banded_impl::<$v, false, true, false, $track>($($arg),*),
+            (false, false, true) => banded_impl::<$v, false, false, true, $track>($($arg),*),
+            (false, false, false) => banded_impl::<$v, false, false, false, $track>($($arg),*),
         }
     };
 }
@@ -1289,12 +1387,12 @@ pub(super) fn banded_portable_i8(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
-    dispatch8!(
-        banded_impl,
+    dispatch_banded!(
         P8,
         semi_global,
         !cbs.is_empty(),
         standard,
+        true,
         (query, targets, matrix, cbs, scratch)
     )
 }
@@ -1309,12 +1407,12 @@ pub(super) fn banded_portable_i16(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
-    dispatch8!(
-        banded_impl,
+    dispatch_banded!(
         P16,
         semi_global,
         !cbs.is_empty(),
         standard,
+        true,
         (query, targets, matrix, cbs, scratch)
     )
 }
@@ -1332,12 +1430,12 @@ pub(super) unsafe fn banded_i8(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
-    dispatch8!(
-        banded_impl,
+    dispatch_banded!(
         V8,
         semi_global,
         !cbs.is_empty(),
         standard,
+        true,
         (query, targets, matrix, cbs, scratch)
     )
 }
@@ -1355,14 +1453,53 @@ pub(super) unsafe fn banded_i16(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
-    dispatch8!(
-        banded_impl,
+    dispatch_banded!(
         V16,
         semi_global,
         !cbs.is_empty(),
         standard,
+        true,
         (query, targets, matrix, cbs, scratch)
     )
+}
+
+/// Score-only [`banded_i8`] / [`banded_i16`] (`wide`): the same recurrence,
+/// scores and overflow lanes, without the row counter (upstream
+/// `DummyRowCounter`), so the endpoint `query_end` is not meaningful and the
+/// band is not limited by a row counter.
+/// # Safety
+/// [`available`] must have returned `true`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
+pub(super) unsafe fn banded_score(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    wide: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    if wide {
+        dispatch_banded!(
+            V16,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            false,
+            (query, targets, matrix, cbs, scratch)
+        )
+    } else {
+        dispatch_banded!(
+            V8,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            false,
+            (query, targets, matrix, cbs, scratch)
+        )
+    }
 }
 
 /// # Safety
@@ -1414,6 +1551,105 @@ pub(super) unsafe fn full_i16(
 }
 
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+mod stream_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Round 17 (BP-3): streams sharing one target counter give every target
+    /// exactly the result (endpoint and saturation) of the single refilling
+    /// call, whatever lanes and streams the targets land in.
+    #[test]
+    fn shared_counter_streams_match_single_refilling_call() {
+        if !available() {
+            return;
+        }
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x0517_ea11_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        for case in 0..40 {
+            let qlen = 1 + next() as usize % 400;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 25) as Letter).collect();
+            let cbs: Vec<i8> = if case % 3 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
+            };
+            let count = 1 + next() as usize % 300;
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|i| match i % 11 {
+                    // Empty, long and saturating (query copies) subjects.
+                    0 => Vec::new(),
+                    1 => (0..2000 + next() as usize % 3000).map(|_| (next() % 20) as Letter).collect(),
+                    2 | 3 => query.repeat(1 + next() as usize % 3),
+                    _ => (0..1 + next() as usize % 500).map(|_| (next() % 25) as Letter).collect(),
+                })
+                .collect();
+            let targets: Vec<TraceTarget<'_>> = subjects
+                .iter()
+                .map(|s| TraceTarget {
+                    subject: s,
+                    d_begin: -(s.len() as i32 - 1),
+                    d_end: qlen as i32,
+                    matrix: None,
+                    matrix_scale: 1,
+                })
+                .collect();
+            for semi_global in [false, true] {
+                for wide in [false, true] {
+                    let mut scratch = EndpointScratch::default();
+                    let mut single = Vec::new();
+                    // SAFETY: `available()` was checked above.
+                    unsafe {
+                        full_many(
+                            &query, &targets, &matrix, &cbs, semi_global, false, wide,
+                            &mut scratch, &mut single,
+                        )
+                    };
+                    let counter = AtomicUsize::new(0);
+                    let streams = 1 + case % 4;
+                    let parts: Vec<(Vec<(Endpoint, bool)>, Vec<usize>)> = std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..streams)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut scratch = EndpointScratch::default();
+                                    let (mut out, mut done) = (Vec::new(), Vec::new());
+                                    // SAFETY: `available()` was checked above.
+                                    unsafe {
+                                        full_many_stream(
+                                            &query, &targets, &matrix, &cbs, semi_global, wide,
+                                            &counter, &mut scratch, &mut out, &mut done,
+                                        )
+                                    };
+                                    (out, done)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    let mut seen = vec![false; count];
+                    for (out, done) in &parts {
+                        for &index in done {
+                            assert!(!seen[index], "case {case}: target {index} claimed twice");
+                            seen[index] = true;
+                            let (a, b) = (out[index], single[index]);
+                            assert_eq!(
+                                (a.0.score, a.0.subject_end, a.1),
+                                (b.0.score, b.0.subject_end, b.1),
+                                "case {case} semi {semi_global} wide {wide} target {index}"
+                            );
+                        }
+                    }
+                    assert!(seen.iter().all(|&s| s), "case {case}: target not claimed");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
 mod bench {
     use super::*;
 
@@ -1453,6 +1689,73 @@ mod bench {
             };
             let s = t.elapsed().as_secs_f64();
             eprintln!("track={track} wide={wide} {:.2} Gcells/s", cells as f64 / s / 1e9);
+        }
+    }
+
+    fn read_fasta(path: &str) -> Vec<Vec<Letter>> {
+        let text = std::fs::read_to_string(path).unwrap();
+        let alphabet = crate::basic::value::AMINO_ACID_ALPHABET;
+        let mut out: Vec<Vec<Letter>> = Vec::new();
+        for line in text.lines() {
+            if line.starts_with('>') {
+                out.push(Vec::new());
+            } else if let Some(seq) = out.last_mut() {
+                seq.extend(line.bytes().map(|c| {
+                    alphabet
+                        .iter()
+                        .position(|&a| a == c.to_ascii_uppercase())
+                        .unwrap_or(23) as Letter
+                }));
+            }
+        }
+        out
+    }
+
+    /// `DIAMOND_BENCH_Q=q.faa DIAMOND_BENCH_DB=db.faa cargo test --release
+    /// bench_full_many_files -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_full_many_files() {
+        let (Ok(q), Ok(db)) = (std::env::var("DIAMOND_BENCH_Q"), std::env::var("DIAMOND_BENCH_DB"))
+        else {
+            return;
+        };
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let queries = read_fasta(&q);
+        let subjects = read_fasta(&db);
+        let targets: Vec<TraceTarget<'_>> = subjects
+            .iter()
+            .map(|s| TraceTarget {
+                subject: s,
+                d_begin: -(s.len() as i32 - 1),
+                d_end: 1,
+                matrix: None,
+                matrix_scale: 1,
+            })
+            .collect();
+        let db_letters: usize = subjects.iter().map(|s| s.len()).sum();
+        let mut scratch = EndpointScratch::default();
+        let mut out = Vec::new();
+        assert!(available());
+        for wide in [false, true] {
+            let t = std::time::Instant::now();
+            let mut cells = 0usize;
+            let mut saturated = 0usize;
+            for query in &queries {
+                let cbs: Vec<i8> = query.iter().map(|&l| (l % 5) as i8 - 2).collect();
+                // SAFETY: checked above.
+                unsafe {
+                    full_many(query, &targets, &matrix, &cbs, false, false, wide, &mut scratch, &mut out)
+                };
+                saturated += out.iter().filter(|o| o.1).count();
+                cells += query.len() * db_letters;
+            }
+            let s = t.elapsed().as_secs_f64();
+            eprintln!(
+                "wide={wide} {:.2} s {:.2} Gcells/s saturated {saturated}",
+                s,
+                cells as f64 / s / 1e9
+            );
         }
     }
 }

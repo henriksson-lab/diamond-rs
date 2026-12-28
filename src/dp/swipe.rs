@@ -793,9 +793,15 @@ pub fn mismatch_est(query_len: i32, target_len: i32, aln_len: i32, v: HspValues)
 /// Banded score-only batch through the 128-bit pair endpoint kernels, on
 /// hosts where they replace the portable score kernels
 /// (`simd_endpoint::banded_pair_native`). `None` leaves the batch to the
-/// portable kernel: other hosts, zero-width lanes, or a band wider than the
-/// tier's row counter. `WIDE` selects the word tier (at most 16 lanes), else
-/// the byte tier (at most 32 lanes).
+/// portable kernel: other hosts, zero-width lanes, or (word tier) a band
+/// wider than the tier's row counter. `WIDE` selects the word tier (at most
+/// 16 lanes), else the byte tier (at most 32 lanes).
+///
+/// The score-only kernels keep no row counter, so the byte tier also takes
+/// bands wider than 255 (round 17, BP-2), but only where the portable byte
+/// kernel would have run (at most 16 lanes, gap penalties within its 0..=63
+/// range); otherwise those batches keep their previous route (portable, or
+/// the scalar fallback).
 fn banded_score_pair<const WIDE: bool>(
     query: &[Letter],
     lanes: &[simd_score::ScoreTarget<'_>],
@@ -825,8 +831,17 @@ fn banded_score_pair<const WIDE: bool>(
         matrix: None,
         matrix_scale: 1,
     }; 32];
+    let portable_wide_ok = !WIDE
+        && lanes.len() <= 16
+        && matches!(
+            matrix.gap_open().checked_add(matrix.gap_extend()),
+            Some(go) if (0..=63).contains(&go)
+        )
+        && (0..=63).contains(&matrix.gap_extend());
     for (target, lane) in targets.iter_mut().zip(lanes) {
-        if lane.d_end <= lane.d_begin || lane.d_end - lane.d_begin > max_band {
+        if lane.d_end <= lane.d_begin
+            || (lane.d_end - lane.d_begin > max_band && !portable_wide_ok)
+        {
             return None;
         }
         target.subject = lane.subject;
@@ -834,11 +849,15 @@ fn banded_score_pair<const WIDE: bool>(
         target.d_end = lane.d_end;
     }
     let targets = &targets[..lanes.len()];
-    let batch = if WIDE {
-        simd_endpoint::endpoint_batch_avx2_i16(query, targets, matrix, cbs, semi_global, scratch)
-    } else {
-        simd_endpoint::endpoint_batch_avx2_i8(query, targets, matrix, cbs, semi_global, scratch)
-    }?;
+    let batch = simd_endpoint::banded_score_batch_pair(
+        query,
+        targets,
+        matrix,
+        cbs,
+        semi_global,
+        WIDE,
+        scratch,
+    )?;
     let mut scores = [0i32; 32];
     for (score, endpoint) in scores.iter_mut().zip(&batch.endpoints[..lanes.len()]) {
         *score = endpoint.score;
@@ -1168,12 +1187,111 @@ pub fn dispatch_swipe(
 ) -> Vec<Hsp> {
     DISPATCH_SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
-        let mut out = dispatch_swipe_with_scratch(subject_begin, overflow, p, &mut scratch);
+        let mut out = dispatch_swipe_with_scratch(subject_begin, overflow, p, &mut scratch, None);
         if p.flags.any(Flags::FULL_MATRIX) {
             full_matrix_output_order(subject_begin, &mut out, overflow, p);
         }
         out
     })
+}
+
+/// [`dispatch_swipe`] for a score-only full-matrix range whose kernel
+/// results (`(endpoint, saturated)` per target of `subject_begin`) were
+/// already computed by [`full_many_stream`]; everything after the kernel
+/// (HSPs, promotion, output order) is unchanged.
+fn dispatch_swipe_precomputed(
+    subject_begin: &[DpTarget],
+    overflow: &mut TargetVec,
+    p: &Params<'_>,
+    precomputed: &[(simd_endpoint::Endpoint, bool)],
+) -> Vec<Hsp> {
+    debug_assert_eq!(subject_begin.len(), precomputed.len());
+    DISPATCH_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let mut out =
+            dispatch_swipe_with_scratch(subject_begin, overflow, p, &mut scratch, Some(precomputed));
+        full_matrix_output_order(subject_begin, &mut out, overflow, p);
+        out
+    })
+}
+
+/// Whether [`dispatch_swipe_with_scratch`] runs every target of a call
+/// through the refilling score-only full-matrix kernel
+/// (`simd_endpoint::endpoint_full_many`, 128-bit hosts): score-only
+/// (`HspValues::NONE`) full-matrix byte/word tiers.
+fn full_many_streamable(p: &Params<'_>) -> bool {
+    p.v == HspValues::NONE
+        && p.flags.any(Flags::FULL_MATRIX)
+        && !p.reverse_targets
+        && p.swipe_bin.max(0) as usize % SCORE_BINS < 2
+}
+
+/// Round 17 (BP-3): upstream's PARALLEL full-matrix SWIPE workers each run
+/// one `AsyncTargetBuffer` stream that pulls the next target from a shared
+/// counter whenever a lane frees up, so lanes only idle at the very end.
+/// Dispatching fixed ranges of a few lane widths instead left most lanes
+/// idle at the end of every range (behind its longest target). This runs
+/// the refilling kernel as one stream per worker over all of `targets`
+/// (shared counter) and returns each target's kernel result; `None` where
+/// the kernel does not apply (the caller then dispatches as before).
+/// Results do not depend on lane or stream (every lane's recurrence is
+/// independent), so the per-range post-processing gives the same output.
+fn full_many_stream(
+    targets: &[DpTarget],
+    p: &Params<'_>,
+    workers: usize,
+) -> Option<Vec<(simd_endpoint::Endpoint, bool)>> {
+    use std::sync::atomic::AtomicUsize;
+    let bias = p.composition_bias.unwrap_or(&[]);
+    let score_targets: Vec<simd_trace::TraceTarget<'_>> = targets
+        .iter()
+        .map(|target| {
+            let subject: &[Letter] = if target.blank() { &[] } else { target.seq.as_ref() };
+            simd_trace::TraceTarget {
+                subject,
+                d_begin: -(subject.len() as i32 - 1),
+                d_end: p.query.len() as i32,
+                matrix: target.matrix.as_deref(),
+                matrix_scale: target.matrix_scale(),
+            }
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
+    let run = || {
+        DISPATCH_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let mut out = Vec::new();
+            let mut done = Vec::new();
+            simd_endpoint::endpoint_full_many_stream(
+                p.query,
+                &score_targets,
+                p.score_matrix,
+                bias,
+                p.flags.any(Flags::SEMI_GLOBAL),
+                p.cbs_matrix_scale,
+                score_bin,
+                &next,
+                &mut scratch.endpoint,
+                &mut out,
+                &mut done,
+            )
+            .then(|| (out, done))
+        })
+    };
+    let parts: Vec<_> = if workers <= 1 {
+        vec![run()]
+    } else {
+        (0..workers).into_par_iter().map(|_| run()).collect()
+    };
+    let mut results = vec![(simd_endpoint::Endpoint::default(), false); targets.len()];
+    for part in parts {
+        let (out, done) = part?;
+        for index in done {
+            results[index] = out[index];
+        }
+    }
+    Some(results)
 }
 
 /// `AsyncTargetBuffer` refills a lane as soon as its subject ends or its score
@@ -1474,6 +1592,7 @@ fn dispatch_swipe_with_scratch(
     overflow: &mut TargetVec,
     p: &Params<'_>,
     scratch: &mut DispatchScratch,
+    precomputed: Option<&[(simd_endpoint::Endpoint, bool)]>,
 ) -> Vec<Hsp> {
     if subject_begin.is_empty() {
         return Vec::new();
@@ -2014,18 +2133,31 @@ fn dispatch_swipe_with_scratch(
                 })
                 .collect();
             let mut results = std::mem::take(&mut scratch.endpoint_many);
-            let done = simd_endpoint::endpoint_full_many(
-                p.query,
-                &score_targets,
-                p.score_matrix,
-                bias,
-                p.flags.any(Flags::SEMI_GLOBAL),
-                p.cbs_matrix_scale,
-                !full_dummy_rows,
-                score_bin,
-                &mut scratch.endpoint,
-                &mut results,
-            );
+            let done = if let Some(precomputed) = precomputed {
+                debug_assert!(full_dummy_rows && !p.reverse_targets);
+                results.clear();
+                results.extend(
+                    subject_begin
+                        .iter()
+                        .zip(precomputed)
+                        .filter(|(target, _)| !target.blank() && !target.seq.is_empty())
+                        .map(|(_, result)| *result),
+                );
+                true
+            } else {
+                simd_endpoint::endpoint_full_many(
+                    p.query,
+                    &score_targets,
+                    p.score_matrix,
+                    bias,
+                    p.flags.any(Flags::SEMI_GLOBAL),
+                    p.cbs_matrix_scale,
+                    !full_dummy_rows,
+                    score_bin,
+                    &mut scratch.endpoint,
+                    &mut results,
+                )
+            };
             if done {
                 for (index, &target) in live.iter().enumerate() {
                     let (endpoint, saturated) = results[index];
@@ -2583,7 +2715,17 @@ pub fn swipe_threads_with_config(
             channels
         };
         let monitor = crate::output::live_sink::current_monitor();
+        // Ranges of the refilling score-only kernel: compute the kernel
+        // results as one stream per worker first (see `full_many_stream`),
+        // then post-process the same ranges as before.
+        let stream = fetch != channels && full_many_streamable(p);
         let work = || {
+            let precomputed = if stream {
+                full_many_stream(begin, p, workers)
+            } else {
+                None
+            };
+            let precomputed = precomputed.as_deref();
             (0..workers)
                 .into_par_iter()
                 .map(|_| {
@@ -2595,11 +2737,16 @@ pub fn swipe_threads_with_config(
                         if first >= begin.len() {
                             break;
                         }
-                        output.extend(dispatch_swipe(
-                            &begin[first..(first + fetch).min(begin.len())],
-                            &mut local_overflow,
-                            p,
-                        ));
+                        let range = first..(first + fetch).min(begin.len());
+                        output.extend(match precomputed {
+                            Some(precomputed) => dispatch_swipe_precomputed(
+                                &begin[range.clone()],
+                                &mut local_overflow,
+                                p,
+                                &precomputed[range],
+                            ),
+                            None => dispatch_swipe(&begin[range], &mut local_overflow, p),
+                        });
                     }
                     (output, local_overflow)
                 })
@@ -4016,6 +4163,157 @@ mod tests {
         assert!(overflowed[0] > 10, "{overflowed:?}");
     }
 
+    /// Round 17 (BP-2): byte batches with bands wider than the row counter
+    /// (255, or 127 semi-global) now run on the score-only pair kernel. Its
+    /// scores and overflow lanes must be the portable byte kernel's, which
+    /// those batches used before; within the row-counter limit the
+    /// score-only kernel must also agree with the row-tracking endpoint
+    /// kernel it replaced.
+    #[test]
+    fn wide_band_score_pair_matches_portable_and_endpoint_kernels() {
+        if !simd_endpoint::banded_pair_native() {
+            return;
+        }
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x5eed_0b17_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let mut scratch = simd_endpoint::EndpointScratch::default();
+        let mut s8 = simd_score8_portable::PortableScratch8::default();
+        let (mut wide_compared, mut narrow_compared, mut overflowed, mut wide_seen) = (0, 0, 0, 0);
+        for case in 0..600 {
+            let letter = |x: u32| -> Letter {
+                match x % 50 {
+                    0 => crate::basic::value::SUPER_HARD_MASK,
+                    1 => 23,
+                    v => (v % 20) as Letter,
+                }
+            };
+            let qlen = 1 + next() as usize % 900;
+            let query: Vec<Letter> = (0..qlen).map(|_| letter(next())).collect();
+            let lanes = 1 + next() as usize % 16;
+            let subjects: Vec<Vec<Letter>> = (0..lanes)
+                .map(|lane| {
+                    if (case + lane) % 4 == 0 {
+                        // Homologous (saturating) subjects: query copies with
+                        // a few substitutions.
+                        let mut s = query.repeat(1 + next() as usize % 2);
+                        let start = next() as usize % s.len();
+                        s.drain(..start.min(s.len() - 1));
+                        for x in s.iter_mut() {
+                            if next() % 6 == 0 {
+                                *x = letter(next());
+                            }
+                        }
+                        s
+                    } else {
+                        (0..1 + next() as usize % 1200)
+                            .map(|_| letter(next()))
+                            .collect()
+                    }
+                })
+                .collect();
+            let max_width = match case % 3 {
+                0 => 120,
+                1 => 600,
+                _ => 2000,
+            };
+            let targets: Vec<simd_score::ScoreTarget<'_>> = subjects
+                .iter()
+                .map(|subject| {
+                    let width = 1 + next() as i32 % max_width;
+                    let lo = -(subject.len() as i32 - 1);
+                    let hi = qlen as i32;
+                    let d_begin = if case % 2 == 0 {
+                        lo + next() as i32 % (hi - lo)
+                    } else {
+                        next() as i32 % (hi - lo + 40) + lo - 20 - width / 2
+                    };
+                    simd_score::ScoreTarget {
+                        subject,
+                        d_begin,
+                        d_end: if case % 2 == 0 { (d_begin + width).min(hi) } else { d_begin + width },
+                    }
+                })
+                .collect();
+            let cbs: Vec<i8> = if case % 3 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
+            };
+            let band = targets.iter().map(|t| t.d_end - t.d_begin).max().unwrap();
+            for semi_global in [false, true] {
+                let pair = banded_score_pair::<false>(
+                    &query,
+                    &targets,
+                    &matrix,
+                    &cbs,
+                    semi_global,
+                    &mut scratch,
+                );
+                let Some((pair_scores, pair_overflow)) = pair else {
+                    continue;
+                };
+                let portable = simd_score8_portable::score_batch_portable_i8(
+                    &query, &targets, &matrix, &cbs, semi_global, &mut s8,
+                )
+                .expect("portable kernel runs");
+                assert_eq!(pair_overflow, portable.overflow_mask, "case {case} semi {semi_global}");
+                for lane in 0..lanes {
+                    if portable.overflow_mask & (1 << lane) == 0 {
+                        assert_eq!(
+                            pair_scores[lane], portable.scores[lane],
+                            "case {case} lane {lane} semi {semi_global}"
+                        );
+                    }
+                }
+                overflowed += (pair_overflow != 0) as usize;
+                let limit = if semi_global { i8::MAX as i32 } else { u8::MAX as i32 };
+                if band > limit {
+                    wide_compared += 1;
+                    wide_seen += (band > 2 * limit) as usize;
+                    continue;
+                }
+                // Within the row-counter limit: the row-tracking endpoint
+                // kernel gives the same scores and overflow lanes.
+                let mut trace_targets = [simd_trace::TraceTarget {
+                    subject: &[],
+                    d_begin: 0,
+                    d_end: 0,
+                    matrix: None,
+                    matrix_scale: 1,
+                }; 32];
+                for (t, lane) in trace_targets.iter_mut().zip(&targets) {
+                    t.subject = lane.subject;
+                    t.d_begin = lane.d_begin;
+                    t.d_end = lane.d_end;
+                }
+                let endpoint = simd_endpoint::endpoint_batch_avx2_i8(
+                    &query,
+                    &trace_targets[..lanes],
+                    &matrix,
+                    &cbs,
+                    semi_global,
+                    &mut scratch,
+                )
+                .expect("endpoint kernel runs");
+                assert_eq!(pair_overflow, endpoint.overflow_mask, "case {case} semi {semi_global}");
+                for lane in 0..lanes {
+                    assert_eq!(
+                        pair_scores[lane], endpoint.endpoints[lane].score,
+                        "case {case} lane {lane} semi {semi_global}"
+                    );
+                }
+                narrow_compared += 1;
+            }
+        }
+        assert!(wide_compared > 300 && wide_seen > 100, "{wide_compared} {wide_seen}");
+        assert!(narrow_compared > 100, "{narrow_compared}");
+        assert!(overflowed > 50, "{overflowed}");
+    }
+
     #[test]
     fn semi_global_i32_trace_matches_narrow_semi_global_tiers() {
         // Round 11 (R11-RV-1): the 32-bit semi-global traceback gives the
@@ -4899,6 +5197,67 @@ mod tests {
         assert_eq!(statistics.get(StatValue::SwipeTasksTotal), 0);
         assert!(statistics.get(StatValue::GrossDpCells) > 0);
         assert!(statistics.get(StatValue::TimeTracebackSw) >= 0);
+    }
+
+    /// Round 17 (BP-3): PARALLEL score-only full-matrix ranges dispatched
+    /// with kernel results from the shared-counter streams give exactly the
+    /// HSPs, overflow targets and their order of a direct dispatch.
+    #[test]
+    fn precomputed_full_matrix_dispatch_matches_direct_dispatch() {
+        let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x2bad_cafe_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let query: Vec<Letter> = (0..180).map(|_| (next() % 20) as Letter).collect();
+        let cbs: Vec<i8> = (0..query.len()).map(|_| (next() % 5) as i8 - 2).collect();
+        let targets: Vec<DpTarget> = (0..400)
+            .map(|i| {
+                let seq: Vec<Letter> = match i % 7 {
+                    0 => query.clone(),
+                    1 => (0..1500 + next() as usize % 1500).map(|_| (next() % 20) as Letter).collect(),
+                    _ => (0..1 + next() as usize % 400).map(|_| (next() % 20) as Letter).collect(),
+                };
+                let tlen = seq.len() as i32;
+                DpTarget::new(
+                    seq,
+                    tlen,
+                    -(tlen - 1),
+                    query.len() as i32,
+                    i as i64,
+                    query.len() as i32,
+                    CarryOver::default(),
+                    Anchor::default(),
+                )
+            })
+            .collect();
+        for bin in [0, 1] {
+            let mut p = Params::new(&query, &sm);
+            p.v = HspValues::NONE;
+            p.flags = Flags::FULL_MATRIX;
+            p.swipe_bin = bin;
+            p.composition_bias = Some(&cbs);
+            assert!(full_many_streamable(&p));
+            let Some(pre) = full_many_stream(&targets, &p, 3) else {
+                return;
+            };
+            let mut compared = 0;
+            for range in (0..targets.len()).step_by(64).map(|i| i..(i + 64).min(targets.len())) {
+                let (mut o1, mut o2) = (TargetVec::default(), TargetVec::default());
+                let direct = dispatch_swipe(&targets[range.clone()], &mut o1, &p);
+                let via = dispatch_swipe_precomputed(&targets[range.clone()], &mut o2, &p, &pre[range]);
+                let key = |h: &Hsp| (h.swipe_target, h.score, h.query_range, h.subject_range);
+                assert_eq!(
+                    direct.iter().map(key).collect::<Vec<_>>(),
+                    via.iter().map(key).collect::<Vec<_>>()
+                );
+                let ids = |o: &TargetVec| o.as_slice().iter().map(|t| t.target_idx).collect::<Vec<_>>();
+                assert_eq!(ids(&o1), ids(&o2));
+                compared += direct.len() + o1.size() as usize;
+            }
+            assert!(compared > 50, "bin {bin}: {compared}");
+        }
     }
 
     #[test]
