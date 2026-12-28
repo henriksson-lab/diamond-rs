@@ -124,15 +124,22 @@ mod tests {
     }
 
     #[test]
-    fn test_shape_config_rejects_trailing_zero_accepts_leading_zero() {
+    fn test_left_most_shape_check_rejects_trailing_zero_accepts_leading_zero() {
         let reduction = Reduction::default_reduction();
         for code in ["110110", "1101100000", "0110110"] {
-            let err = ShapeConfig::from_codes(&[code.to_string()], 0, &reduction).unwrap_err();
+            // The shape itself is valid (it works without the left-most filter).
+            assert!(ShapeConfig::from_codes(&[code.to_string()], 0, &reduction).is_ok());
+            let err = check_shape_codes_for_left_most(&[code.to_string()], 0).unwrap_err();
             assert_eq!(
                 err,
                 format!("Invalid shape mask '{code}': the last position must be 1.")
             );
         }
+        assert!(check_shape_codes_for_left_most(&["011011".to_string()], 0).is_ok());
+        // Only the shapes selected by --shapes are used.
+        let codes = ["111".to_string(), "110".to_string()];
+        assert!(check_shape_codes_for_left_most(&codes, 1).is_ok());
+        assert!(check_shape_codes_for_left_most(&codes, 0).is_err());
         let cfg = ShapeConfig::from_codes(&["011011".to_string()], 0, &reduction).unwrap();
         assert_eq!(cfg[0].weight, 4);
     }
@@ -165,12 +172,33 @@ fn validate_shape_code(code: &[u8]) -> Result<(), String> {
     if !code.contains(&b'1') {
         return Err(format!("Invalid shape mask '{shown}': at least one position must be 1."));
     }
-    // A trailing '0' makes the left-most filter count every seed hit as its
-    // own earlier occurrence (`len_left = window_left + seed_len - 1` assumes
-    // the last position is a '1'), so the source silently reports nothing
-    // (UPSTREAM_BUGS.md section 2). Leading zeros only shift the seed and work.
-    if code.last() != Some(&b'1') {
-        return Err(format!("Invalid shape mask '{shown}': the last position must be 1."));
+    Ok(())
+}
+
+/// A trailing '0' makes the stage-2 left-most filter count every seed hit as
+/// its own earlier occurrence (`len_left = window_left + seed_len - 1`
+/// assumes the last position is a '1'), so the source silently reports
+/// nothing (UPSTREAM_BUGS.md section 2). Such masks work in the modes that
+/// skip that filter (minimizer/sketch, linearized stage 1), so this check is
+/// applied only where the filter runs (`left_most_filter_active`). Leading
+/// zeros only shift the seed and work everywhere.
+pub fn check_shape_codes_for_left_most<T: AsRef<[u8]>>(
+    codes: &[T],
+    count: u32,
+) -> Result<(), String> {
+    let used = if count == 0 {
+        codes.len()
+    } else {
+        (count as usize).min(codes.len())
+    };
+    for code in codes.iter().take(used) {
+        let code = crate::util::sequence::c_string_bytes(code.as_ref());
+        if code.last() == Some(&b'0') {
+            return Err(format!(
+                "Invalid shape mask '{}': the last position must be 1.",
+                String::from_utf8_lossy(code)
+            ));
+        }
     }
     Ok(())
 }

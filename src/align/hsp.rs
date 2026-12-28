@@ -1128,7 +1128,18 @@ impl Hsp {
 
         while it.good() {
             let query_pos = it.query_pos;
-            length += 1;
+            // Upstream's parse counts frameshift ops as alignment columns,
+            // while every HSP builder (banded 3-frame traceback, splice,
+            // chaining) does not, so the same blastx -F alignment had a
+            // larger `length` (lower pident) in blocked, iterated and DAA
+            // view output than in a single-block run (UPSTREAM_BUGS.md,
+            // round 14). Count only real columns, as the builders do.
+            if !matches!(
+                it.op(),
+                EditOperation::FrameshiftForward | EditOperation::FrameshiftReverse
+            ) {
+                length += 1;
+            }
             let frame = query_pos.frame.index() as usize;
             if frame >= query.len()
                 || query_pos.translated < 0

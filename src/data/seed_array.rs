@@ -503,13 +503,18 @@ impl<SeedLoc: SeedLocation> OnePassBufferedWriter<SeedLoc> {
         }
     }
 
-    fn push(&mut self, key: PackedSeed, value: usize) {
+    // Upstream (seed_array.cpp:206-216) drops the block id here and stores
+    // 0, so retained-id entries (`PackedLocId`: -g, --lin-combo with
+    // --target-indexed) all name query 0 (UPSTREAM_BUGS.md, IR-1). Store the
+    // real id as the histogram builder does; `PackedLoc` ignores it.
+    fn push(&mut self, key: PackedSeed, value: usize, block_id: usize) {
         let p = seed_partition(key, seedp_mask(self.seedp_bits));
         if self.range.contains(p) {
             let d = (p - self.range.begin()) as usize;
-            self.out[d].push(SeedArrayEntry::new(
+            self.out[d].push(SeedArrayEntry::with_block_id(
                 seed_partition_offset(key, self.seedp_bits as u64),
-                SeedLoc::make_seed_loc(PackedLoc::new(value as u64), 0),
+                PackedLoc::new(value as u64),
+                block_id as u32,
             ));
         }
     }
@@ -528,8 +533,8 @@ impl<SeedLoc: SeedLocation> OnePassBuildCallback<SeedLoc> {
 }
 
 impl<SeedLoc: SeedLocation> EnumSeedsCallback for OnePassBuildCallback<SeedLoc> {
-    fn call(&mut self, seed: u64, pos: usize, _block_id: usize, _shape: i32) -> bool {
-        self.it.push(seed, pos);
+    fn call(&mut self, seed: u64, pos: usize, block_id: usize, _shape: i32) -> bool {
+        self.it.push(seed, pos, block_id);
         true
     }
 }

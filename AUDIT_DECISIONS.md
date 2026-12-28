@@ -2193,3 +2193,127 @@ Findings in `findings13/round12-review.md` (R13-RV-1, R13-RV-2),
   checkpointed trace.
 - `cargo test --release -j 4 --no-fail-fast` and
   `cargo build --all-targets --all-features -j 4` pass.
+
+## Round 14 (2026-12-28)
+
+Findings in `findings14/round13-review.md` (R14-RV-1, R14-RV-2),
+`findings14/iterate-ranking.md` (IR-1, IR-2, IR-3) and the follow-ups of
+`findings14/unsafe-sweep2.md`.
+
+### Fixed
+- **R14-RV-1 (Medium): trailing-0 `--shape-mask` refused in modes where
+  upstream works.** The round-13 check ran in `ShapeConfig` construction,
+  for every mode. It now runs only where stage 2 runs the left-most filter,
+  the predicate of upstream search/stage2.h:98: no minimizer window and no
+  sketch size (resolved from the option or the sensitivity preset, so
+  `--faster` counts), and none of `--lin-stage1`, target-linear stage 1
+  (`--linsearch`, `_lin` iterate rounds) or `--lin-combo`
+  (`sensitivity::check_shape_mask_for_round`, also called inside
+  `setup_search`). The search driver checks every round of the resolved
+  schedule right after it is built (`blastp::check_shape_mask_for_rounds`),
+  before queries or references are read, so an `--iterate` schedule fails
+  up front instead of in a later round. Verified (`work/fix22/shape.sh`,
+  query = db = tests/data/reassign/reference.faa): `1110110 --faster` and
+  `--sketch-size 20` give 36 rows, `11111111110 --linsearch`/`--lin-stage1`
+  11, `--lin-combo` 10, `--linsearch -g 5` 11, all byte-identical to
+  upstream; plain, `--fast`, `--algo 0`/`1` (upstream: 0 rows) and
+  `--iterate`/`--iterate faster_lin` are refused.
+- **R14-RV-2 (Medium): realign on FASTA failed or renamed sequences.** The
+  round-13 FASTA title cleanup (for an empty accession) ran for realign,
+  where upstream works with the raw title. It now runs only when the
+  database is opened with an OID-to-accession list (reassign, recluster;
+  cluster/linclust/deepclust have their own copy in `cluster_cmd.rs`),
+  the paths where upstream aborts on such a title. In addition,
+  `NativeDatabase::load_seqs` no longer applies `fix_title` to the titles
+  it loads (only realign loads titles): upstream's `load_seqs` keeps the raw
+  title, and realign prints its `seqid`; the port printed the cleaned
+  title's first word ("x" for "> x", "N/A" for a blank title) on both FASTA
+  and .dmnd input. Verified against upstream (`work/fix22/titles.sh`,
+  `titles2.sh`, `titles3.sh`): realign output is byte-identical for
+  "> b dup", "> x", ">", ">\tz y" and "> a" titles, with an empty accession
+  named as member or centroid in the clusters file, and on a .dmnd with a
+  "> x" title; no extra warning. cluster/linclust/deepclust (upstream
+  SIGABRT) keep the cleanup; reassign/recluster with an empty FASTA
+  accession (upstream: SIGABRT or "Block::ids()") keep it too.
+- **IR-1 (Medium, replicated upstream bug): `--target-indexed` with `-g`
+  or `--lin-combo` panicked.** The one-pass seed array builder (query seeds
+  in target-indexed mode) stored block id 0 in every entry, as upstream's
+  seed_array.cpp:206-216 does; modes that keep query ids then took every
+  seed for query 0. `OnePassBufferedWriter::push` now stores the real id,
+  as the histogram builder does. Verified (`work/fix22/ti.sh`, `tiu.sh`,
+  the audit's d1 set): `-g 10`, `-g 1`, `-g 10 -k 1`, `--lin-combo`, blastp
+  and blastx, `-p 1/2`: output byte-identical to the same search without
+  `--target-indexed`, and that equals upstream's non-target-indexed
+  output; plain `--target-indexed` (`-k 1`, `-b`, `--linsearch`,
+  `--lin-stage1`, blastx) byte-identical to the previous binary. Upstream
+  bug documented (0 or 3 rows instead of 631/541).
+- **blastx `-F` HSP length in blocked, iterated and `view` output** (found
+  while checking IR-3). Upstream's `HspContext::parse` counts frameshift
+  ops as alignment columns; its HSP builders do not. The same alignment
+  printed length 809 / pident 43.4 in a single-block run and 811 / 43.3
+  with several reference blocks, in `--iterate` and in `view` (upstream and
+  port alike). The port's `parse` now skips frameshift ops, so every path
+  prints the builder's values. This is the 811-vs-809 difference the audit
+  saw in IR-3: it came from the iterated pipeline re-parsing the HSP, not
+  from the smaller round-2 query block (a plain `-F 15` run on only the
+  round-2 reads gives 809 in both programs; `-b 0.0000001` gives 811 in
+  both). After the fix the port's `--iterate faster -F 15` rows equal
+  upstream's `--faster -F 15` rows (round-1 reads) and upstream's plain
+  `-F 15` rows on the round-2 reads, all 132 rows.
+
+### Upstream only (documented, no port change)
+- **IR-2**: `--linsearch` and `--iterate` schedules with a linear round
+  crash (SIGSEGV/SIGBUS, 4-33 GB RSS spikes) when the output loads no
+  target titles (`Block::length_sorted` reads the empty `ids_`). Verified
+  by reading the source; not rerun because the spikes exceed the 4 GB
+  limit of this round. The audit's observations are cited.
+- **IR-3**: blastx `-F 15 --iterate faster` (and `faster --fast`, `fast`)
+  fails with "Sequence set index out of bounds." after a 1.6 GB RSS peak
+  (rerun: rc 1, 1617 MB).
+
+### Decisions
+- **Trailing-0 masks with `--iterate`: refused when any round runs the
+  left-most filter**, even if every query happens to align in an earlier
+  linear round (upstream then gives full output by luck). A round that runs
+  the filter reports nothing for its queries in upstream; checking the whole
+  schedule up front is the only way to never return silently incomplete
+  output.
+- **Still refuse rather than fix the left-most window** (the MS-2 decision
+  stands): a corrected `len_left` would define behaviour upstream never had.
+- **realign keeps raw titles, reassign/recluster keep the cleanup.** The
+  rule is "clean only where upstream crashes": upstream realign handles an
+  empty accession as a key, while reassign/recluster abort on it (or fail
+  with "Block::ids()"). A FASTA "> b dup" next to a real "b" therefore
+  fails in reassign/recluster with "Accession is not unique" (upstream
+  fails too, differently).
+- **Frameshift length: follow the builders, not `parse`.** The single-block
+  path is the default and the one every HSP builder agrees with; `parse` is
+  the odd one out. The divergence from upstream is limited to `length`,
+  `pident` and fields derived from `length` of HSPs that contain
+  frameshifts, in blocked, iterated and `view` output.
+
+### Follow-up: `--ext global` arm64 vs x86
+- The x86 binary of the unsafe sweep predated rounds 11-13. Rebuilt from
+  this tree (`cargo build --release --target x86_64-apple-darwin`, run under
+  Rosetta: SSE4.1/SSE2 kernels) and compared with arm64 on the sweep's four
+  sets (`work/fix22/x86.sh`; 499-680 rows each, long 2100-residue queries
+  included): `--ext global`, `--ext global` with cbs 0 and 3, `--ext full`
+  and default are byte-identical (btop included). The earlier differences
+  came from the stale binary; no change needed.
+
+### Verification
+- Against the 948725c binary (`work/fix22/bench.sh`, the round-13 list plus
+  `--iterate`, `-g 20`, `--linsearch`, blocked blastp/blastx and blocked
+  `-F 15`): 351 outputs compared, 350 byte-identical (blastp default,
+  `--very-sensitive`, `--ext full`/`global`, self, `--swipe`, blastx with
+  and without `-F 15`, long reads, cluster/linclust/deepclust and the
+  cluster-parity case lists at `-p 1/4`). The one difference is blocked
+  `-F 15` (`-b 0.001`): 5 frameshifted HSPs change `length`/`pident` only,
+  and the output now equals the single-block run.
+- `tests/native_round14_cli.rs`: trailing-0 masks accepted/refused per mode,
+  realign raw FASTA titles (upstream rows), `--target-indexed` `-g`/
+  `--lin-combo` equal to the plain search, frameshift length equal in
+  single-block, blocked and `view` output (fixture
+  `tests/data/round14/`); unit test for the left-most shape check.
+- `cargo test --release -j 4 --no-fail-fast` and
+  `cargo build --all-targets --all-features -j 4` pass.

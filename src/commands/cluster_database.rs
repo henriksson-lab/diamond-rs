@@ -388,6 +388,8 @@ impl NativeDatabase {
                     0,
                 ),
                 SequenceFileType::Fasta => {
+                    let clean_empty_accessions =
+                        flags.contains(SequenceFileFlags::OID_TO_ACC_MAPPING);
                     let mut file = FastaFile::open_source_with_mapping(
                         &[path],
                         FastaFileConfig {
@@ -396,13 +398,19 @@ impl NativeDatabase {
                         },
                         file_buffer_size.unwrap_or(67_108_864),
                         &mut |title, oid| {
-                            // Source aborts later on a FASTA title whose
-                            // accession is empty (blank, or led by spaces or
-                            // NUL). Clean exactly those as its .dmnd path does
-                            // (fix_title plus warning); other titles keep
-                            // their bytes and stay silent, as in the source.
+                            // With an OID-to-accession list (reassign,
+                            // recluster) the source aborts later on a FASTA
+                            // title whose accession is empty (blank, or led by
+                            // spaces or NUL). Clean exactly those as its .dmnd
+                            // path does (fix_title plus warning); other titles
+                            // keep their bytes and stay silent, as in the
+                            // source. realign (accession-to-OID only) works in
+                            // the source with the raw title, empty accession
+                            // included, so it keeps it.
                             let fixed;
-                            let title = if crate::util::sequence::seqid_bytes(title).is_empty() {
+                            let title = if clean_empty_accessions
+                                && crate::util::sequence::seqid_bytes(title).is_empty()
+                            {
                                 let mut t = crate::util::sequence::c_string_bytes(title).to_vec();
                                 if let Some(message) = crate::util::sequence::fix_title_bytes(&mut t) {
                                     crate::util::log_stream::message_stream()
@@ -587,10 +595,12 @@ impl ClusterRealignDatabase for NativeDatabase {
         let mut letters = 0;
         loop {
             let oid = self.source.tell();
-            let Some((sequence, mut title)) = self.source.read_owned(&self.errors)? else {
+            // Source SequenceFile::load_seqs keeps the raw title (only the
+            // accession list of a .dmnd is cleaned, in read_seqid_list), so
+            // realign prints Util::Seq::seqid of the raw title.
+            let Some((sequence, title)) = self.source.read_owned(&self.errors)? else {
                 break;
             };
-            crate::util::sequence::fix_title_bytes(&mut title);
             letters += block.push_back_bytes(
                 &sequence,
                 self.titles.then_some(title.as_slice()),

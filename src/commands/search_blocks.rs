@@ -2131,6 +2131,7 @@ fn run_protein_with_writer_retaining_references(
             },
             &errors,
         ))?;
+        super::blastp::check_shape_mask_for_rounds(config, &search_setup.sensitivity)?;
         if let Some(message) = &search_setup.iteration_message {
             search_message!("{message}");
         }

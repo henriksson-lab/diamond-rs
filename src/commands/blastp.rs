@@ -3403,6 +3403,26 @@ pub(crate) fn native_tantan_masker(
     })
 }
 
+/// Validate `--shape-mask` against every search round before any work starts
+/// (a trailing '0' is refused only for rounds that run the left-most filter;
+/// `native_search_setup` repeats the check for paths that skip this one).
+pub(crate) fn check_shape_mask_for_rounds(
+    config: &BlastpConfig,
+    rounds: &[crate::run::config::Round],
+) -> io::Result<()> {
+    if config.tuning.setup.shape_mask.is_empty() {
+        return Ok(());
+    }
+    let mut input = config.tuning.setup.clone();
+    input.contiguous_seed_mode = config.contiguous_seed_mode;
+    for round in rounds {
+        input.lin_stage1_target = round.linearize || config.tuning.setup.lin_stage1_target;
+        sensitivity::check_shape_mask_for_round(round.sensitivity, &input)
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn native_search_setup(
     config: &BlastpConfig,
     matrix: &ScoreMatrix,

@@ -703,6 +703,41 @@ pub fn soft_masking_algo_bytes(
     }
 }
 
+/// Whether stage 2 runs the left-most filter: upstream search/stage2.h:98
+/// `skip_left_most = minimizer_window || sketch_size || lin_stage1_query ||
+/// lin_stage1_target || lin_stage1_combo`, with the resolved (option or
+/// sensitivity-trait) minimizer window and sketch size.
+fn left_most_filter_active(minimizer_window: i32, sketch_size: i32, input: &SetupSearchInput) -> bool {
+    minimizer_window == 0
+        && sketch_size == 0
+        && !input.lin_stage1_query
+        && !input.lin_stage1_target
+        && !input.lin_stage1_combo
+}
+
+/// Refuse a `--shape-mask` ending in '0' for a search round that runs the
+/// left-most filter (see `check_shape_codes_for_left_most`). Cheap: resolves
+/// only the minimizer window and sketch size, so callers can validate every
+/// iterate round before any work starts.
+pub fn check_shape_mask_for_round(sens: Sensitivity, input: &SetupSearchInput) -> Result<(), String> {
+    if input.contiguous_seed_mode || input.shape_mask.is_empty() {
+        return Ok(());
+    }
+    let traits = get_traits(sens);
+    let minimizer_window = input
+        .minimizer_window
+        .filter(|&value| value != 0)
+        .unwrap_or(traits.minimizer_window);
+    let sketch_size = input
+        .sketch_size
+        .filter(|&value| value != 0)
+        .unwrap_or(traits.sketch_size);
+    if left_most_filter_active(minimizer_window, sketch_size, input) {
+        crate::basic::shape_config::check_shape_codes_for_left_most(&input.shape_mask, input.shapes)?;
+    }
+    Ok(())
+}
+
 /// Matches C++ `Search::setup_search(...)`.
 pub fn setup_search(
     sens: Sensitivity,
@@ -790,6 +825,11 @@ pub fn setup_search_with_io_owner(
     // stored long mask remains valid while subsequent seed encoding uses
     // Murphy-10.
     let shapes = ShapeConfig::from_codes_bytes(&shape_codes, input.shapes, &shape_reduction)?;
+    if !input.contiguous_seed_mode
+        && left_most_filter_active(minimizer_window, sketch_size, input)
+    {
+        crate::basic::shape_config::check_shape_codes_for_left_most(&shape_codes, input.shapes)?;
+    }
     let reduction = Reduction::default_reduction();
     if (input.lin_stage1_target || input.lin_stage1_query || input.lin_stage1_combo)
         && shapes[0].weight < 10
