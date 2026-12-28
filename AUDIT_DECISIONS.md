@@ -1497,6 +1497,10 @@ the two upstream builds agree on all of them.
   repeat copy). The port matches the reference binaries. Only the four
   chaining sorts above use it; other `std::sort` call sites keep their
   Rust sorts unless a finding shows their tie order reaches the output.
+  *Superseded for new sites in round 23* (owner policy: unportable
+  library behavior is not recreated, prefer idiomatic Rust; see Round 23
+  TO-1..TO-3). The existing `libcxx_sort` users are left for a separate
+  pass.
 - **BP-1/BP-2 follow upstream.** Neither is an upstream bug in the owner's
   sense: BP-1 is a tie order, and in BP-2 upstream's qlen 0 only changes
   which targets share a 3-frame batch. The batch-wide band does make
@@ -3372,3 +3376,84 @@ against the upstream build; `broad.sh` and `fzre.py` for verification).
   exit 0. Only `run2/c0366` (CF-1) changed, and it now equals upstream. The
   31 cases that still differ are the triaged classes (ARM-ONLY OF2-4,
   PAM250, reassign, CF-2).
+
+## Round 23 (2026-12-28)
+
+Findings in `findings23/tie-order.md` (TO-1..TO-3) and
+`findings23/daa-fuzz.md` (DF-1, DF-2). Scripts in `work/fix33` (`diff.sh`
+for the ref/new byte diff, `gr.sh` for the TO-1 tie case, `df2.sh` for the
+upstream DF-1/DF-2 checks).
+
+### Round 23
+- **Owner policy (new): unportable C++ library behavior is not
+  recreated.** "If original language libs have unportable behavior, we
+  should not go out on a limb to recreate it. Favour idiomatic Rust." Where
+  upstream's result depends on unspecified standard-library behavior (the
+  `std::sort` order of equivalent elements, `unordered_set` iteration
+  order), the port uses deterministic, idiomatic Rust (stable sorts with
+  upstream's comparator, sorted or insertion order). It does not emulate
+  libstdc++ or libc++. Differences from upstream in such tie cases are
+  accepted, not bugs on either side. This replaces the round-10/22
+  "libc++ tie order is replayed" rule for the sites below. The existing
+  `util::algo::libcxx_sort` users (chaining, `seed_iterator` sketch kmers)
+  are unchanged for now; a separate pass handles them.
+- **TO-1 (accepted difference): global ranking `target_score` tie order.**
+  Upstream `global_ranking/table.cpp:98` calls `std::sort` with
+  `SeedHit::operator<` (diag, j). In blastx, seed hits of different frames
+  can share (diag, j). Only the first of them is extended, so the tie order
+  picks the frame (and context) of the ranking-table entry, and with `-g N`
+  it can pick which targets survive. The port used a libstdc++ replay
+  (`util::algo::source_sort`). It now uses a stable `sort_by(SeedHit::cmp)`:
+  ties keep the `load_hits` order (subject position, query context, query
+  offset), so the lowest frame comes first. Upstream (libc++) picks
+  something else, and neither order is more correct. On
+  `work/tie-order/gr1` (`blastx --masking 0 --seed-cut -1
+  --comp-based-stats 0 -p 1`) all three binaries differ. With `-g 10`, the
+  new port reports frame 1 for all 4 targets (t3 50.4, t2 48.9, t1 47.0, t0
+  46.2), upstream reports frames 2/2/2/1 (t3 55.5, t2 53.1, t0 47.0, t1
+  47.0), and the previous port reported 2/3/3/3. With `-g 1`, the new port
+  and upstream both keep t3, but in different frames (port 50.4, upstream
+  55.5); the previous port kept t2. Without `-g`, and on blastp (a single
+  context, where tied hits are identical), the output does not change.
+  Pinned by `test_target_score_cross_frame_tie_keeps_input_order`.
+- **TO-2 (accepted difference): global ranking `merge_hits` tie order.**
+  Upstream `table.cpp:136-138` sorts with `Hit::CmpOidScore` and keeps the
+  first entry of each oid (`unique_copy`). Equal (oid, score) entries with
+  different contexts are again resolved by library tie order. The port
+  now uses a stable `sort_by(Hit::cmp_oid_score)`, which keeps the
+  current shape's new hit ahead of the table entry.
+- **TO-3 (accepted difference): MCL component member order and
+  equal-size component order.** Upstream `get_indices()` copies each
+  component out of an `unordered_set<int64_t>`, and `MCL::run` sorts the
+  components by size with `std::sort` (`contrib/mcl/mcl.cpp:368-377`).
+  The port modelled the GNU libstdc++ hashtable and introsort. It now
+  lists members in ascending vertex order and keeps equal-size components
+  in first-member order (stable sort by size, descending). The checkpoint
+  block header (first member) follows the same order. This could not be
+  compared with upstream: the reference binary is built without
+  `WITH_MCL`. `util::algo::source_sort` has no callers left and is
+  removed.
+- **DF-1 (Medium, fixed): SAM `ZI:i:` divided by zero.** A DAA record with
+  an empty transcript (length 0) panicked in `view -f 101`
+  (`src/output/sam.rs`). It now prints 0, as upstream arm64 does; upstream
+  x86_64 raises SIGFPE (UPSTREAM_BUGS.md, round 23). A sweep of the output
+  code found no other unguarded integer division (the `-f 0` percentages
+  were already guarded). Pinned by
+  `test_print_match_context_empty_transcript_zi_is_zero`. Verified on
+  `work/daa-fuzz/repro/empty_tx.daa`: apart from the `@PG` command line,
+  the output is byte-identical to upstream arm64.
+- **DF-2 (documentation only):** the OD-3 entry in UPSTREAM_BUGS.md now
+  also covers upstream `--iterate -f 100` exiting 0 with wrong DAA
+  scores/coordinates, and SIGSEGV with `--taxon-k`. Re-verified with
+  `work/fix33/df2.sh`. The port's `view` equals its tabular output.
+
+### Verification
+- `work/fix33/diff.sh`: the round-22 binary and the new binary give
+  byte-identical output in all 38 runs: blastp default/`--sensitive`/
+  `-g 10`/`-g 3 --very-sensitive`/`-k 3 --ext full`/`--iterate` on 689
+  proteins; blastx default/`-g 10`/`-g 2 --sensitive`/`-g 20
+  --more-sensitive`/`-g 5 --comp-based-stats 0 --masking 0`/`-F 15`/
+  `--iterate` on 132 reads; cluster (default and `--approx-id 40
+  --member-cover 50`), linclust (default and `--approx-id 50`), deepclust
+  and realign. Each at `-p 1` and `-p 2`. Only the constructed
+  cross-frame tie case (TO-1, `gr.sh`) differs.

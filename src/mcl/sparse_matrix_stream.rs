@@ -237,9 +237,10 @@ impl SparseMatrixStream {
             return Ok(());
         }
         // Source dump() calls get_indices() before splitting its ordered edge
-        // set. Component IDs follow first physical members, while each block's
-        // header is the first GNU unordered member, not the smallest OID or the
-        // union-find representative. The later MCL work-size sort is separate.
+        // set. Component IDs follow first physical members, and each block's
+        // header is the component's first listed member (ascending order; the
+        // source's unordered-set order is library-specific, round 23 TO-3).
+        // The later MCL work-size sort is separate.
         let mut by_root: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for oid in 0..self.parents.len() {
             let root = self.root(oid);

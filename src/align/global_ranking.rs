@@ -63,11 +63,13 @@ pub fn target_score(
         return (score, context);
     }
 
-    // Source global_ranking/table.cpp::target_score uses std::sort with
-    // SeedHit's (diag,j) comparator. Equal keys can have different frames;
-    // the next loop deliberately suppresses same-diagonal hits across them.
-    // Preserve the pinned GNU tie permutation instead of Rust stable order.
-    crate::util::algo::source_sort::sort_by(hits, SeedHit::cmp);
+    // Source global_ranking/table.cpp:98 `std::sort(begin, end)` with
+    // SeedHit::operator< (diag, j). In blastx, equal keys can have different
+    // frames and the loop below extends only the first of them. The C++ tie
+    // order is library-specific; this uses a stable sort, so ties keep the
+    // load_hits order (subject j, context, i). Accepted difference: round 23
+    // TO-1 in AUDIT_DECISIONS.md.
+    hits.sort_by(SeedHit::cmp);
     let first = hits[0];
     let mut d = xdrop_ungapped(
         &query_seq[first.frame as usize],
@@ -117,9 +119,11 @@ pub fn merge_hits(
     let count = used_end - table_begin;
     hits.extend_from_slice(&ranking_table[table_begin..used_end]);
     // Equal OID/score entries may retain different winning contexts from
-    // the current shape and the previous table. Source unique_copy keeps
-    // whichever the pinned std::sort permutation puts first.
-    crate::util::algo::source_sort::sort_by(hits, Hit::cmp_oid_score);
+    // the current shape and the previous table; source unique_copy keeps
+    // whichever its std::sort (Hit::CmpOidScore, table.cpp:136) puts first,
+    // which is library-specific. The stable sort keeps the new hits ahead of
+    // the table entries (round 23 TO-2, AUDIT_DECISIONS.md).
+    hits.sort_by(Hit::cmp_oid_score);
     merged.clear();
     for hit in hits.iter() {
         if merged.last().is_none_or(|last| last.oid != hit.oid) {
@@ -502,6 +506,37 @@ mod tests {
         assert_eq!(context, 0);
         assert!(score > 20);
         assert!(hits[0].diag() <= hits[1].diag());
+    }
+
+    /// Round 23 TO-1: hits of different frames with the same (diag, j) are
+    /// tied under SeedHit's comparator and only the first is extended. The
+    /// port's stable sort keeps the load_hits order for them, also when the
+    /// list is long enough for introsort partitioning.
+    #[test]
+    fn test_target_score_cross_frame_tie_keeps_input_order() {
+        let score_matrix = sm();
+        let target: Vec<Letter> = (0..40).map(|x| (x % 20) as Letter).collect();
+        let mut weaker = target.clone();
+        for x in weaker.iter_mut().step_by(4) {
+            *x = (*x + 7) % 20;
+        }
+        let poor: Vec<Letter> = vec![4; 40];
+        let query_seq = [weaker.as_slice(), target.as_slice(), poor.as_slice()];
+        let padding = || {
+            (0..30).map(|k| SeedHit::new((k * 7) % 31, (k * 13) % 37, 0, 2))
+        };
+        let run = |first: u32, second: u32| {
+            let mut hits: Vec<SeedHit> = padding().take(15).collect();
+            hits.push(SeedHit::new(10, 10, 0, first));
+            hits.push(SeedHit::new(10, 10, 0, second));
+            hits.extend(padding().skip(15));
+            target_score(&mut hits, &query_seq, &target, false, 20, &score_matrix)
+        };
+        let (strong_score, strong_context) = run(1, 0);
+        let (weak_score, weak_context) = run(0, 1);
+        assert_eq!(strong_context, 1);
+        assert_eq!(weak_context, 0);
+        assert!(strong_score > weak_score);
     }
 
     #[test]

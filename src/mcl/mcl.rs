@@ -568,7 +568,7 @@ impl Mcl {
     }
 
     /// Process a single component already remapped by Source get_indices().
-    /// Applying unordered-set member ordering again would change its matrix.
+    /// Its member order is already final and is not re-derived.
     pub(crate) fn run_component_with_threads(
         &mut self,
         sequence_ids: &[String],

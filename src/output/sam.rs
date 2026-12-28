@@ -194,7 +194,12 @@ pub fn print_match_context_bytes<W: Write, T: AsRef<[u8]>>(
         r.subject_len,
         r.score(),
         format_evalue(r.evalue()),
-        r.identities().wrapping_mul(100) / r.length(),
+        // Upstream sam_format.cpp:133 divides unguarded (SIGFPE on x86_64,
+        // 0 on arm64) for a DAA record with an empty transcript (round 23 DF-1).
+        r.identities()
+            .wrapping_mul(100)
+            .checked_div(r.length())
+            .unwrap_or(0),
         frame.signed_frame(),
         r.oriented_query_range().begin + 1,
         print_md(r),
@@ -407,6 +412,43 @@ mod tests {
                 score_matrix.bitscore(80.0) as u32
             )
         );
+    }
+
+    /// Round 23 DF-1: a DAA record whose transcript is only the terminator
+    /// has length 0; `ZI:i:` prints 0 (upstream arm64) instead of dividing
+    /// by zero.
+    #[test]
+    fn test_print_match_context_empty_transcript_zi_is_zero() {
+        use crate::util::interval::Interval;
+
+        let score_matrix = ScoreMatrix::new("blosum62", 11, 1, -1, 1, 1000).unwrap();
+        let mut hsp = Hsp::new();
+        hsp.score = 80;
+        hsp.evalue = 1e-12;
+        hsp.query_range = Interval::new(1, 1);
+        hsp.query_source_range = Interval::new(1, 1);
+        hsp.subject_range = Interval::new(20, 20);
+        let ctx = HspContext::new(
+            hsp,
+            0,
+            0,
+            vec![vec![0, 1, 2, 3, 4, 5]],
+            6,
+            "query",
+            0,
+            200,
+            "target",
+            0,
+            0,
+            Vec::new(),
+            0.0,
+            0.0,
+        );
+        let mut buf = Vec::new();
+        print_match_context(&mut buf, &ctx, &score_matrix, false, false, false).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("\tNM:i:0\t"), "{output}");
+        assert!(output.contains("\tZI:i:0\t"), "{output}");
     }
 
     #[test]
