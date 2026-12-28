@@ -2796,6 +2796,12 @@ handled separately). Scripts in `work/fix26`.
     port strips the annotation bits, as `Shape::set_seed` does with
     `SEQ_MASK`. Not added to UPSTREAM_BUGS.md, because the effect was not
     verified.
+  - Round 21 correction: the `reduce_seq` hypothesis is wrong (with
+    `SEQ_MASK` defined, `Sequence::operator[]` already applies
+    `letter_mask`). The cause is the arm64 NEON ungapped kernel, which
+    scores `SEED_MASK`-flagged target letters 0 in self-searches; upstream
+    x86 gives the port's 240 clusters byte for byte (UPSTREAM_BUGS round
+    21, OF2-4).
 
 ### Verification
 - See the per-item checks above.
@@ -3217,3 +3223,88 @@ Findings in `findings20/round19-review.md` (R20-RV-1),
 - Tests: `tests/native_round20_cli.rs` (one per finding), unit tests in
   `score_matrix.rs` (`test_cutoff_tables`) and `cluster_database.rs`
   (`stream_input_classifier`).
+
+## Round 21 (2026-12-28)
+
+Findings in `findings21/option-fuzz2.md` (OF2-1..OF2-4) and
+`findings21/x86-parity2.md`. Scripts in `work/fix31` (`m1.sh`, `t3b.sh`,
+`t4.sh`, `t7.sh`, `tst/tan.sh`, `perf/one.sh`, `bd/bd.sh`).
+
+### Round 21
+- **OF2-1 (High): realign/recluster/reassign on a .dmnd kept the 0x80 SEG
+  soft-mask bit** that `makedb` stores, so the statistics kernel never
+  counted masked residues as identities (`s3.dmnd`: 1003/91/91.7 instead of
+  1017/77/93.0). `cluster_database::Source::read`/`read_owned`,
+  `cluster_cmd::visit_input_records_owned` and the random-seqs loader in
+  `extra.rs` now call `masking::remove_bit_mask` after reading a .dmnd
+  record, as upstream `sequence_file.cpp:266-267` does on every DMND load.
+  The other .dmnd readers already stripped it (blastp/blastx via the block
+  loader) or keep it as upstream does: the external cluster reader
+  (`cluster/external/reader.rs`, upstream `read_seq` keeps the bit as well,
+  and its FASTA sub-databases drop it). realign on `.dmnd` now equals realign
+  on `.faa` and upstream (`m1.sh`). recluster/reassign still differ from
+  upstream for the known `Block::ids` reason (upstream output empty).
+- **OF2-2: realign row order with 32-bit traceback targets.** Upstream bins
+  2/5 run `swipe_threads<int32_t>`, whose `ScoreTraits<int32_t>::CHANNELS`
+  is 1: targets are aligned one at a time, in input order, and the task
+  ranges advance by one target. `full_matrix_output_order` now uses one
+  lane for score bin 2 and `swipe_threads_with_config` cuts bin-2 task
+  ranges per target. The port's wider 32-bit kernels and the `PARALLEL`
+  fetch width are unchanged (performance; they do not change the order).
+- **OF2-3: soft tantan (`--tantan-minMaskProb 0.01`) results depended on
+  `-c` differently from upstream.** Root cause in the port: the compact
+  (blastp) path extended the `SEED_MASK` bits left of every soft-masked span
+  by the longest shape's length from the first shape on. Upstream
+  `enum_seeds` calls `remove_soft_masking(l, mask_seeds)` with `l` = the
+  length of the shapes of that enumeration call, i.e. the current shape
+  (stage 0 enumerates `sid..sid+1`), and the bits accumulate over shapes.
+  The port now adds the bits shape by shape (`seed_mask_template_len`); the
+  translated path passes `shape.length` instead of the maximum. The
+  repro (`tests/data/round21/tanq.faa`/`tant.faa`) and the `ql`/`tl` case
+  now match upstream for `-c 1/2/4`, `--shapes 2` and `--sensitive`.
+  - The remaining chunk dependence is upstream's: the left-most filter does
+    not know about target soft masking (UPSTREAM_BUGS round 21). Decision:
+    match upstream, not make the port chunk-independent. `-c 4` is the
+    default, so a mask-aware filter would change ordinary blastp (motif
+    soft masking) and cluster (tantan) results on valid input; the port's
+    earlier chunk independence on this repro was a side effect of the wrong
+    extension length, not a filter fix.
+  - blastx `--tantan-minMaskProb 0.01` on `reads2.fna`: one residue of
+    read16 masked differently from upstream arm64; the port equals upstream
+    x86 byte for byte at `-c 1` and `-c 4` (arm64 floating-point
+    contraction in tantan). Not changed.
+- **OF2-4: cluster/deepclust representative differs from upstream arm64.**
+  Cause: upstream's NEON ungapped kernel scores `SEED_MASK`-flagged target
+  letters 0 in self-searches (UPSTREAM_BUGS round 21). The port equals
+  upstream x86 on the repro (`f2.faa`), on the round-17 B/J/Z set (240
+  clusters, byte-identical for three step settings) and on `db2a.faa` with
+  `--tantan-minMaskProb 0.01`. Decision: keep the port (x86 upstream
+  behaviour, arch-independent); no code change. Pinned by
+  `self_cluster_ungapped_filter_masks_target_letters`.
+- **`blastp --iterate -k 5` one-row difference (run23 #653):** upstream
+  prints `ACC013.1` (and `ACC033.1` in another run) with the sequence of
+  `ACC037.1`, which is the subject the port reports and the only one that
+  aligns (`--more-sensitive` alone, upstream and port: `ACC037.1`). This is
+  the documented `--iterate` wrong-subject bug; no change.
+- **`blastp -f 104 --iterate`:** upstream "Sequence set index out of
+  bounds" verified and added to UPSTREAM_BUGS.md; the port writes the JSON.
+- **e2 `--ultra-sensitive --max-hsps 0` at `-p 2`:** not a parallelism
+  gap. Upstream's user time is twice its real time, but its wall clock per
+  query equals the port's on arm64 (q12_0 36.2 vs 37.5 s, qmid 5.4 vs 6.2
+  s; all other queries 54.7 vs 56.4 s), i.e. the second thread mostly
+  waits; on x86 (Rosetta) qmid is 10.2 vs 9.8 s. Each of these runs is one
+  query against few long targets, which neither program splits. The
+  remaining x86 difference comes from q12_0, where the port computes the
+  extra valid HSPs upstream's `alt_hsp` bug drops (81 vs 63 rows). No
+  change.
+
+### Verification
+- `bd/bd.sh` (37 cases x `-p 1/2`: blastp all sensitivities, `-c 1`,
+  `--swipe`, `--ext full`, `--max-hsps 0`, soft tantan, `--iterate`; blastx
+  default/sensitive/more-sensitive/`-F 15`; cluster/deepclust/linclust incl.
+  cluster steps and `.dmnd` input; realign `.faa`/`.dmnd`; recluster;
+  reassign) against the round-20 binary: only `realign` on `db2.dmnd`
+  (OF2-1, identities of 3 rows) and `realign ... positive score nident` on
+  `db2.faa` (OF2-2, row order only, sorted equal) differ.
+- Tests: `tests/native_round21_cli.rs` (one per finding) with fixtures in
+  `tests/data/round21`.

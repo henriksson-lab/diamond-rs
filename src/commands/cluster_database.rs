@@ -165,9 +165,11 @@ impl Source {
                 if *cursor == db.sequence_count() {
                     return Ok(None);
                 }
-                let record = db
+                let mut record = db
                     .record_bytes_io(*cursor)
                     .map_err(|error| error.to_string())?;
+                // Source SequenceFile::load_seqs: `remove_bit_mask` for DMND.
+                crate::masking::remove_bit_mask(&mut record.0);
                 *cursor += 1;
                 Ok(Some(record))
             }
@@ -200,7 +202,12 @@ impl Source {
             if *cursor == db.sequence_count() {
                 return Ok(None);
             }
-            let record = errors.capture(db.record_bytes_io(*cursor))?;
+            let mut record = errors.capture(db.record_bytes_io(*cursor))?;
+            // Source SequenceFile::load_seqs (sequence_file.cpp:266) removes
+            // the stored SEG soft-mask bit of every DMND record; sub_db's
+            // FASTA writer drops it as well. Without this the stat kernel
+            // compares 0x80-tagged letters and undercounts identities.
+            crate::masking::remove_bit_mask(&mut record.0);
             *cursor += 1;
             Ok(Some(record))
         } else if let Self::Fasta(db) = self {

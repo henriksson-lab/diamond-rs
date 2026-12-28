@@ -1329,15 +1329,17 @@ fn full_matrix_output_order(
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let avx2 = false;
     let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
+    // Source bins 2/5 run `swipe_threads<int32_t>`, whose ScoreTraits has
+    // CHANNELS = 1 (dp/score_vector.h): one target at a time, input order.
     let channels = if avx2 {
-        [32, 16, 8][score_bin]
+        [32, 16, 1][score_bin]
     } else if cfg!(any(
         target_arch = "x86",
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "arm"
     )) {
-        [16, 8, 4][score_bin]
+        [16, 8, 1][score_bin]
     } else {
         1
     };
@@ -2806,8 +2808,12 @@ pub fn swipe_threads_with_config(
     let mut task_begin = 0usize;
     let mut task_cells = 0i64;
     let mut i = 0usize;
+    // Source task ranges advance by `ScoreTraits<Sv>::CHANNELS`, which is 1
+    // for the int32_t bins 2/5 (the port's wider 32-bit kernels are an
+    // implementation detail and must not move task boundaries).
+    let task_channels = if bin % SCORE_BINS == 2 { 1 } else { channels };
     while i < begin.len() {
-        let end = (i + channels).min(begin.len());
+        let end = (i + task_channels).min(begin.len());
         task_cells = task_cells.saturating_add(
             begin[i..end]
                 .iter()

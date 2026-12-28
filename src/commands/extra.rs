@@ -202,7 +202,10 @@ mod enabled {
                 .try_reserve(count)
                 .map_err(|error| error.to_string())?;
             for oid in 0..count {
-                let (sequence, id) = self.errors.capture(database.record_bytes_io(oid as u64))?;
+                let (mut sequence, id) =
+                    self.errors.capture(database.record_bytes_io(oid as u64))?;
+                // Source DatabaseFile::load_seqs removes the SEG mask bit.
+                crate::masking::remove_bit_mask(&mut sequence);
                 records.push(ByteFastaRecord {
                     id,
                     sequence,

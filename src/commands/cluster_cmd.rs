@@ -382,7 +382,9 @@ where
             ),
         )?;
         for oid in 0..file.sequence_count() {
-            let (sequence, id) = errors.capture(file.record_bytes_io(oid))?;
+            let (mut sequence, id) = errors.capture(file.record_bytes_io(oid))?;
+            // Source SequenceFile::load_seqs removes the DMND SEG mask bit.
+            crate::masking::remove_bit_mask(&mut sequence);
             visit(
                 usize::try_from(oid).map_err(|_| "Input OID exceeds address space")?,
                 FastaRecord {

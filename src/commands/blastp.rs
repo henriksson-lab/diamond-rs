@@ -5253,7 +5253,13 @@ fn run_impl(
         } else {
             &query_motif_saves
         };
-        if translated_query_block.is_none() {
+        // Source `enum_seeds` calls `remove_soft_masking(l, mask_seeds)` with
+        // `l` = the length of the shapes enumerated in that call, i.e. only
+        // the current shape (stage0 enumerates `sid..sid + 1`). The SEED_MASK
+        // extension left of each masked span therefore grows shape by shape
+        // (the bits accumulate) instead of starting at the longest shape.
+        let mut seed_mask_template_len = shapes.first().map_or(0, |shape| shape.length);
+        let add_query_seed_mask_bits = |stage2_query_set: &mut SequenceSet, template_len: i32| {
             for (query_id, saved) in query_motif_saves_for_restore.iter().enumerate() {
                 crate::masking::motifs::restore_motifs(
                     stage2_query_set.get_mut(query_id),
@@ -5262,8 +5268,11 @@ fn run_impl(
                 );
             }
             if let Some(table) = configured_query_table.as_ref() {
-                table.remove(&mut stage2_query_set, template_len, true);
+                table.remove(stage2_query_set, template_len, true);
             }
+        };
+        if translated_query_block.is_none() {
+            add_query_seed_mask_bits(&mut stage2_query_set, seed_mask_template_len);
         }
         // Hamming fingerprints in upstream are loaded after motif masking has
         // been removed, directly from the original contiguous sequences. Use the
@@ -5420,6 +5429,10 @@ fn run_impl(
         let _ = histogram_query_seqs;
         drop(translated_histogram_query_seqs);
         for (shape_id, shape) in shapes.iter().enumerate() {
+            if translated_query_block.is_none() && shape.length > seed_mask_template_len {
+                seed_mask_template_len = shape.length;
+                add_query_seed_mask_bits(&mut stage2_query_set, seed_mask_template_len);
+            }
             let previous_left_most_matcher = current_left_most_matcher.clone();
             current_left_most_matcher.add_pattern(shape.mask);
             let left_most_context = LeftMostContext {
@@ -5707,14 +5720,16 @@ fn run_impl(
                 let _ = shape_query_seqs;
                 drop(translated_query_seqs);
                 if translated_query_block.is_some() {
+                    // Per-shape template length; earlier shapes' bits stay
+                    // set outside the spans (`apply` only refills them).
                     if let Some(table) = configured_query_table.as_ref() {
-                        table.remove(&mut stage2_query_set, template_len, true);
+                        table.remove(&mut stage2_query_set, shape.length, true);
                     }
                     for (query_id, saved) in query_motif_saves.iter().enumerate() {
                         crate::masking::motifs::restore_motifs(
                             stage2_query_set.get_mut(query_id),
                             saved,
-                            template_len,
+                            shape.length,
                         );
                     }
                 }
