@@ -51,6 +51,10 @@ pub(super) struct PreparedNative {
     pub(super) command: Option<NativeCommand>,
     pub(super) config: MainConfig,
     pub(super) threads: Option<usize>,
+    /// Cluster workflows only: `--db` was not given (upstream's
+    /// `config.database.require()` checks presence; `-d ""` and `-d -` read
+    /// standard input).
+    pub(super) database_missing: bool,
     pub(super) _startup: std::sync::Arc<crate::commands::source_config::Startup>,
 }
 pub(super) enum Preparation {
@@ -166,10 +170,12 @@ pub(super) fn ready_os(
             | RunCommand::ClusterReassign
     )
     .then_some(startup.config.threads.max(0) as usize);
+    let database_missing = cluster && !options.has("db");
     Ok(Preparation::Ready(PreparedNative {
         command: Some(command),
         config,
         threads,
+        database_missing,
         _startup: startup,
     }))
 }
@@ -500,6 +506,13 @@ impl RunBackend for NativeBackend {
         }
         if algorithm != b"cascaded" && !(cfg!(feature = "mcl") && algorithm == b"mcl") {
             return Err(RunError::Standard("Clustering algorithm not found.".into()));
+        }
+        // Upstream Cascaded::run starts with config.database.require(): a
+        // missing --db fails before the output file is opened or stdin is
+        // read (an explicit `-d -` or `-d ""` reads stdin, as upstream).
+        if algorithm == b"cascaded" && self.prepared.as_ref().is_some_and(|p| p.database_missing)
+        {
+            return Err(RunError::Standard("Missing parameter: --db/-d".into()));
         }
         self.perform_unit(&[
             RunCommand::Cluster,

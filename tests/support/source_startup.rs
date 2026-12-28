@@ -46,6 +46,12 @@ pub fn age_warning_stderr() -> Vec<u8> {
     };
     expected
         .extend_from_slice(source_console_text(std::str::from_utf8(WARNING).unwrap()).as_bytes());
+    // Upstream resets the colour on stdout (reset_color() defaults to cout),
+    // which puts an escape sequence into data written to stdout; the port
+    // resets it on stderr, where the colour was set (UPSTREAM_BUGS.md).
+    if !cfg!(windows) {
+        expected.extend_from_slice(b"\x1b[0;39m");
+    }
     expected
 }
 
@@ -73,18 +79,17 @@ pub fn assert_age_warning(output: &std::process::Output) {
     }
 }
 
+/// Upstream writes the colour reset to stdout; the port writes it to stderr
+/// (see `age_warning_stderr`), so stdout carries no startup bytes.
 fn stdout_reset() -> &'static [u8] {
-    if age_warning() && !cfg!(windows) {
-        b"\x1b[0;39m"
-    } else {
-        b""
-    }
+    b""
 }
 
 pub fn stdout_body(output: &std::process::Output) -> &[u8] {
     assert_age_warning(output);
-    // reset_color() defaults to stdout even though set_color(YELLOW,true)
-    // and the warning go to stderr. Windows changes console attributes only.
+    // Upstream's reset_color() defaults to stdout even though
+    // set_color(YELLOW,true) and the warning go to stderr; the port resets on
+    // stderr. Windows changes console attributes only.
     let prefix = stdout_reset();
     output
         .stdout

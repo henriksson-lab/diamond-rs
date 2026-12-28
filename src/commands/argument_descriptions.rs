@@ -53,7 +53,7 @@ pub(super) fn option(name: &str) -> String {
         "evalue" => "maximum e-value to report alignments (default=0.001)",
         "motif-masking" => "softmask abundant motifs (0/1)",
         "approx-id" => "minimum approx. identity% to report an alignment/to cluster sequences",
-        "ext" => "Extension mode (banded-fast/banded-slow/full/global/none)",
+        "ext" => "Extension mode (banded-fast/banded-slow/full)",
         "max-target-seqs" => "maximum number of target sequences to report alignments for (default=25)",
         "top" => "report alignments within this percentage range of top alignment score (overrides --max-target-seqs)",
         "faster" => "enable faster mode",

@@ -766,3 +766,35 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 - Upstream location: `util/escape_sequences.h:53-56`: `escape(char c)` returns `seq_[(size_t)c]`. `char` is signed on macOS arm64 and on x86, so a byte >= 0x80 becomes an index near 2^64 and reads memory before the table; the table has only `UCHAR_MAX` (255) rows (`seq_[UCHAR_MAX][7]`, filled for `c < UCHAR_MAX`), so even an unsigned 0xFF is past the end. Every XML title goes through it (`output/xml_format.cpp:57/62/65/69/127/149`: BlastOutput_query-def, Iteration_query-def, Hit_id, Hit_def), in search, blocked search and `view`.
 - Reproduction (verified on upstream arm64, round 11): query title `q1 café \xff end` (`work/output-parity/x8`), `diamond blastp -q q.faa -d r.faa -f 5`: upstream prints `q1 caf` followed by about 30 bytes of unrelated memory for each of the two UTF-8 bytes of `é` and an empty string for 0xFF; the result is not well-formed XML text.
 - The port escapes only `<`, `>`, `&`, `"`, `'` and copies every other byte (`q1 café \xff end`), which is valid XML for UTF-8 titles. Every `-f 5` comparison with non-ASCII titles therefore differs from upstream.
+
+## Additional upstream bugs found in audit round 12
+
+### DAA written to standard output is silently corrupt with `>>`, existing bytes, or `-v` (R12-RV-1)
+- Upstream location: `output/daa/daa_write.cpp:106/123/148/152` use `f.tell()` and `f.seek(sizeof(DAA_header1))` as absolute file offsets, and `basic/config.cpp:929` resets the colour of the release-age warning with `reset_color()`, whose stream defaults to `cout`.
+- Reproduction (verified on upstream arm64, round 12): `diamond blastp -q q.faa -d db.dmnd -f 100 --quiet >> empty_file` exits 0; the header patch is appended at the end and `view` says "Invalid DAA file. DIAMOND run has probably not completed successfully." `( printf 'PREFIX\n'; diamond blastp ... -f 100 ) > f` exits 0 with the patch 7 bytes too early ("Input file is not a DAA file."). `diamond blastp ... -f 100 -v > f` (or `--log`) exits 0 with `\e[0;39m` before the DAA magic.
+- The port refuses append mode and a stdout positioned after existing bytes before writing anything (clear error, exit 1).
+
+### The release-age warning resets the colour on stdout, inside the result data
+- Upstream location: `basic/config.cpp:924-930`: `set_color(Color::YELLOW, true)` and the warning go to stderr, then `reset_color()` writes `\e[0;39m` to `cout`.
+- Reproduction (verified on upstream arm64, round 12; the warning appears once the binary is more than 180 days old): `diamond blastp -q q.faa -d db.dmnd -f 6 -v > out.tsv`: `out.tsv` starts with the 7 bytes `1b 5b 30 3b 33 39 6d`. The same bytes end up in DAA output to stdout (entry above) and before `view` output on stdout.
+- The port writes the reset to stderr, after the warning it ends. Stdout carries only result data.
+
+### JSON output (`-f 104`): `inf` values and `--header` lines (R12-RV-3)
+- Upstream location: `output/blast_tab_format.cpp:614` prints normalized_bitscore with `%lf` (`inf`/`nan` for non-finite values); `blast_tab_format.cpp:764-786` writes the verbose or simple header before `[`.
+- Reproduction (verified on upstream arm64, round 12): `diamond view -a d.daa -f 104 qseqid normalized_bitscore` prints `"normalized_bitscore":inf` for every record (a DAA stores no self scores, so the value is bitscore/0). `diamond blastp ... -f 104 qseqid sseqid score --header simple` starts with `qseqid\tsseqid\tscore` before `[`. `json.load` fails on both.
+- The port writes `null` for a non-finite number in JSON and does not write header lines in JSON mode (tabular output keeps `inf` and the headers).
+
+### `--seqidlist`: entries naming a sequence that another entry already matched are reported missing (DB-2)
+- Upstream location: `data/blastdb/pin.cpp:134-147` (`acc_filter` returns at the first list entry that names the OID); `blastdb.cpp:375-404` then reports any entry left unmarked, iterating an `unordered_map`.
+- Reproduction (verified on upstream arm64, round 12): a list with `XP_000011` and `XP_000011.1` (unversioned and versioned forms of one accession) fails with "Accession not found in database: XP_000011.1. Use --skip-missing-seqids to ignore." The same happens with a gi and an accession of one defline, or two seq-ids of one defline. With several missing entries, the one reported depends on the hash order.
+- The port marks every entry that names one of the sequence's seq-ids, and reports the first missing entry in file order.
+
+### BLAST alias with TAXIDLIST hangs unless taxonomy output is requested (DB-3)
+- Upstream location: `data/blastdb/blastdb.cpp:67-85`: the constructor loops `do { load_parallel(...) } while (!done)` and never sees an empty block for this alias; each pass spawns new worker threads (`pin.cpp:112-113`).
+- Reproduction (verified on upstream arm64, round 12, `work/dbtools-parity/a/b2`): `tl.pal` = `TITLE x`, `DBLIST ncbi`, `TAXIDLIST tids.txt`. `timeout 15 diamond dbinfo -d b2/tl` and `timeout 20 diamond blastp -q q.faa -d b2/tl -f 6 qseqid sseqid` are killed by the timeout (rc 124, 100% CPU); `-f 6 qseqid sseqid staxids` finishes with 23 rows.
+- The port answers dbinfo and blastp at once (the same 23 rows as upstream's staxids run).
+
+### A `.dmnd` title containing a NUL byte crashes upstream
+- Upstream location: DMND titles are NUL-terminated. `makedb` never writes an interior NUL (`load_onepass` stores `id.c_str()`, so a FASTA title ends at a NUL), but the readers do not check: the title extent computed from the SeqInfo offsets disagrees with the NUL scan of `skip_id_data`, and the reader runs out of step.
+- Reproduction (verified on upstream arm64, round 12): a `.dmnd` built by the port before round 12 from `>A nul\0after` (`work/round11-review/mk/nul.B.dmnd`): `diamond blastp -q plain.faa -d nul.B.dmnd -f 6 qseqid score` exits with SIGSEGV (rc 139).
+- Since round 12 the port's `makedb` ends the title at the NUL, as upstream (byte-identical database). Reading such a malformed file, the port either works or fails with a clean error ("Invalid sequence letter in database file." from getseq).

@@ -530,21 +530,27 @@ impl DmndBuildWriter {
             self.pos_array
                 .push((self.current_pos, seq_bytes.len() as u32));
 
+            // DMND titles are NUL-terminated: a NUL inside a FASTA title ends
+            // it, as upstream's Block::push_back(id.c_str()) does (and as the
+            // port's query and FASTA-database loaders do). Writing the full
+            // bytes made a file whose title extent disagrees with the NUL
+            // scan (the port's own getseq rejected it; upstream crashed).
+            let id = crate::util::sequence::c_string_bytes(record.id.as_ref());
             self.writer.write_all(&[0xFF])?;
             self.writer.write_all(seq_bytes)?;
             self.writer.write_all(&[0xFF])?;
-            self.writer.write_all(record.id.as_ref())?;
+            self.writer.write_all(id)?;
             self.writer.write_all(&[0])?;
-            self.current_pos += seq_bytes.len() as u64 + record.id.as_ref().len() as u64 + 3;
+            self.current_pos += seq_bytes.len() as u64 + id.len() as u64 + 3;
             self.sequences += 1;
             self.letters += seq_bytes.len() as u64;
 
             self.hash = murmurhash3_x64_128(seq_bytes, &self.hash);
-            self.hash = murmurhash3_x64_128(record.id.as_ref(), &self.hash);
+            self.hash = murmurhash3_x64_128(id, &self.hash);
 
             if self.options.taxonmap.is_some() {
                 for accession in accession_from_title_bytes(
-                    record.id.as_ref(),
+                    id,
                     !self.options.no_parse_seqids,
                     &mut self.accession_stats,
                 ) {

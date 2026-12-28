@@ -1815,6 +1815,10 @@ pub fn print_tabular_header_bytes(
     invocation: &[u8],
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    // JSON (-f 104) has no comment syntax: upstream writes the header lines
+    // before '[', which makes the document invalid (UPSTREAM_BUGS.md). The
+    // header is a tabular feature, so JSON output skips it.
+    let header = if is_json { Header::None } else { header };
     match header {
         Header::Verbose => {
             out.extend_from_slice(b"# DIAMOND v");
@@ -2940,6 +2944,11 @@ pub fn write_tabular_context_row_json_bytes<W: Write, T: AsRef<[u8]>>(
         if is_string {
             writer.write_all(&json_escape_bytes(&cell))?;
             write!(writer, "\"")?;
+        } else if matches!(cell.as_slice(), b"inf" | b"-inf" | b"nan" | b"-nan") {
+            // JSON has no non-finite numbers; upstream writes the raw `inf`
+            // (e.g. normalized_bitscore of every DAA record, which stores no
+            // self scores). Tabular output keeps `inf`.
+            writer.write_all(b"null")?;
         } else {
             writer.write_all(&cell)?;
         }
@@ -4014,10 +4023,17 @@ mod tests {
             "["
         );
         let verbose =
-            print_tabular_header(&fields, Header::Verbose, true, "2.x", "diamond blastp").unwrap();
+            print_tabular_header(&fields, Header::Verbose, false, "2.x", "diamond blastp").unwrap();
         assert!(verbose.starts_with("# DIAMOND v2.x. http://github.com/bbuchfink/diamond\n"));
         assert!(verbose.contains("# Invocation: diamond blastp\n"));
-        assert!(verbose.contains("# Fields: Query Seq - id, Bit score\n["));
+        assert!(verbose.ends_with("# Fields: Query Seq - id, Bit score\n"));
+        // JSON output skips the header lines (they would make it invalid).
+        for header in [Header::Verbose, Header::Simple] {
+            assert_eq!(
+                print_tabular_header(&fields, header, true, "2.x", "diamond blastp").unwrap(),
+                "["
+            );
+        }
     }
 
     #[test]

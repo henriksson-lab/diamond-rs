@@ -10,7 +10,17 @@
 /// last one (`\t}` + commas + `\n]`).
 #[allow(dead_code)]
 pub fn upstream_json_to_port(bytes: &[u8]) -> Vec<u8> {
-    upstream_json_values_to_port(&upstream_json_commas_to_port(bytes))
+    upstream_json_values_to_port(&upstream_json_commas_to_port(strip_upstream_json_header(bytes)))
+}
+
+/// Upstream writes `--header` lines before the JSON `[`; the port writes no
+/// header in JSON mode (round 12, R12-RV-3). Drops everything before the
+/// first line that starts with `[`.
+fn strip_upstream_json_header(bytes: &[u8]) -> &[u8] {
+    let start = (0..bytes.len())
+        .find(|&i| bytes[i] == b'[' && (i == 0 || bytes[i - 1] == b'\n'))
+        .unwrap_or(0);
+    &bytes[start..]
 }
 
 fn upstream_json_commas_to_port(bytes: &[u8]) -> Vec<u8> {

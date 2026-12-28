@@ -1694,45 +1694,88 @@ impl IoErrorOwner {
 }
 
 /// DAA output without `-o` goes to standard output, as upstream. The DAA
-/// writer seeks back to patch the header, so standard output must be a
-/// regular (seekable) file. Upstream fails on a pipe only at the end, after
-/// writing most of the file ("Illegal seek" / "Error calling ftell."); the port
-/// checks before anything is written.
+/// writer seeks back to absolute offsets to patch the header, so standard
+/// output must be seekable, start at offset 0 and not be in append mode.
+/// Upstream fails on a pipe only at the end, after writing most of the file
+/// ("Illegal seek" / "Error calling ftell."), and silently writes a corrupt
+/// file with `>>` or when stdout already holds bytes (UPSTREAM_BUGS.md); the
+/// port checks before anything is written. Seekability is probed (`lseek`),
+/// so `> /dev/null` works as upstream; terminals are refused.
 pub fn require_seekable_stdout_for_daa() -> std::io::Result<()> {
-    if stdout_is_regular_file() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(
+    match stdout_daa_state() {
+        StdoutDaaState::Ok => Ok(()),
+        StdoutDaaState::NotSeekable => Err(std::io::Error::other(
             "DAA output to standard output requires it to be redirected to a regular file (it is not seekable). Use -o/--out to name the output file.",
-        ))
+        )),
+        StdoutDaaState::Append => Err(std::io::Error::other(
+            "DAA output to standard output cannot be appended to a file (>>): the DAA header is written at the start of the file. Use > or -o/--out to name the output file.",
+        )),
+        StdoutDaaState::Offset => Err(std::io::Error::other(
+            "DAA output to standard output requires the output to start at the beginning of the file, but standard output is positioned after existing data. Use -o/--out to name the output file.",
+        )),
     }
 }
 
-fn stdout_is_regular_file() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum StdoutDaaState {
+    Ok,
+    NotSeekable,
+    Append,
+    Offset,
+}
+
+fn stdout_daa_state() -> StdoutDaaState {
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() {
+        // macOS lets lseek succeed on a tty.
+        return StdoutDaaState::NotSeekable;
+    }
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
         let stdout = std::io::stdout();
-        let Ok(fd) = stdout.as_fd().try_clone_to_owned() else {
-            return false;
+        let fd = stdout.as_fd();
+        let Ok(flags) = rustix::fs::fcntl_getfl(fd) else {
+            return StdoutDaaState::NotSeekable;
         };
-        std::fs::File::from(fd)
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file())
+        match rustix::fs::seek(fd, rustix::fs::SeekFrom::Current(0)) {
+            Err(_) => StdoutDaaState::NotSeekable,
+            Ok(_) if flags.contains(rustix::fs::OFlags::APPEND) => StdoutDaaState::Append,
+            Ok(0) => StdoutDaaState::Ok,
+            Ok(_) => StdoutDaaState::Offset,
+        }
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsHandle;
+        use std::io::Seek;
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileType, FILE_TYPE_CHAR, FILE_TYPE_DISK,
+        };
         let stdout = std::io::stdout();
         let Ok(handle) = stdout.as_handle().try_clone_to_owned() else {
-            return false;
+            return StdoutDaaState::NotSeekable;
         };
-        std::fs::File::from(handle)
-            .metadata()
-            .is_ok_and(|metadata| metadata.is_file())
+        // SAFETY: the handle is owned and valid for the duration of the call.
+        let kind = unsafe { GetFileType(handle.as_raw_handle() as _) };
+        if kind == FILE_TYPE_CHAR {
+            // A character device that is not a console (refused above): NUL.
+            return StdoutDaaState::Ok;
+        }
+        if kind != FILE_TYPE_DISK {
+            return StdoutDaaState::NotSeekable;
+        }
+        // cmd's `>>` opens the file and moves to its end, so an appended
+        // non-empty file shows up as a non-zero position.
+        match std::fs::File::from(handle).stream_position() {
+            Ok(0) => StdoutDaaState::Ok,
+            Ok(_) => StdoutDaaState::Offset,
+            Err(_) => StdoutDaaState::NotSeekable,
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        false
+        StdoutDaaState::NotSeekable
     }
 }

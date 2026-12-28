@@ -245,44 +245,51 @@ impl BlastVolume {
     }
 }
 
+/// Upstream `acc_filter` (pin.cpp:134-147) returns on the first list entry
+/// that names the OID, so any other entry naming the same sequence (an
+/// unversioned and a versioned form, a gi and an accession, two seq-ids of one
+/// defline) stays "not found" and the run fails (UPSTREAM_BUGS.md). The port
+/// marks every entry that names one of the OID's seq-ids.
 pub(super) fn acc_filter(deflines: &[BlastDefLine], accs: &mut HashMap<String, bool>) -> bool {
+    let mut matched = false;
     for defline in deflines {
         for seqid in &defline.seqids {
-            if accs.contains_key(&seqid.value) {
-                accs.insert(seqid.value.clone(), true);
-                return true;
+            if let Some(found) = accs.get_mut(&seqid.value) {
+                *found = true;
+                matched = true;
             }
             if seqid.version.is_some() || seqid.chain.is_some() {
-                let formatted = format_seqid(seqid);
-                if accs.contains_key(&formatted) {
-                    accs.insert(formatted, true);
-                    return true;
+                if let Some(found) = accs.get_mut(&format_seqid(seqid)) {
+                    *found = true;
+                    matched = true;
                 }
             }
         }
     }
-    false
+    matched
 }
 
+/// Byte-keyed `acc_filter`; marks every matching entry (see `acc_filter`).
 pub(super) fn acc_filter_bytes(
     deflines: &[ByteBlastDefLine],
     accs: &mut HashMap<Vec<u8>, bool>,
 ) -> bool {
+    let mut matched = false;
     for line in deflines {
         for id in &line.seqids {
             if let Some(found) = accs.get_mut(&id.value) {
                 *found = true;
-                return true;
+                matched = true;
             }
             if id.version.is_some() || id.chain.is_some() {
                 if let Some(found) = accs.get_mut(&format_seqid_bytes(id)) {
                     *found = true;
-                    return true;
+                    matched = true;
                 }
             }
         }
     }
-    false
+    matched
 }
 
 impl RawChunk {
@@ -403,6 +410,40 @@ mod tests {
         let mut formatted = HashMap::from([(b"XP_1.2_A".to_vec(), false)]);
         assert!(acc_filter_bytes(&deflines, &mut formatted));
         assert!(formatted[b"XP_1.2_A".as_slice()]);
+    }
+
+    #[test]
+    fn accession_filter_marks_every_entry_naming_the_sequence() {
+        let deflines = [
+            BlastDefLine {
+                title: Vec::new(),
+                seqids: vec![super::super::volume::SeqId {
+                    value: "XP_1".into(),
+                    version: Some(2),
+                    ..Default::default()
+                }],
+                taxid: None,
+            },
+            BlastDefLine {
+                title: Vec::new(),
+                seqids: vec![super::super::volume::SeqId {
+                    value: "ALT".into(),
+                    ..Default::default()
+                }],
+                taxid: None,
+            },
+        ];
+        let mut wanted = HashMap::from([
+            (b"XP_1".to_vec(), false),
+            (b"XP_1.2".to_vec(), false),
+            (b"ALT".to_vec(), false),
+            (b"OTHER".to_vec(), false),
+        ]);
+        assert!(acc_filter_bytes(&deflines, &mut wanted));
+        assert!(wanted[b"XP_1".as_slice()]);
+        assert!(wanted[b"XP_1.2".as_slice()]);
+        assert!(wanted[b"ALT".as_slice()]);
+        assert!(!wanted[b"OTHER".as_slice()]);
     }
 
     #[test]

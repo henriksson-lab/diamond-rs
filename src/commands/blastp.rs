@@ -2108,6 +2108,13 @@ impl NativeBlockOutput {
 impl NativeBlockSink {
     fn new(config: &BlastpConfig, daa: bool) -> io::Result<Self> {
         if daa && config.output.as_deref().is_none_or(|path| path.as_os_str().is_empty()) {
+            if config.tuning.log_extend {
+                // --log-extend traces go to standard output (as upstream) and
+                // would be interleaved with the binary DAA.
+                return Err(io::Error::other(
+                    "DAA output to standard output cannot be combined with --log-extend, which also writes to standard output. Use -o/--out to name the output file.",
+                ));
+            }
             crate::util::io::require_seekable_stdout_for_daa()?;
         }
         let compressor = match config.compression.as_slice() {

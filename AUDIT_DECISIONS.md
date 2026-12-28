@@ -1771,3 +1771,142 @@ low note on leftover-temp checks).
   (626 -> 627) and q4/t4_0 (1799 -> 1812) changed. CPU (`-p 1`): score-only
   0.25 -> 0.31 s, RSS 15 -> 21 MB; traceback fields 0.55 -> 0.55 s, RSS 36 ->
   21 MB.
+
+## Round 12 (2026-12-28)
+
+Findings in `findings12/round11-review.md` (R12-RV-1..3 and the NUL-title
+aside; R12-RV-4/5 are handled separately), `findings12/dbtools-parity.md`
+(DB-1..3) and `findings12/cli-parity.md` (CP-1 and the `--ext` help line).
+
+### Fixed
+- **R12-RV-1 (Medium): DAA to stdout was silently corrupt** with `>>`, with
+  bytes already in the file, or with `-v`/`--log` (replicated upstream bug,
+  UPSTREAM_BUGS.md). `util::io::require_seekable_stdout_for_daa` now also
+  refuses, before anything is written, a stdout in append mode (`O_APPEND`;
+  "cannot be appended to a file (>>)") and a stdout whose position is not 0
+  ("requires the output to start at the beginning of the file"); on Windows
+  a non-zero position of a disk file (cmd's `>>` seeks to the end). The
+  writers to stdout during a DAA run were checked: the only one was the
+  colour reset after the release-age warning (`source_config.rs`, upstream
+  `reset_color()` defaulting to `cout`), which now goes to stderr; message,
+  verbose and log streams already write to stderr/`diamond.log`. The
+  `--log-extend` traces (hidden option, `extra` builds) also write to stdout,
+  as upstream; DAA to stdout with `--log-extend` is refused.
+- **R12-RV-2 (Medium): DAA to `> /dev/null` was refused.** Seekability is
+  now probed (`lseek(1, 0, SEEK_CUR)`) instead of requiring a regular file;
+  terminals are refused first (macOS lets `lseek` succeed on a tty), pipes
+  fail the probe. On Windows a non-console character device (`NUL`) is
+  accepted, a disk file must be at position 0, anything else is refused.
+- **R12-RV-3 (Medium): JSON was still invalid in two cases** (replicated
+  upstream bug). A numeric cell that formats as `inf`/`-inf`/`nan`/`-nan`
+  is written as `null` (normalized_bitscore of every DAA record, which stores
+  no self scores); `--header verbose/simple` writes no header lines in JSON
+  mode (`print_tabular_header_bytes`, shared by search and `view`), so the
+  output equals the run without `--header`. Tabular output keeps `inf` and
+  the headers; every other JSON byte is unchanged. The upstream fixture
+  helper `tests/support/json_records.rs` drops upstream's header lines
+  before `[` (output_options case-013).
+- **CP-1 (Medium): cluster/linclust/deepclust without `--db`** read stdin,
+  truncated `-o` and failed with a misleading error. Upstream's
+  `config.database.require()` call sites are `Cascaded::run`
+  (cluster/linclust/deepclust), realign, reassign, recluster,
+  greedy-vertex-cover and getseq; the last five already had the check. The
+  cascaded dispatch now fails with "Missing parameter: --db/-d" before the
+  output file is opened or stdin is read. `require()` checks presence, so
+  (as upstream) `-d -` and `-d ""` read stdin; `-d ""` used to fail in the
+  port with "Error opening file " (the empty name was not treated as a
+  stream alias by the cluster input copy) and now clusters stdin like
+  upstream (`cluster_database::is_stream_alias`).
+- **DB-1 (High): BLAST-db staxids/sscinames lists were reversed**
+  (libstdc++ iteration order copied). `BlastDB::taxids` no longer reverses:
+  constructor-loaded taxids come out ascending (from the sorted set), as
+  libc++'s `unordered_multimap` iterates equal keys in insertion order, and
+  as the .dmnd path. Lazily added mappings keep insertion order (also
+  libc++). Unit test updated (`[7, 9]`, `[7, 9, 5, 9]`, `[9, 4]`).
+- **DB-2 (Medium): `--seqidlist` with two entries naming one sequence**
+  failed with "Accession not found" (replicated upstream bug,
+  UPSTREAM_BUGS.md). `pin::acc_filter`/`acc_filter_bytes` mark every list
+  entry that names one of the OID's seq-ids (raw and formatted
+  `acc.version`), and the duplicate `match_accession_bytes` in blastdb.rs is
+  gone (it called the same logic). The list keeps its file order
+  (`AccessionList`), so the reported missing entry is the first one in the
+  file instead of a random one. Lists that already succeeded select the
+  same OIDs.
+- **DB-3 (High, upstream only):** the `.pal` TAXIDLIST hang is documented in
+  UPSTREAM_BUGS.md (verified with `timeout`); the port is unaffected.
+- **NUL byte in a FASTA title (aside, Medium):** upstream ends a FASTA title
+  at a NUL everywhere (`load_onepass` passes `id.c_str()` to
+  `Block::push_back`), and the port's query and FASTA-database loaders
+  already did, but the port's `makedb` wrote the full bytes, so its .dmnd
+  differed from upstream's (618 vs 612 bytes), its own `getseq` rejected it
+  ("Invalid sequence letter") and upstream segfaulted reading it. DMND
+  titles are NUL-terminated by format, so `db_builder` now writes, hashes
+  and parses accessions from the title up to the first NUL
+  (`c_string_bytes`). The .dmnd is byte-identical to upstream's. Upstream's
+  crash on an interior-NUL .dmnd (which upstream never writes) is documented;
+  the port reads such old files without crashing.
+- **`--ext` help line (Low):** now upstream's text
+  "Extension mode (banded-fast/banded-slow/full)" (config.cpp:261). The
+  accepted values are unchanged (banded-fast, banded-slow, full, global, as
+  upstream's `extend.cpp`; `none` is refused since CM-2); upstream does not
+  list `global` either, and the help pages are compared with upstream's.
+
+### Decisions
+- **Colour reset on stderr for every run, not only DAA-to-stdout runs.**
+  Upstream sets the colour on stderr and resets it on stdout, which puts
+  `\e[0;39m` into whatever stdout carries (tabular `-f 6 -v > out.tsv`, DAA,
+  `view`). That is an upstream bug (mismatched stream), and fixing it only
+  for DAA would leave garbage in tabular stdout. The test helper
+  `tests/support/source_startup.rs` now expects the reset after the warning
+  on stderr and no stdout prefix. Windows changes console attributes only
+  (no bytes), unchanged.
+- **JSON `--header`: skipped, not refused.** `--header` is a tabular option
+  that upstream accepts with `-f 104`; refusing it would break scripts that
+  pass it for every format, and JSON has no comment syntax to carry it.
+  Skipping keeps the run successful and the document valid. *Revisitable.*
+- **Non-finite JSON numbers are `null`** (RFC 8259 has no inf/NaN; `null`
+  is the usual encoding and keeps the field present).
+- **DAA to stdout requires offset 0 rather than recording a base offset.**
+  Writing at a base offset would make `( header; diamond ... ) > f` produce
+  a file that is not a DAA at offset 0 anyway (unreadable by `view`), and
+  O_APPEND has to be refused in either case.
+- **`-d ""` for clustering reads stdin**, as upstream (`require()` checks
+  presence, InputFile treats `""` as stdin); only a missing `--db` fails.
+
+### Verification
+- Against the b891389 binary (`work/fix19/bench.sh`, the round 10/11 bench
+  list): 345 outputs (blastp default/`--very-sensitive`/`--ext full`/
+  `--ext global`/self, `--swipe`, blastx with and without `-F 15`, long
+  reads, cluster/linclust/deepclust and the cluster-parity case lists at
+  `-p 1`/`-p 4`) are byte-identical; `makedb` of the perf-sweep `db.faa`
+  (3.6 MB .dmnd) is byte-identical.
+- The output-parity case lists (807 cases: tabular with every field,
+  -f 0/5/6/101/102/103/104, headers, `--unal`, `--un`/`--al`, compression,
+  blocks, blastx, taxonomy, view): 802 identical. The 5 that differ are the
+  two `-f 104 --header` cases (header lines gone, JSON otherwise identical)
+  and three cases whose stdout held only the 7-byte colour reset (now on
+  stderr).
+- DAA to stdout (`work/fix19/daa.sh`): `>>` and a prefixed stdout are refused
+  with nothing written; `-v`, `--log` and default-verbosity runs give a file
+  identical to `-o`; `> /dev/null` exits 0; a pipe gets the round 11 error.
+- JSON (`work/fix19/json.sh`): `view -f 104 ... normalized_bitscore` of a DAA
+  parses (`null` in all 175 records), tabular `view` still prints `inf`;
+  `-f 104 --header verbose/simple` parses and equals the run without
+  `--header`.
+- CP-1 (`work/fix19/cp1.sh`): without `-d`, all three workflows print
+  "Error: Missing parameter: --db/-d" (exit 1) and leave `-o` untouched, as
+  upstream; `-d -` output is identical to upstream's; `-d ""` clusters stdin
+  like upstream.
+- DB-1 (`work/fix19/db.sh`, dbtools-parity `b2/ncbi`): staxids/sscinames
+  output is byte-identical to upstream (the b891389 binary differed).
+- DB-2: `XP_000011` + `XP_000011.1` now succeeds and selects the same OIDs
+  as `XP_000011` alone (upstream: "Accession not found ... XP_000011.1");
+  with two missing entries the first one in the file is reported on every run.
+- DB-3 (`work/fix19/db3.sh`): upstream dbinfo and blastp without taxonomy
+  fields are killed by `timeout` (rc 124); the port finishes, and its staxids
+  run equals upstream's.
+- NUL title (`work/fix19/nul2.sh`): the port's `makedb` output for
+  `mk/nul.faa` and for a second file with NULs in two titles is
+  byte-identical to upstream's; plain input stays identical; upstream and the
+  port give the same search output on the new database. Upstream segfaults
+  (rc 139) on the old port-built database; the port does not.

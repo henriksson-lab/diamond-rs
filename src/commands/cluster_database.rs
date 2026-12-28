@@ -54,8 +54,11 @@ pub(crate) fn is_stream_input(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// `-` and the empty name read standard input (upstream InputFile treats both
+/// as stdin, so `cluster -d ""` clusters stdin as upstream).
 fn is_stream_alias(path: &Path) -> bool {
-    path == Path::new("-")
+    path.as_os_str().is_empty()
+        || path == Path::new("-")
         || path == Path::new("/dev/stdin")
         || stream_alias_child(path, "/dev/fd")
         || stream_alias_child(path, "/proc/self/fd")
@@ -94,7 +97,7 @@ pub(crate) fn copy_stream_input(
         .open(source_c_path(&copy.path).as_ref())
         .map_err(|error| crate::util::io::FileOpenError::into_io(&copy.path, error))?;
     let mut writer = std::io::BufWriter::with_capacity(file_buffer_size.max(1), file);
-    if path == Path::new("-") {
+    if path.as_os_str().is_empty() || path == Path::new("-") {
         std::io::copy(&mut std::io::stdin().lock(), &mut writer)?;
     } else {
         let mut input = std::fs::File::open(source_c_path(path).as_ref())
@@ -579,6 +582,7 @@ mod byte_tests {
     #[test]
     fn stream_input_classifier() {
         for path in [
+            "",
             "-",
             "/dev/stdin",
             "/dev/fd/0",

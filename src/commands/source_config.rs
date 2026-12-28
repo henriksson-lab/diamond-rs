@@ -320,7 +320,7 @@ impl ConfigBackend for Backend<'_> {
             crate::util::system::set_color(crate::util::system::Color::Yellow, true);
             crate::util::log_stream::flush_tied_stdout();
             source_eprintln!("Warning: This version of DIAMOND is more than 180 days old. It is recommended to always use the latest version.");
-            crate::util::system::reset_color(false);
+            crate::util::system::reset_color(true);
         }
         self.errors.capture(
             crate::util::log_stream::log_stream()

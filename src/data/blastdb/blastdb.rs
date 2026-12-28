@@ -30,16 +30,25 @@ fn path_error(prefix: &[u8], path: &Path, suffix: &[u8]) -> std::io::Error {
     raw_error(message)
 }
 
+/// A `--seqidlist`/SEQIDLIST accession list: the found flags, plus the
+/// entries in file order so that the "not found" error is deterministic
+/// (upstream iterates its unordered_map).
+#[derive(Debug, Default)]
+struct AccessionList {
+    found: HashMap<Vec<u8>, bool>,
+    order: Vec<Vec<u8>>,
+}
+
 /// TextInputFile's Source byte-line contract, including codec autodetection,
 /// one trailing CR removal, interior empty lines and an unterminated final line.
 fn read_accession_list_source(
     file_name: &Path,
     buffer_size: usize,
-) -> std::io::Result<HashMap<Vec<u8>, bool>> {
+) -> std::io::Result<AccessionList> {
     let mut input = crate::util::io::InputFile::with_source_profile_path(file_name, 0, buffer_size)
         .map_err(std::io::Error::other)?
         .into_deserializer();
-    let mut accessions = HashMap::new();
+    let mut accessions = AccessionList::default();
     loop {
         let mut line = Vec::new();
         let terminated = input
@@ -51,7 +60,9 @@ fn read_accession_list_source(
         if line.is_empty() && !terminated {
             break;
         }
-        accessions.insert(line, false);
+        if accessions.found.insert(line.clone(), false).is_none() {
+            accessions.order.push(line);
+        }
         if !terminated {
             break;
         }
@@ -60,35 +71,13 @@ fn read_accession_list_source(
     Ok(accessions)
 }
 
-fn match_accession_bytes(
-    deflines: &[ByteBlastDefLine],
-    accessions: &mut HashMap<Vec<u8>, bool>,
-) -> bool {
-    for defline in deflines {
-        for seqid in &defline.seqids {
-            if let Some(found) = accessions.get_mut(&seqid.value) {
-                *found = true;
-                return true;
-            }
-            if seqid.version.is_some() || seqid.chain.is_some() {
-                let formatted = super::volume::format_seqid_bytes(seqid);
-                if let Some(found) = accessions.get_mut(&formatted) {
-                    *found = true;
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 fn check_missing_accessions(
-    accessions: &HashMap<Vec<u8>, bool>,
+    accessions: &AccessionList,
     skip_missing: bool,
 ) -> std::io::Result<()> {
     if !skip_missing {
-        for (accession, found) in accessions {
-            if !found {
+        for accession in &accessions.order {
+            if !accessions.found[accession] {
                 let mut message = b"Accession not found in database: ".to_vec();
                 message.extend_from_slice(accession);
                 message.extend_from_slice(b". Use --skip-missing-seqids to ignore.");
@@ -787,7 +776,7 @@ impl BlastDB {
             let pkg = chunk.decode_bytes(
                 SequenceFileFlags::SEQS | SequenceFileFlags::FULL_TITLES,
                 None,
-                Some(&mut source_accessions),
+                Some(&mut source_accessions.found),
             )?;
             for oid in pkg.oids {
                 if let Some(slot) = v.oid_filter.get_mut(oid as usize) {
@@ -866,7 +855,7 @@ impl BlastDB {
                     false,
                 )
                 .map_err(std::io::Error::other)?;
-            if match_accession_bytes(&deflines, &mut accessions) {
+            if super::pin::acc_filter_bytes(&deflines, &mut accessions.found) {
                 filter.oid_filter[oid as usize] = true;
                 filter.letter_count += self
                     .seq_length(oid as usize)
@@ -1073,7 +1062,10 @@ impl BlastDB {
     }
 
     pub fn taxids(&self, oid: usize) -> Vec<TaxId> {
-        let mut taxids: Vec<_> = if self.taxon_mapping_sorted {
+        // Insertion order per OID, as libc++'s unordered_multimap (the
+        // reference build) iterates equal keys: constructor-loaded taxids
+        // come from a sorted set, so they are ascending, as for .dmnd input.
+        let taxids: Vec<_> = if self.taxon_mapping_sorted {
             let begin = self
                 .taxon_mapping
                 .partition_point(|&(entry, _)| entry < oid as u64);
@@ -1089,11 +1081,6 @@ impl BlastDB {
                 .filter_map(|&(entry, taxid)| (entry == oid as u64).then_some(taxid))
                 .collect()
         };
-        // The immutable reference oracle uses GNU libstdc++ 11.4:
-        // unordered_multimap::emplace without a hint prepends equivalent keys,
-        // and rehash preserves their relative order. The vector above stores
-        // insertion order; expose the same per-OID iteration order as Source.
-        taxids.reverse();
         taxids
     }
 
@@ -1925,10 +1912,11 @@ mod tests {
         output.write_all(b"ONE.1\r\n\xff\r\n\nTWO.1").unwrap();
         output.finish().unwrap();
         let entries = read_accession_list_source(&path, 64).unwrap();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.found.len(), 4);
         for key in [b"ONE.1".as_slice(), b"\xff", b"", b"TWO.1"] {
-            assert_eq!(entries.get(key), Some(&false));
+            assert_eq!(entries.found.get(key), Some(&false));
         }
+        assert_eq!(entries.order, [b"ONE.1".to_vec(), b"\xff".to_vec(), Vec::new(), b"TWO.1".to_vec()]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1989,8 +1977,53 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// DB-2: two list entries naming the same sequence (unversioned and
+    /// versioned) are both found (upstream reports the second as missing),
+    /// and a missing entry is reported in file order.
     #[test]
-    fn early_taxonomy_mapping_deduplicates_deflines_before_gnu_group_order() {
+    fn accession_list_entries_naming_one_sequence_are_all_found() {
+        let dir = temp_dir("accession-shadowed");
+        let prefix = dir.join("db");
+        let first = sample_header("", "ONE", 1, 7);
+        let mut headers = first.clone();
+        headers.extend_from_slice(&sample_header("", "TWO", 1, 9));
+        write_volume_files(
+            &prefix,
+            2,
+            &[0, first.len() as u32, headers.len() as u32],
+            &[0, 4, 8],
+            &headers,
+            &[0, 1, 2, 0, 0, 3, 4, 0],
+        );
+        let mut database = BlastDB::new(prefix.to_str().unwrap(), SequenceFileFlags::NONE).unwrap();
+        let ids = dir.join("ids.txt");
+        std::fs::write(&ids, b"ONE\nONE.1\n").unwrap();
+        let filter = database
+            .search_filter_io("", "", ids.to_str().unwrap(), false, 64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(filter.oid_filter, [true, false]);
+        std::fs::write(&ids, b"ONE\nZZ.1\nONE.1\nTWO\nAA.1\nMM\n").unwrap();
+        for _ in 0..4 {
+            let error = database
+                .search_filter_io("", "", ids.to_str().unwrap(), false, 64)
+                .unwrap_err();
+            assert_eq!(
+                crate::util::io::RawDiagnosticError::find(&error).unwrap(),
+                b"Accession not found in database: ZZ.1. Use --skip-missing-seqids to ignore."
+            );
+        }
+        let mut by_oid = database.filter_by_accession_path(&ids, true).unwrap();
+        assert_eq!(by_oid.oid_filter, [true, true]);
+        std::fs::write(&ids, b"TWO.1\nTWO\n").unwrap();
+        by_oid = database.filter_by_accession_path(&ids, false).unwrap();
+        assert_eq!(by_oid.oid_filter, [false, true]);
+        drop(database);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn early_taxonomy_mapping_deduplicates_deflines_in_libcxx_group_order() {
         let dir = temp_dir("early-taxonomy-deflines");
         let prefix = dir.join("db");
         let mut first = vec![0x30, 0];
@@ -2012,16 +2045,16 @@ mod tests {
         );
         let mut database =
             BlastDB::new(prefix.to_str().unwrap(), SequenceFileFlags::TAXON_MAPPING).unwrap();
-        // RawChunk's sorted set inserts 7 then 9; GNU unordered_multimap's
-        // equal-key iteration returns the most recently inserted taxid first.
-        assert_eq!(database.taxids(0), [9, 7]);
+        // RawChunk's sorted set inserts 7 then 9; libc++ unordered_multimap
+        // (the reference build) iterates equal keys in insertion order.
+        assert_eq!(database.taxids(0), [7, 9]);
         assert_eq!(database.taxids(1), [9]);
         assert!(!database.flags().contains(SequenceFileFlags::TAXON_MAPPING));
         // Explicit additions use the same insertion policy, including actual
         // duplicate pairs: Source only deduplicates within decoded packages.
         database.add_taxid_mapping(&[(0, 5), (1, 4), (0, 9)]);
-        assert_eq!(database.taxids(0), [9, 5, 9, 7]);
-        assert_eq!(database.taxids(1), [4, 9]);
+        assert_eq!(database.taxids(0), [7, 9, 5, 9]);
+        assert_eq!(database.taxids(1), [9, 4]);
         drop(database);
         std::fs::remove_dir_all(dir).unwrap();
     }
