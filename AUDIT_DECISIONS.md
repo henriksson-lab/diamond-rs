@@ -2634,4 +2634,195 @@ resident. Format: before -> after (upstream). Inputs are in
   - Observed, not changed (upstream does the same): `view` of a `-F 1` DAA
     on the 520-read set fails with "Query sequence index out of bounds"
     after the first row (upstream aborts, rc 134). The `-F 15/30` DAAs view
-    fine.
+    fine. *Fixed in round 17 (R17-RV-1).*
+
+## Round 17 (2026-12-28)
+
+Findings in `findings17/round16-review.md` (R17-RV-1, R17-RV-2),
+`findings17/daa-view.md` (DV-1 = R17-RV-1, DV-2, DV-3) and
+`findings17/blastp-parity-final.md` (BP-1 and two doc notes; BP-2/BP-3 are
+handled separately). Scripts in `work/fix26`.
+
+### Fixed
+- **R17-RV-1 / DV-1 (High, upstream bug): valid low-penalty `-F` HSPs were
+  rejected with "Query sequence index out of bounds"** in `view` and in
+  blocked/iterated searches. `Hsp::parse_with_query` checked the query
+  position before every transcript op. The 3-frame DP can end with `.../1`:
+  the frameshift op sits at `(frame, len(frame))`, one codon past a shorter
+  frame, and reads no letter. Now only ops that read or advance the query
+  are checked, and the end-of-alignment check (`<=` frame length) stays.
+  Verified (`v1.sh`): on the 520-read set with `-F 1/2/3/5`, blocked
+  (`-b 0.00002 -c 1`) output is byte-identical to single-block output.
+  `view` differs from the search only in the masked `X` letters of `btop`
+  (the documented FD-1 class; 57/30/9/3 rows). Before the fix, blocked runs
+  and `view` failed. `r6.fna` and `fail_r6_p217.fna` with `-F 1/3/5`: blocked
+  and `view` equal the single-block search. Corrupt DAAs (`fuzz.py`, 700
+  random 1-4 byte mutations of two `-F 1` DAAs, `-f 6` and `-f 0`): exit 0
+  or 1 every time, no panic. Documented in UPSTREAM_BUGS.md.
+- **R17-RV-2 (Medium, upstream bug): XML `BlastOutput_query-def` was cut
+  inside an entity or a U+FFFD sequence.** The raw title is now cut at
+  `\x01` before escaping. Verified (`v2.sh`): `A&B\x01`, `\x02\x01`, `<x> &`
+  and plain titles all parse with `xml.dom.minidom` and decode as UTF-8;
+  titles without an escape before the `\x01` give output byte-identical to
+  the 6f3e59e binary. Documented in UPSTREAM_BUGS.md.
+- **DV-2 (Medium, upstream bug): `view` printed wrong `qnum`/`snum`/
+  `corrected_bitscore` and an empty `full_sseq`.** See the decision below.
+- **DV-3 (Medium, upstream bug): `view` computed blastx e-values with the
+  frame +1 length.** See the decision below. Verified (`v3.sh`, the daa-view
+  cases regenerated with the new binary): `view` equals the direct search
+  in `evalue`, `bitscore`, `score` and `corrected_bitscore` (and
+  coordinates/frames) on every row for blastp plain/`-b`/`--sensitive`/
+  `--max-hsps 0` and blastx plain/`-F 1/15/30`/`--range-culling`/blocked/
+  blocked `-F 15`/`--iterate`/`--max-hsps 0`/`--sensitive`/`--strand
+  minus`, and `--long-reads` with `view --top 10`. The 6f3e59e binary
+  differed in 475 of 1228 plain blastx rows. The 520-read plain blastx DAA
+  views with the same e-values as the search (3240 rows; 1170 changed from
+  before).
+- **BP-1 (High): B, J and Z never seeded in the double-indexed search.**
+  `seed_map8` masked every letter `>= 20`. Upstream's `enum_seeds` reduces
+  through `Reduction::map_` (`basic.cpp:277`, zero-filled; only MASK and
+  STOP map to MASK_LETTER), so B/J/Z (and codes 25-30) seed as bucket 0
+  (`A`), as the left-most filter (`is_amino_acid`) and `--algo 1` already
+  did in the port. `seed_map8` now maps every letter except
+  MASK/STOP/DELIMITER through the reduction map, with annotation bits
+  stripped as before. The unit test
+  `seed_reduction_table_preserves_masking_semantics` was updated.
+  Verified (`v5.sh`): the auditor's `z/qz.faa` vs `dbz.faa` is now
+  byte-identical to upstream in all 12 modes tried (default 119, fast 33,
+  mid 189, sensitive 196, very/ultra 200, linclust-20 145, `--algo 1`,
+  `--sensitive --algo 1`, shapes-30x10, more-sensitive, `-b 0.01 -c 1`). It
+  also matches with the letters on the target side (178), against a `.dmnd`
+  database, and on the single pair `v5`/`t3`. The `qa.faa` controls are
+  unchanged and identical. Other seed paths checked:
+  - These already matched upstream: `set_seed`/`seed_partition` (pair10,
+    `is_amino_acid`), `set_seed_shifted`, the hashed/contiguous seed
+    iterators (minimizers, sketches, linclust), the cluster external seed
+    table (`reduce`, like `reduce_seq`), and `seed_is_complex`
+    (`>= TRUE_AA`, as upstream). The kmer code uses `< TRUE_AA`, as
+    upstream's `kmer.h`.
+  - `set_seed_with_complexity` (`< TRUE_AA`) is used only in unit tests.
+  - makeidx and cluster stage 0 seed through `seed_array.rs`, which uses
+    `seed_map8`.
+  Clustering: see the residual note below.
+
+### Decisions (revisitable)
+- **DV-2: `qnum`, `snum` and `full_sseq` are refused in `view`** ("Output
+  field qnum is not supported for the DAA format.", checked after the
+  output format is built, like the taxonomy refusal). A DAA has no data
+  for them:
+  - It stores only aligned queries, without their input index (header
+    `query_records` 48 of 80 queries in `p_plain`), so `qnum` cannot be
+    derived.
+  - The target dictionary holds titles and lengths, not OIDs.
+  - No subject sequences are stored.
+  `corrected_bitscore` is computed in `view` (tabular/JSON, only when
+  requested; not blastn, whose search prints 0) from the score, the HSP's
+  frame length and the subject length. That is the formula of the search
+  and of the blocked join (`Hsp(IntermediateRecord)`). It uses a
+  non-panicking `ScoreMatrix::try_bitscore_corrected`, so a corrupt DAA
+  gives an error instead of a panic. Upstream view prints 0 / dictionary
+  index / 0.0 / empty. Revert: drop `check_view_fields` in `view.rs`.
+- **DV-3: the search's query length for view e-values; a `-F` DAA records
+  its frameshift penalty in header2 `reserved1`** (file offset 84).
+  - The search uses the HSP's own frame length, except the 3-frame `-F` DP,
+    which uses the strand's first frame (same length as frame +1). `view`
+    cannot take `-F` ("Option is not permitted for this workflow"), and no
+    upstream header field records it. So the writer stores the penalty in
+    `reserved1` (`DaaRunMetadata::frame_shift`). Upstream writes 0 there
+    and never reads it; the files stay readable by upstream.
+  - `merge-daa` copies the field from the first input (mixed inputs are not
+    refused: the first header wins, as for every other field).
+  - `view` uses frame +1's length when `reserved1 != 0` or the HSP has a
+    frameshift op, and the HSP's frame length otherwise.
+  - Residual: frameshift-free frame 2/3 HSPs of an *upstream-written* `-F`
+    DAA now get the own-frame e-value, a one-codon difference (301 of 1230
+    rows of the daa-view `x_F15` upstream DAA; before, those rows matched
+    and plain blastx rows did not).
+  - DAA bytes change only for `-F` searches (offsets 84-87). The
+    `--range-culling`/`--long-reads` DAAs are included, since they are
+    `-F 15`.
+  - Revert: write 0 and use `context[0]` again in
+    `DaaMatchIterator::next`.
+- **Single-block `-F` computes `corrected_bitscore`** (upstream prints 0.0;
+  its blocked join computes it). It is set in
+  `NativeBackend::banded_3frame_swipe` with the join's formula (the HSP's
+  frame length, the target length), so single-block, blocked and `view`
+  agree. This is the same class as the round-2 decision for
+  `normalized_bitscore`/`approx_pident` with `-F`. It changes only the
+  `corrected_bitscore` column of single-block `-F` output (`xF15cb`: all
+  3360 rows). Documented in UPSTREAM_BUGS.md.
+- **BP-1: match upstream (B/J/Z seed as `A`)**, not the alternative of
+  documenting the port's masking. It is the smaller change, it makes the
+  port consistent with its own left-most filter and `--algo 1`, and it is
+  not a crash/UB/garbage case.
+- **arm64 FMA `approx_pident` ties (BP note):** upstream's arm64 build
+  contracts `raw/m*16.56 + 11.41` (`Stats::approx_id`) into one `fma`, so
+  exact `.x5` ties round once (e.g. 33.94999 -> 33.9); the port rounds twice
+  (33.95 -> 34.0), as an x86 upstream without FMA does. This affects 5 of
+  2689 and 12 of 126399 rows in the blastp-parity sweep, by ±0.1. Not
+  changed: `f64::mul_add` would match arm64 upstream and then differ from
+  x86 upstream.
+- **cbs 2-4 with `--max-hsps` != 1 without `--ext full`:** upstream fails
+  "Traceback with adjusted matrix not supported" (re-verified on d2 for
+  cbs 2/3/4 with `--max-hsps 0` and cbs 2 with `--max-hsps 3`); the port
+  completes. Now listed in UPSTREAM_BUGS.md (the round-4 remark only
+  covered `--max-hsps 3`).
+
+### Residual, not changed
+- **Clustering with B/J/Z differs slightly from upstream.**
+  - On the auditor's `z/all.faa`, `cluster --approx-id 30 --member-cover 50`
+    gives 202 clusters upstream and 200 in the port (213 before the fix);
+    default `cluster` gives 246 and 240.
+  - `--cluster-steps default` gives 230 upstream and 222 in the port. 222
+    is also what both programs give on the same data with B/J/Z replaced by
+    A (`all_a.faa`, identical outputs), and fast/faster_lin/fast_lin/
+    shapes-30x10 are identical.
+  - The 8 differing assignments are B/J/Z queries whose edge to their
+    source target upstream loses: for example `q80_J`/`t80` cluster
+    together upstream in isolation and in the A version. Removing any
+    single other sequence from the 400 restores the edge in upstream
+    (`bis.py`). Upstream is deterministic across runs, threads and
+    rotation.
+  - Blastp self-searches of the same file (default/`--sensitive`/
+    `--fast`, `--index-chunks 2/4`, cbs 0, `--ext banded-fast`, approx-id)
+    are identical.
+  - Likely cause, by code reading only: upstream's `Reduction::reduce_seq`
+    (`reduction.h:92-100`) indexes `map_[(long)seq[i]]` without
+    `letter_mask`. A letter carrying `SEED_MASK` (set by `mask_seeds` for
+    every seed that contains B/J/Z, which `seed_is_complex` rejects)
+    becomes a negative index, read in later index chunks and shapes of a
+    self-search, where queries and targets share the masked sequences. The
+    port strips the annotation bits, as `Shape::set_seed` does with
+    `SEQ_MASK`. Not added to UPSTREAM_BUGS.md, because the effect was not
+    verified.
+
+### Verification
+- See the per-item checks above.
+- Against the 6f3e59e binary (`benchrun.sh`), 388 outputs compared:
+  - `bench_all.sh` + `extra.sh` from round 16: blastp/blastx modes, `-F 15`,
+    range culling, long reads, `--iterate`, `-g`, `--linsearch`, blocked,
+    cluster/linclust/deepclust and the cluster-parity case lists at
+    `-p 1/4`.
+  - `extra2.sh`: all 10 blastp sensitivities, `--algo 1`, `--max-hsps 0`,
+    `--ext full`, blocked, `--iterate`, `-k 0` with 28 fields on the d3
+    set (no B/J/Z); `-f 0/5`; DAA `view -f 0/5/6`; blastx `-F 15` single
+    block with 14 fields and `-f 0`; plain blastx with 28 fields; plain
+    and `-F 15` DAA `view`.
+  - All byte-identical except four intended differences: the SAM `@PG`
+    line (binary path); `xF15cb` (single-block `-F` `corrected_bitscore`);
+    and the plain blastx DAA `view -f 0/-f 6` e-values (DV-3), now equal to
+    the search.
+- `tests/native_round17_cli.rs` (fixture `tests/data/round17/`):
+  - RV-1: blocked and `view` equal the single-block search at `-F 1/3/5`;
+    corrupt DAAs exit 0/1 without a panic.
+  - RV-2: XML query-def.
+  - DV-2: the refused fields.
+  - DV-2/DV-3: `view` and blocked equal the search in e-value and
+    `corrected_bitscore` (plain blastx with a frame -3 HSP, `-F 15`, `-F 1`).
+  - DV-3: the header field, kept by merge-daa.
+  - BP-1: the Z pair, double-indexed equals `--algo 1`.
+- Unit tests that asserted the replicated upstream behaviour were updated:
+  `view::tests::test_run_tabular_writes_alignment_rows` (qnum/snum now
+  refused), `xml::tests::test_print_header` and
+  `byte_tests::xml_headers_keep_raw_database_and_cut_query_def_before_escaping`
+  (query-def cut before escaping).

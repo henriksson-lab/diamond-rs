@@ -897,11 +897,25 @@ impl ScoreMatrix {
     /// for tiny areas via the `if area > 0.0` guard — both modes silently
     /// lose multiple bits vs C++.
     pub fn bitscore_corrected(&self, raw_score: i32, query_len: u32, subject_len: u32) -> f64 {
+        match self.try_bitscore_corrected(raw_score, query_len, subject_len) {
+            Ok(value) => value,
+            Err(message) => panic!("{message}"),
+        }
+    }
+
+    /// [`Self::bitscore_corrected`] returning the source's fatal errors
+    /// instead of panicking (used by `view`, whose input may be corrupt).
+    pub fn try_bitscore_corrected(
+        &self,
+        raw_score: i32,
+        query_len: u32,
+        subject_len: u32,
+    ) -> Result<f64, &'static str> {
         if let Some(message) = self.source_evaluator_error(query_len, subject_len) {
-            panic!("{message}");
+            return Err(message);
         }
         if let Some(stats) = self.dna_statistics {
-            return stats.blast_bit_score(raw_score);
+            return Ok(stats.blast_bit_score(raw_score));
         }
         let log_area = super::pvalues::compute_log_area(
             &self.area_params,
@@ -912,12 +926,12 @@ impl ScoreMatrix {
         if !log_area.is_finite() {
             // sls_pvalues.cpp:699-700 throws here; the fatal-error path
             // reports it exactly like the source instead of printing 0.0.
-            panic!("Numerical error in area computation.");
+            return Err("Numerical error in area computation.");
         }
         // AlignmentEvaluer::log_area passes subject/query lengths in that order.
         // The pinned -march=native oracle contracts lambda*score-ln(K) into
         // one FMA. Make its rounding explicit for binary edge records.
-        (self.lambda.mul_add(raw_score as f64, -self.ln_k) - log_area) / LN_2
+        Ok((self.lambda.mul_add(raw_score as f64, -self.ln_k) - log_area) / LN_2)
     }
 
     /// Convert bit score to raw score.

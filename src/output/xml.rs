@@ -100,14 +100,17 @@ pub fn print_header_raw<W: Write>(
         _ => "",
     };
     let first_query_name = super::format::c_string_bytes(first_query_name);
+    // Cut the raw title at the first \x01, then escape. Upstream
+    // (`xml_format.cpp:125-128`) applies the raw cut position to the escaped
+    // text, so an earlier `&`/`<` or control byte moves the cut into an
+    // entity or a UTF-8 sequence (UPSTREAM_BUGS.md, round 17).
     let first_query_cut = first_query_name
         .iter()
         .position(|&byte| byte == 1)
-        .unwrap_or(usize::MAX);
-    let escaped_first_query_name =
-        crate::util::escape_sequences::XML.escape_bytes(first_query_name);
-    let first_query_def =
-        &escaped_first_query_name.as_slice()[..first_query_cut.min(escaped_first_query_name.len())];
+        .unwrap_or(first_query_name.len());
+    let escaped_first_query_name = crate::util::escape_sequences::XML
+        .escape_bytes(&first_query_name[..first_query_cut]);
+    let first_query_def = escaped_first_query_name.as_slice();
     writeln!(writer, "<?xml version=\"1.0\"?>")?;
     writeln!(
         writer,
@@ -626,7 +629,7 @@ mod tests {
                     "  <BlastOutput_reference>Benjamin Buchfink, Xie Chao, and Daniel Huson (2015), &quot;Fast and sensitive protein alignment using DIAMOND&quot;, Nature Methods 12:59-60.</BlastOutput_reference>\n",
                     "  <BlastOutput_db>db<&>.dmnd</BlastOutput_db>\n",
                     "  <BlastOutput_query-ID>Query_1</BlastOutput_query-ID>\n",
-                    "  <BlastOutput_query-def>query &lt;o</BlastOutput_query-def>\n",
+                    "  <BlastOutput_query-def>query &lt;one&gt;</BlastOutput_query-def>\n",
                     "  <BlastOutput_query-len>42</BlastOutput_query-len>\n",
                     "  <BlastOutput_param>\n",
                     "    <Parameters>\n",

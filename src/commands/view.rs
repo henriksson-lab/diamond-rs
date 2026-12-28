@@ -111,6 +111,28 @@ pub(crate) fn run_with_options(config: &ViewConfig, runtime: &RuntimeOptions) ->
 
 const TAXONOMY_VIEW_ERROR: &str = "Taxonomy features are not supported for the DAA format.";
 
+/// Fields a DAA file holds no data for. Upstream view prints 0 for `qnum`
+/// (the query's position among all input queries; the DAA stores only
+/// aligned queries, without their input index), the DAA dictionary index
+/// for `snum` (not the database OID) and an empty `full_sseq` (no subject
+/// sequences are stored). Refuse them instead of printing wrong values
+/// (UPSTREAM_BUGS.md, round 17 DV-2).
+fn check_view_fields(fields: &[crate::output::format::FieldId]) -> io::Result<()> {
+    use crate::output::format::FieldId;
+    for field in fields {
+        let name = match field {
+            FieldId::QNum => "qnum",
+            FieldId::SNum => "snum",
+            FieldId::FullSSeq => "full_sseq",
+            _ => continue,
+        };
+        return Err(io::Error::other(format!(
+            "Output field {name} is not supported for the DAA format."
+        )));
+    }
+    Ok(())
+}
+
 fn raw_error(prefix: &[u8], value: &[u8], suffix: &[u8]) -> io::Error {
     let mut message = prefix.to_vec();
     message.extend_from_slice(value);
@@ -657,6 +679,7 @@ fn run_tabular_with_options(config: &ViewConfig, runtime: &RuntimeOptions) -> io
         }
         format
     };
+    check_view_fields(&format.fields)?;
     let view_config = DaaViewConfig {
         max_target_seqs: config.max_target_seqs,
         toppercent: config.toppercent,
@@ -1319,8 +1342,6 @@ mod tests {
                 b"length".to_vec(),
                 b"pident".to_vec(),
                 b"hspnum".to_vec(),
-                b"qnum".to_vec(),
-                b"snum".to_vec(),
             ],
             max_target_seqs: 25,
             toppercent: None,
@@ -1341,8 +1362,32 @@ mod tests {
         let out = std::fs::read_to_string(&output).unwrap();
         assert_eq!(
             out,
-            "query0\tref0\t30\t3\t100\t0\t18446744073709551615\t20\n"
+            "query0\tref0\t30\t3\t100\t0\n"
         );
+
+        // A DAA holds no query input index, database OID or subject
+        // sequence (round 17 DV-2).
+        for field in [&b"qnum"[..], b"snum", b"full_sseq"] {
+            let error = run_tabular(&ViewConfig {
+                file_buffer_size: 67_108_864,
+                daa_file: input.clone(),
+                output: output.clone(),
+                outfmt: vec![b"tab".to_vec(), b"qseqid".to_vec(), field.to_vec()],
+                max_target_seqs: 25,
+                toppercent: None,
+                forward_only: false,
+                report_unaligned: false,
+                sam_qlen_field: false,
+                header: vec![],
+                invocation: Vec::new(),
+                threads: 1,
+                qnum_offset: 0,
+                snum_offset: 0,
+                verbosity: 0,
+            })
+            .unwrap_err();
+            assert!(error.to_string().ends_with("is not supported for the DAA format."));
+        }
 
         run_tabular(&ViewConfig {
             file_buffer_size: 67_108_864,
@@ -1353,8 +1398,6 @@ mod tests {
                 b"qseqid".to_vec(),
                 b"sseqid".to_vec(),
                 b"score".to_vec(),
-                b"qnum".to_vec(),
-                b"snum".to_vec(),
             ],
             max_target_seqs: 25,
             toppercent: None,
@@ -1377,9 +1420,7 @@ mod tests {
                 "[\n\t{\n",
                 "\t\"qseqid\":\"query0\",\n",
                 "\t\"sseqid\":\"ref0\",\n",
-                "\t\"score\":30,\n",
-                "\t\"qnum\":10,\n",
-                "\t\"snum\":18446744073709551614\n",
+                "\t\"score\":30\n",
                 "\t}\n]"
             )
         );

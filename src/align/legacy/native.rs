@@ -414,6 +414,15 @@ impl BandedSwipeBackend<[u8]> for NativeBackend<'_> {
                 frames[0].len() as u32,
                 hsp.target_seq.len() as u32,
             );
+            // The 3-frame builders never set corrected_bitscore, so a
+            // single-block `-F` search printed 0.0 while the blocked join
+            // (`Hsp(IntermediateRecord)`) computes it from the HSP's frame
+            // length (upstream does the same; UPSTREAM_BUGS.md, round 17).
+            hsp.corrected_bit_score = self.matrix.bitscore_corrected(
+                hsp.score,
+                frames[(hsp.frame.max(0) % 3) as usize].len() as u32,
+                hsp.target_seq.len() as u32,
+            );
             self.report_cutoff(hsp.score, hsp.evalue)
         });
         hsps

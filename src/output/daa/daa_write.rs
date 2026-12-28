@@ -38,6 +38,10 @@ pub struct DaaRunMetadata {
     pub matrix: Vec<u8>,
     pub mode: u32,
     pub aligned_queries: u64,
+    /// Frameshift penalty of a blastx `-F` search (0 otherwise), stored in
+    /// the header's `reserved1` so `view` can compute e-values with the
+    /// query length the search used (round 17 DV-3; upstream writes 0).
+    pub frame_shift: i32,
 }
 
 /// C++ `init_daa(OutputFile&)`.
@@ -129,6 +133,7 @@ where
     header.block_type[0] = daa::BlockType::Alignments as u8;
     header.block_type[1] = daa::BlockType::RefNames as u8;
     header.block_type[2] = daa::BlockType::RefLengths as u8;
+    header.reserved1 = metadata.frame_shift;
 
     terminate_aln_block(writer, &mut header)?;
     let count = db.dict_size();
@@ -281,6 +286,7 @@ mod tests {
             matrix: "BLOSUM62".into(),
             mode: 2,
             aligned_queries: 7,
+            frame_shift: 0,
         };
 
         finish_daa_from_sequence_file(&mut output, &db, &metadata).unwrap();

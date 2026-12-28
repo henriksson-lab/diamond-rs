@@ -121,6 +121,17 @@ impl Default for Hsp {
 }
 
 impl Hsp {
+    /// True when the transcript holds a frameshift op (a blastx `-F` HSP).
+    pub fn has_frameshift(&self) -> bool {
+        self.transcript.data().iter().any(|op| {
+            !op.is_terminator()
+                && matches!(
+                    op.op(),
+                    EditOperation::FrameshiftForward | EditOperation::FrameshiftReverse
+                )
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1134,16 +1145,25 @@ impl Hsp {
             // larger `length` (lower pident) in blocked, iterated and DAA
             // view output than in a single-block run (UPSTREAM_BUGS.md,
             // round 14). Count only real columns, as the builders do.
-            if !matches!(
+            let frameshift = matches!(
                 it.op(),
                 EditOperation::FrameshiftForward | EditOperation::FrameshiftReverse
-            ) {
+            );
+            if !frameshift {
                 length += 1;
             }
             let frame = query_pos.frame.index() as usize;
-            if frame >= query.len()
-                || query_pos.translated < 0
-                || query_pos.translated as usize >= query[frame].len()
+            // A frameshift op reads no query letter: the 3-frame DP can place
+            // it at `(frame, len(frame))`, one codon past a shorter frame,
+            // right before a final match in the longer frame (`.../1`).
+            // Upstream checks every op (`hssp.cpp:78-80`) and rejects such
+            // valid alignments in `view` and in the blocked join
+            // (UPSTREAM_BUGS.md, round 17). Only ops that read or advance the
+            // query are checked; the end check below still bounds the walk.
+            if !frameshift
+                && (frame >= query.len()
+                    || query_pos.translated < 0
+                    || query_pos.translated as usize >= query[frame].len())
             {
                 return Err("Query sequence index out of bounds.".to_string());
             }

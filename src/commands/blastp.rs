@@ -2749,6 +2749,7 @@ impl NativeSearchWriter {
                     },
                     mode: self.query_mode as u32,
                     aligned_queries: self.aligned_queries,
+                    frame_shift: self.config.frame_shift,
                 },
             )?;
         } else if let Some(format) = self.context_format {
@@ -7117,6 +7118,7 @@ fn run_impl(
                 crate::basic::value::AlignMode::BLASTP as u32
             },
             aligned_queries,
+            frame_shift: config.frame_shift,
         };
         finish_daa_from_sequence_file_bytes(writer, &dictionary, &metadata)?;
         writer.close()?;

@@ -104,14 +104,17 @@ impl Reduction {
         map8b[STOP_LETTER as u8 as usize] = (size + 1) as Letter;
         map8b[DELIMITER_LETTER as u8 as usize] = (size + 1) as Letter;
 
-        // C++ `Shape::set_seed` uses `SEQ_MASK`, stripping annotation bits
-        // before validating/reducing the biological residue. Precompute that
-        // exact mapping for every byte; X/stop/delimiter still map to MASK.
+        // C++ `enum_seeds` reduces through `Reduction::map_` (`basic.cpp:277`:
+        // zero-filled, MASK and STOP -> MASK_LETTER) and
+        // `Shape::set_seed_reduced` rejects only MASK_LETTER, so B, J, Z
+        // (and codes 25-30) seed as bucket 0 like the left-most filter's
+        // `is_amino_acid` check and the query-indexed path. Annotation bits
+        // are stripped first (`SEQ_MASK`); delimiter is masked for safety.
         let mut seed_map8 = [MASK_LETTER; 256];
         for byte in 0..256usize {
             let letter = byte & super::value::LETTER_MASK as usize;
-            if letter < TRUE_AA as usize {
-                seed_map8[byte] = map8[letter];
+            if super::value::is_amino_acid(letter as Letter) {
+                seed_map8[byte] = map[letter] as Letter;
             }
         }
 
@@ -261,12 +264,19 @@ mod tests {
         for byte in 0u16..=255 {
             let raw = byte as u8 as Letter;
             let letter = raw & super::super::value::LETTER_MASK;
-            let expected = if letter < TRUE_AA as Letter {
-                reduction.reduce(letter) as Letter
-            } else {
+            let expected = if letter == MASK_LETTER
+                || letter == super::super::value::STOP_LETTER
+                || letter == super::super::value::DELIMITER_LETTER
+            {
                 MASK_LETTER
+            } else {
+                reduction.reduce(letter) as Letter
             };
             assert_eq!(reduction.reduce_seed_letter(raw), expected);
+        }
+        // B (20), J (21), Z (22) seed as bucket 0, as upstream's `map_`.
+        for letter in 20..23 {
+            assert_eq!(reduction.reduce_seed_letter(letter), 0);
         }
     }
 

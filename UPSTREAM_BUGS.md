@@ -882,3 +882,35 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 - Upstream location: `src/util/escape_sequences.h` (XML table: only `<`, `>`, `&`, `'`, `"`), used for every XML title (`output/xml_format.cpp`).
 - Reproduction (verified on upstream arm64, round 16): a database title `s1 desc\x1fone\x0btwo` (`work/fuzz3/x/ctl.fa`), `blastp -q q.fa -d ctl.fa -f 5`: `<Hit_def>desc^_one^Ktwo</Hit_def>`; `xml.dom.minidom` reports "not well-formed (invalid token)". Query titles and `view -f 5` are affected the same way.
 - XML 1.0 cannot contain bytes 0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F at all, not even as character references. The port writes U+FFFD (REPLACEMENT CHARACTER) for each of them in XML titles; TAB, LF and CR and every other byte are written as before.
+
+## Additional upstream bugs found in audit round 17
+
+### Low `-F` penalties: valid frameshift HSPs rejected with "Query sequence index out of bounds" in `view` and blocked searches (R17-RV-1)
+- Upstream location: `src/basic/hssp.cpp:77-80`, `HspContext::parse`: `if (!query.in_bounds(i.query_pos)) throw` runs before every transcript op, frameshift ops included. The 3-frame DP can end an alignment with `.../1`: a reverse frameshift whose query position is `(frame, len(frame))`, one codon past the end of a shorter frame, then a final match in the longer frame. The frameshift op reads no query letter, so the alignment is valid (the single-block search prints it), but `parse` rejects it. `parse` runs in `view` and in the join of runs with several reference blocks (also `--iterate`). It needs a frameshift penalty below about 11; `-F 15` does not hit it.
+- Reproduction (verified on upstream arm64, round 17; `tests/data/round17/r6.fna` against `r6_targets.faa`): `blastx -F 1` prints 25 rows; the same with `-b 0.000001 -c 1` exits 1 with "Error: Query sequence index out of bounds." and no output; `-f 100` then `view` fails the same way (with threads upstream aborts, rc 134). The audit saw it with `-F 1/2/3/5` on 12 of 200 and 3 of 40 reads of two read sets.
+- The port checks bounds only for ops that read or advance the query and keeps the end-of-alignment check (end position `<=` frame length), so corrupt DAA records are still refused. `view` and blocked output now equal the single-block search.
+
+### XML `BlastOutput_query-def` is cut inside an entity (R17-RV-2)
+- Upstream location: `src/output/xml_format.cpp:125-128`, `escaped.substr(0, fqn.find('\1'))`: the position of the first `\x01` in the raw first query title is applied to the escaped title, which is longer when an `&`, `<`, `>`, `'` or `"` precedes the `\x01`.
+- Reproduction (verified on upstream arm64, round 17): query title `q1 prot A&B\x01q2 other`, `blastp -f 5` prints `<BlastOutput_query-def>q1 prot A&a</BlastOutput_query-def>` (the `Iteration_query-def` is right); `xml.dom.minidom` reports "not well-formed (invalid token)" at that line. With the port's round-16 control-character replacement (U+FFFD, 3 bytes) the same cut could split a UTF-8 sequence.
+- The port cuts the raw title at the first `\x01` and escapes the result. Titles without an escapable or control byte before a `\x01` are unchanged.
+
+### `view` prints wrong `qnum`, `snum`, `corrected_bitscore` and an empty `full_sseq` (DV-2)
+- Upstream location: `src/output/daa/daa_record.h:59-70`: the view `HspContext` gets query OID 0 and the DAA target-dictionary index as subject OID; the DAA match never sets `corrected_bit_score`, and a DAA stores no subject sequences.
+- Reproduction (verified on upstream arm64, round 17; `tests/data/round17/chim3_1083.fna` against `chim3_targets.faa`, plain blastx): the search prints `qnum`/`snum`/`corrected_bitscore` `0 11 126` and `0 16 126` for the first two rows; `view` of its DAA prints `0 0 0.0` and `0 1 0.0`, and an empty `full_sseq`. `snum` is the order of first appearance in the DAA (it also changes with `-b` and `--iterate`). A DAA holds only aligned queries and not their input positions, so `qnum` is 0 for every row.
+- The port refuses `qnum`, `snum` and `full_sseq` in `view` ("Output field qnum is not supported for the DAA format."), as both programs refuse taxonomy fields, and computes `corrected_bitscore` from the score and the frame and subject lengths, as the search does.
+
+### `view` computes blastx e-values with the frame +1 length for every frame (DV-3)
+- Upstream location: `src/output/daa/daa_record.cpp:94`, `score_matrix.evalue(score, parent_.context[0].size(), subject_len)`. The search uses the HSP's own frame length (the 3-frame `-F` DP uses the strand's first frame, whose length equals frame +1's).
+- Reproduction (verified on upstream arm64, round 17; `chim3_1083.fna`, 1083 nt, frame -1 361 letters, frame -3 360): the frame -3 HSP has e-value 2.89e-21 in the search and 2.92e-21 in `view` of the DAA. On the audit's 200-read set, 475 of 1228 rows differ (all in frames 2/3/-2/-3; `view` always larger).
+- The port uses the HSP's frame length, except for `-F` searches. A `-F` DAA written by the port records the frameshift penalty in header2 `reserved1` (upstream writes 0 there and ignores it); for DAAs without it, an HSP with a frameshift op counts as `-F`. `view` e-values then equal the search for port-written DAAs. Frameshift-free frame 2/3 HSPs of an upstream-written `-F` DAA get the own-frame e-value (a one-codon length difference).
+
+### Single-block blastx `-F` prints `corrected_bitscore` 0.0
+- Upstream location: the 3-frame builder (`src/dp/swipe/banded_3frame_swipe.cpp`, called from `src/align/legacy/banded_swipe_pipeline.cpp`) never sets `corrected_bit_score`; the join of several reference blocks rebuilds the HSP with `Hsp(IntermediateRecord)`, which computes it from the score and the frame and subject lengths.
+- Reproduction (verified on upstream arm64, round 17; `chim3_1083.fna` against `chim3_targets.faa`, `-F 15 -f 6 qseqid sseqid qframe evalue corrected_bitscore`): `chim3 p143 -2 2.17e-44 0.0`; with `-b 0.000001 -c 1`: `... 150`.
+- The port computes it in the single-block `-F` path too (same formula as the join), so single-block, blocked and `view` agree. Same class as the round-2 decision for `normalized_bitscore`/`approx_pident` with `-F`.
+
+### comp-based-stats 2-4 with `--max-hsps` other than 1 fail with "Traceback with adjusted matrix not supported"
+- Upstream location: `src/dp/swipe/full_swipe.h:103-104` throws for a target with a composition-adjusted matrix. With `--max-hsps` != 1 the alternative-HSP search reaches the full-matrix traceback also without `--ext full` (R5-3 covers `--ext full`).
+- Reproduction (verified on upstream arm64, round 17; the blastp-parity-final `d2/qs.faa` against `d2/db.dmnd`, `-p 4`): `--comp-based-stats 2 --max-hsps 0`, `--comp-based-stats 2 --max-hsps 3`, `--comp-based-stats 3 --max-hsps 0` and `--comp-based-stats 4 --max-hsps 0` exit 1 with that message and no output; `--comp-based-stats 1 --max-hsps 0` and `--comp-based-stats 2` complete.
+- The port completes (236 rows for `--comp-based-stats 2 --max-hsps 0`).

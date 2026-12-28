@@ -217,6 +217,7 @@ impl DaaHeader2 {
             daa.mode(),
         );
         h.set_matrix_name_bytes(daa.score_matrix_bytes());
+        h.reserved1 = daa.frame_shift();
         h.block_type[0] = BlockType::Alignments as u8;
         h.block_type[1] = BlockType::RefNames as u8;
         h.block_type[2] = BlockType::RefLengths as u8;
@@ -531,6 +532,12 @@ impl<N: DaaName> DaaFile<N> {
     /// Matches C++ `DAAFile::mismatch_penalty()`.
     pub fn mismatch_penalty(&self) -> i32 {
         self.h2.penalty
+    }
+
+    /// Frameshift penalty of the search that wrote the file: the port stores
+    /// it in `reserved1` (0 = no `-F`, and for every upstream-written file).
+    pub fn frame_shift(&self) -> i32 {
+        self.h2.reserved1
     }
 
     /// Matches C++ `DAAFile::query_records()`.
@@ -946,9 +953,21 @@ impl<'a, N: DaaName> Iterator for DaaMatchIterator<'a, N> {
         ) {
             return Some(Err(e));
         }
-        hsp.evalue =
-            self.score_matrix
-                .evalue(hsp.score, self.parent.context[0].len() as u32, subject_len);
+        // The search computes e-values with the HSP's own frame length,
+        // except the 3-frame (`-F`) DP, which uses the strand's first frame
+        // (the same length for both strands). Upstream view uses frame +1
+        // for every HSP (`daa_record.cpp:94`), so blastx view e-values of
+        // frames 2/3 differed from the search (UPSTREAM_BUGS.md, round 17).
+        // A `-F` search is recognised by the header (port-written files) or
+        // by a frameshift op in the transcript (upstream-written files).
+        let query_len = if self.file.frame_shift() != 0 || hsp.has_frameshift() {
+            self.parent.context[0].len()
+        } else {
+            self.parent.context[hsp.frame as usize].len()
+        };
+        hsp.evalue = self
+            .score_matrix
+            .evalue(hsp.score, query_len as u32, subject_len);
         hsp.bit_score = self.score_matrix.bitscore(hsp.score as f64);
         let parsed = DaaMatch {
             hsp,
@@ -1183,6 +1202,12 @@ pub fn view_query_tabular_with_options<N: DaaName>(
     );
 
     context.query_source = Some(r.query_source().to_vec());
+    // Upstream view printed 0 for corrected_bitscore; compute it as the
+    // search and the join do (score, frame length, subject length).
+    let corrected_bitscore = file.mode() != AlignMode::BLASTN as u32
+        && format
+            .fields
+            .contains(&crate::output::format::FieldId::CorrectedBitScore);
 
     for m in first.into_iter().map(Ok).chain(matches) {
         let m = m?;
@@ -1199,6 +1224,15 @@ pub fn view_query_tabular_with_options<N: DaaName>(
             break;
         }
         context.hsp = m.hsp;
+        if corrected_bitscore {
+            let frame_len = r
+                .context
+                .get(context.hsp.frame as usize)
+                .map_or(0, Vec::len);
+            context.hsp.corrected_bit_score = score_matrix
+                .try_bitscore_corrected(context.hsp.score, frame_len as u32, m.subject_len)
+                .map_err(str::to_string)?;
+        }
         context.subject_oid = m.subject_id as u64;
         context.subject_len = m.subject_len as i32;
         context.target_title.clear();

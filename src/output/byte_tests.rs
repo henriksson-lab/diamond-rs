@@ -130,7 +130,7 @@ fn pairwise_query_intro_uses_source_info_c_string_extent() {
     assert_eq!(out, b"Query= q\xff\n\nLength=1\n\n");
 }
 #[test]
-fn xml_headers_keep_raw_database_and_source_preescape_cut_position() {
+fn xml_headers_keep_raw_database_and_cut_query_def_before_escaping() {
     let mut out = Vec::new();
     super::xml::print_header_bytes(
         &mut out,
@@ -147,11 +147,11 @@ fn xml_headers_keep_raw_database_and_source_preescape_cut_position() {
     assert!(out
         .windows(b"<BlastOutput_db>db\xff<&</BlastOutput_db>".len())
         .any(|x| x == b"<BlastOutput_db>db\xff<&</BlastOutput_db>"));
-    // Source takes escaped.substr(0, original.find('\1')), not the escaped
-    // position. This deliberately preserves its literal byte-count quirk.
+    // Source takes escaped.substr(0, original.find('\1')), cutting inside
+    // the entity (`&l`); the port cuts the raw title first (round 17 RV-2).
     assert!(out
-        .windows(b"<BlastOutput_query-def>&l</BlastOutput_query-def>".len())
-        .any(|x| x == b"<BlastOutput_query-def>&l</BlastOutput_query-def>"));
+        .windows(b"<BlastOutput_query-def>&lt;\xff</BlastOutput_query-def>".len())
+        .any(|x| x == b"<BlastOutput_query-def>&lt;\xff</BlastOutput_query-def>"));
 }
 #[test]
 fn legacy_context_bridge_checks_utf8_instead_of_replacing_bytes() {
