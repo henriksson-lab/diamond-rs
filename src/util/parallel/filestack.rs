@@ -4,7 +4,8 @@ use crate::util::io::source_c_path;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT_FILE_NAME: &str = "default_stack.idx";
@@ -13,17 +14,71 @@ const MINIMUM_LINE_LENGTH: usize = 8;
 
 /// A newline-delimited, file-backed LIFO stack.
 ///
-/// The process-local mutex corresponds to the C++ `mtx_`; `File::lock` adds
-/// the operating-system advisory lock used by the original `fcntl`/
-/// `LockFileEx` implementation, so distinct `FileStack` instances and
-/// processes serialize compound operations such as `fetch_add`.
+/// Compound operations such as `fetch_add` hold two locks: a process-local
+/// mutex (the C++ `mtx_`) and the operating-system lock of the original,
+/// a POSIX record lock (`fcntl(F_SETLKW)`) on Unix and `LockFileEx` on
+/// Windows. Record locks are what network and cluster file systems (NFS,
+/// Lustre) coordinate between hosts, which is where `--multiprocessing`
+/// workers run.
+///
+/// POSIX record locks belong to the process, not to the descriptor: a
+/// second lock request from the same process succeeds at once, and closing
+/// any descriptor of the file releases the process's lock. On Unix the
+/// process-local mutex is therefore shared by every `FileStack` open on the
+/// same file (device and inode) in this process, and a `FileStack` closes
+/// its descriptor only while holding that mutex, so no descriptor of a
+/// locked file is closed while the lock is held. Code outside `FileStack`
+/// must not open and close a stack file while another thread of the process
+/// operates on it.
 #[derive(Debug)]
 pub struct FileStack {
     file_name: PathBuf,
-    file: Mutex<File>,
+    // Dropped explicitly, under `process_lock` (see `Drop`).
+    file: ManuallyDrop<Mutex<File>>,
     max_line_length: usize,
-    mtx: Mutex<()>,
+    process_lock: Arc<Mutex<()>>,
     errors: crate::util::io::IoErrorOwner,
+}
+
+impl Drop for FileStack {
+    fn drop(&mut self) {
+        let _guard = self
+            .process_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // SAFETY: `file` is not used after this point.
+        unsafe { ManuallyDrop::drop(&mut self.file) };
+    }
+}
+
+/// Process-local mutex shared by every `FileStack` open on `file`'s inode.
+#[cfg(unix)]
+fn process_lock_for(file: &File) -> std::io::Result<Arc<Mutex<()>>> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<(u64, u64), Weak<Mutex<()>>>>> = OnceLock::new();
+    let metadata = file.metadata()?;
+    let key = (metadata.dev(), metadata.ino());
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // An inode is not reused while a descriptor keeps it open, so a live
+    // entry always belongs to the same file.
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
+}
+
+/// `LockFileEx` locks belong to the handle, so a per-instance mutex suffices.
+#[cfg(not(unix))]
+fn process_lock_for(_file: &File) -> std::io::Result<Arc<Mutex<()>>> {
+    Ok(Arc::new(Mutex::new(())))
 }
 
 impl Default for FileStack {
@@ -103,11 +158,19 @@ impl FileStack {
                     )))
                     .unwrap_err()
             })?;
+        let process_lock = process_lock_for(&file).map_err(|error| {
+            errors
+                .capture::<()>(Err(std::io::Error::other(format!(
+                    "could not open file {}: {error}",
+                    file_name.display()
+                ))))
+                .unwrap_err()
+        })?;
         Ok(Self {
             file_name,
-            file: Mutex::new(file),
+            file: ManuallyDrop::new(Mutex::new(file)),
             max_line_length: maximum_line_length.max(MINIMUM_LINE_LENGTH),
-            mtx: Mutex::new(()),
+            process_lock,
             errors,
         })
     }
@@ -245,6 +308,29 @@ impl FileStack {
                 .collect();
             self.push_non_locked_bytes(file, value)?;
             Ok(lines)
+        })
+    }
+
+    /// Reads every line and, under the same lock, pushes the line `decide`
+    /// returns, if any.
+    pub fn update_locked<T>(
+        &self,
+        decide: impl FnOnce(&[Vec<u8>]) -> Result<(T, Option<Vec<u8>>), String>,
+    ) -> Result<T, String> {
+        self.with_lock(|file| {
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            let lines: Vec<Vec<u8>> = data
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            let (value, push) = decide(&lines)?;
+            if let Some(line) = push {
+                self.push_non_locked_bytes(file, &line)?;
+            }
+            Ok(value)
         })
     }
 
@@ -509,7 +595,7 @@ impl FileStack {
         &self,
         operation: impl FnOnce(&mut File) -> Result<T, String>,
     ) -> Result<T, String> {
-        let _thread_lock = self.mtx.lock().map_err(|e| e.to_string())?;
+        let _process_lock = self.process_lock.lock().map_err(|e| e.to_string())?;
         let mut file = self.file.lock().map_err(|e| e.to_string())?;
         lock_file(&file).map_err(|e| {
             self.message_error(b"could not put lock on file ", format!(": {e}").as_bytes())
@@ -526,29 +612,37 @@ impl FileStack {
     }
 }
 
-/// Exclusive advisory lock on the whole file (equivalent of `File::lock`,
-/// which is only stable since Rust 1.89).
+/// C++ `FileStack::lock`: an exclusive POSIX record lock on the whole file
+/// (`fcntl(F_SETLKW)`), waiting until it is granted.
 #[cfg(unix)]
 fn lock_file(file: &File) -> std::io::Result<()> {
+    set_record_lock(file, libc::F_WRLCK as libc::c_short)
+}
+
+/// C++ `FileStack::unlock`.
+#[cfg(unix)]
+fn unlock_file(file: &File) -> std::io::Result<()> {
+    set_record_lock(file, libc::F_UNLCK as libc::c_short)
+}
+
+#[cfg(unix)]
+fn set_record_lock(file: &File, kind: libc::c_short) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `flock` is plain old data; all-zero is a valid value.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    lock.l_start = 0;
+    lock.l_len = 0; // the whole file, however long it grows
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        // SAFETY: valid descriptor and a pointer to an initialized `flock`.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLKW, &lock) } != -1 {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
         if err.kind() != std::io::ErrorKind::Interrupted {
             return Err(err);
         }
-    }
-}
-
-#[cfg(unix)]
-fn unlock_file(file: &File) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -674,6 +768,62 @@ mod tests {
         }
         assert_eq!(first.top_i64().unwrap(), 200);
         drop((first, second));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Record locks are per process: concurrent processes, each with several
+    /// instances on the file and threads that open and close further
+    /// instances (closing a descriptor drops a process's POSIX lock), still
+    /// serialize every `fetch_add`.
+    #[test]
+    fn record_lock_serializes_processes_with_concurrent_closes() {
+        const CHILD: &str = "DIAMOND_FILESTACK_LOCK_CHILD";
+        const ADDS: i64 = 300;
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = PathBuf::from(path);
+            let shared = Arc::new(FileStack::new(&path));
+            let adder = {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..ADDS {
+                        shared.fetch_add_one().unwrap();
+                    }
+                })
+            };
+            let churn = std::thread::spawn(move || {
+                for _ in 0..ADDS {
+                    let stack = FileStack::new(&path);
+                    stack.fetch_add_one().unwrap();
+                    drop(stack);
+                    let _ = FileStack::new(&path).size().unwrap();
+                }
+            });
+            adder.join().unwrap();
+            churn.join().unwrap();
+            return;
+        }
+        let path = path("record-lock");
+        let _ = std::fs::remove_file(&path);
+        let name = format!(
+            "{}::record_lock_serializes_processes_with_concurrent_closes",
+            module_path!().split_once("::").unwrap().1
+        );
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name, "--test-threads=1", "--quiet"])
+                    .env(CHILD, &path)
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let stack = FileStack::new(&path);
+        assert_eq!(stack.top_i64().unwrap(), 4 * ADDS);
+        drop(stack);
         std::fs::remove_file(path).unwrap();
     }
 

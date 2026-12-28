@@ -3811,3 +3811,108 @@ Findings: `findings24/emulation-sweep.md` (ES-1..ES-5), `round23-review.md`
   `bp_edge` differs in 919 of 3209 binary corrected bit scores by <= 3 ULP
   (ES-1). Every new `-p 1` output equals its `-p 2` output (for SAM, apart
   from the `@PG` line).
+
+## Round 25 (2026-12-28)
+
+### Round 25
+- **MP-2 (High, fixed; upstream bug): `--un`, `--al` and
+  `--unaligned-targets` with several `--multiprocessing` workers.** Every
+  worker wrote these files from the chunks it had searched itself, so the
+  last writer won. They are now computed in the join, not refused: a worker
+  records per reference chunk the queries with an HSP and the targets
+  returned by extension (`ref_aligned_<q>_<c>`, the same criteria as the
+  single-process `aligned[]` and `UnalignedTargets::mark_capture`, before
+  cross-block culling). The join of block q writes the block's FASTA/FASTQ
+  records and target OIDs to pieces (`aux_un_<q>`, `aux_al_<q>`,
+  `aux_targets_<q>`). Under the `aux_done` stack lock, the join that
+  completes the set of query blocks concatenates the pieces into the
+  user's `--un`/`--al` paths and writes `--unaligned-targets` from the
+  union of the target pieces, then records its block. A join redone after
+  `--mp-recover` finds its block recorded and does not write again; a crash
+  during the final write leaves the block unrecorded, so the redone join
+  writes it. Workers no longer create the main `--un`/`--al` files.
+  Result: byte-identical to a single-process run (q.faa/q2.faa/blastx
+  q.fna, 1-3 workers, `--unfmt fastq`, `-k 1`). UPSTREAM_BUGS.md, round 25.
+- **MP-3 (High, fixed; upstream bug): no check that workers match the
+  `--mp-init` run.** `--mp-init` writes `mp_manifest` (database sequence
+  and letter counts, reference chunk count and partition hash, query mode,
+  output format hash, `--mp-self`, which auxiliary outputs are set, query
+  block count, and per block its sequence count and FNV-1a hash of titles
+  and source letters; plus a job id). Values are content-based, not paths,
+  so workers on other hosts may use local copies. Workers check the static
+  entries at start and each query block as they load it, and fail with a
+  message naming the key. A join first checks that the job id is
+  unchanged. `--mp-init` in a directory whose manifest differs refuses
+  while that run has an unjoined block (its `join_done_<q>` is empty) and
+  says how to discard it; the same run, or a finished other run, is reset
+  as before (SS-1). Options that change only the alignments (`-e`, `-k`,
+  sensitivity) are not in the manifest: mixing them gives a consistent but
+  mixed result, as upstream, rather than lost chunks. A worker in a
+  directory without a manifest (never initialized) is now an error rather
+  than a silent no-op.
+- **MP-1 (Medium, fixed): false "query block N is incomplete" warning.**
+  `interrupted_blocks` reads the parallelizer logs before and after the
+  work lists; a listed chunk is interrupted only if neither read shows a
+  running owner and no `SEARCH END` for it appeared between the reads.
+  `claim_reference` now logs `SEARCH BEGIN` before it lists the chunk in
+  `align_wip`, so a listed chunk's owner is always in the second read.
+  Interrupted joins (`join_wip` with no running `JOIN BEGIN` owner) are
+  reported too. The `mismatch.sh` repro (2 workers) warned in 4 of 6 runs
+  and the 3-worker battery in 6 of 15; now none.
+- **MP-4 (Medium, fixed): out-of-bounds panic on a join with out-of-range
+  query ids.** `QueryChunk::query` returns an error for an id beyond the
+  block, as does the auxiliary merge. With the manifest such files can only
+  come from corruption.
+- **MP-5 (Medium, fixed; upstream bug): an interrupted join was
+  unrecoverable.** The `ref_dict` files are removed with the `ref_block`
+  (and `ref_aligned`) files after `finish_join`; open errors of these files
+  name the path. After a failed join, `--mp-recover` and a new worker
+  produce the complete, identical output.
+- **Locking (Low, changed): `fcntl` record locks.** `FileStack` used
+  `flock`; it now uses `fcntl(F_SETLKW)` whole-file write locks like
+  upstream, which is what NFS and Lustre coordinate between hosts. POSIX
+  locks are per process and are dropped when the process closes any
+  descriptor of the file, so all `FileStack`s on one inode in a process
+  share one process-local mutex (registry keyed by device and inode), and a
+  `FileStack` closes its descriptor only while holding it. Windows keeps
+  `LockFileEx` with a per-instance mutex. Pinned by
+  `filestack::tests::record_lock_serializes_processes_with_concurrent_closes`
+  (two child processes, each with an adder thread and a thread that opens,
+  uses and closes further instances: every `fetch_add` counted) and the
+  concurrent-worker test below.
+- **PM-6 (upstream only): `--target-indexed` with an index of another
+  shape count hangs upstream** (verified again: 30 s, no CPU, killed); the
+  port errors at once. UPSTREAM_BUGS.md, round 25. No port change.
+- **realign `approx_pident` 88.4 vs 88.5 (accepted, not a tie).**
+  `F236_3 F236_2` has the same score (3103), ranges (667/661) and `pident`
+  (89.8) in both. `approx_id` = 3103/667 * 16.56 + 11.41 is exactly 88.45
+  in real arithmetic; unfused double arithmetic gives 88.44999999999999
+  (prints 88.4) and a fused multiply-add gives 88.45 (prints 88.5). The
+  upstream build contracts the expression to an FMA. This is compiler
+  floating-point contraction, which the round 23/24 policy does not
+  emulate.
+- Tests: `native_round25_cli::concurrent_workers_write_complete_auxiliary_outputs`
+  (3 concurrent workers, `--un/--al/--unaligned-targets` and the joined
+  output byte-equal to single-process; no "incomplete" warning),
+  `manifest_mismatch_is_an_error` (missing manifest, other `-b`, other
+  queries, other auxiliary options, second job's `--mp-init` refused while
+  the first is unfinished, allowed after),
+  `interrupted_join_is_recoverable_and_bad_query_ids_are_errors` (failed
+  join keeps dictionaries; next worker warns; corrupted query id is an
+  error, not a panic; recovery gives the single-process output), and
+  `run::multiprocessing::tests::manifest_round_trip_and_reinitialization`.
+
+### Round 25 verification (multiprocessing fixes)
+- `cargo test --release -j 4 --no-fail-fast`: 2174 passed, 0 failed.
+  `cargo build --all-targets --all-features -j 4` and `cargo check --target
+  x86_64-apple-darwin --all-targets -j 2` succeed.
+- `work/fix38/scripts/cmp.sh` (reference `work/fix38/base_diamond` = HEAD
+  efec021 build; the fix37 69-case set, plus single-process `--un/--al/
+  --unaligned-targets` at `-p 1/2`): every non-multiprocessing output is
+  byte-identical, except that `bp_f101` differs only in the `@PG CL:` line,
+  which echoes the output path.
+- Multiprocessing repros (`work/fix38/scripts`): the `batt1` battery gives
+  the same outputs as the audit run and prints no warning; `mismatch`
+  (mm3) and `shared` now fail with the manifest errors (the matching job
+  completes); `joinfail` recovers to the single-process output; `killrec`
+  at 1/2/3 s is identical.

@@ -77,14 +77,16 @@ impl MultiprocessingQueues {
         else {
             return Ok(None);
         };
+        let chunk =
+            to_chunk(&record).map_err(|error| self.errors.finish::<()>(Err(error)).unwrap_err())?;
+        // Logged before the chunk is listed as in progress, so that
+        // `interrupted_blocks` always finds the owner of a listed chunk.
+        self.parallelizer
+            .log(&format!("SEARCH BEGIN {} {}", queues.query, chunk.i))
+            .map_err(|error| self.errors.finish::<()>(Err(error)).unwrap_err())?;
         queues
             .wip
             .push_string(&record)
-            .map_err(|error| self.errors.finish::<()>(Err(error)).unwrap_err())?;
-        let chunk =
-            to_chunk(&record).map_err(|error| self.errors.finish::<()>(Err(error)).unwrap_err())?;
-        self.parallelizer
-            .log(&format!("SEARCH BEGIN {} {}", queues.query, chunk.i))
             .map_err(|error| self.errors.finish::<()>(Err(error)).unwrap_err())?;
         Ok(Some((record, chunk)))
     }
@@ -188,6 +190,257 @@ fn completes_chunk_set(before: &[Vec<u8>], added: i32, reference_count: usize) -
     mark(added) && distinct + 1 == reference_count
 }
 
+/// File in `--parallel-tmpdir` written by `--mp-init` (not in the source).
+pub const MANIFEST_FILE: &str = "mp_manifest";
+
+/// Identity of the run `--mp-init` set up in a `--parallel-tmpdir`: the
+/// database, its reference chunks, every query block and the options that
+/// shape the work files, as ordered `key=value` lines, plus a job id that
+/// changes with every `--mp-init`. The source checks nothing, so a worker
+/// with another `-b`, other queries or another database, or the workers of
+/// two jobs sharing one directory, silently lose results (round 25 MP-3).
+/// Values are content-based rather than paths, so workers on other hosts
+/// may use their own copies of the inputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Manifest {
+    pub job: String,
+    pub entries: Vec<(String, String)>,
+}
+
+/// FNV-1a, a stable hash for identity checks between processes and hosts.
+#[derive(Clone, Copy, Debug)]
+pub struct StableHash(u64);
+
+impl Default for StableHash {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl StableHash {
+    pub fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self
+    }
+    /// A length-prefixed field, so adjacent fields cannot run together.
+    pub fn field(&mut self, bytes: &[u8]) -> &mut Self {
+        self.bytes(&(bytes.len() as u64).to_le_bytes()).bytes(bytes)
+    }
+    pub fn finish(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+impl Manifest {
+    pub fn path(directory: &Path) -> PathBuf {
+        directory.join(MANIFEST_FILE)
+    }
+
+    pub fn push(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.entries.push((key.into(), value.into()));
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn query_block_key(query: usize) -> String {
+        format!("query_block_{query}")
+    }
+
+    pub fn query_blocks(&self) -> io::Result<usize> {
+        self.get("query_blocks")
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| io::Error::other(format!("Invalid {MANIFEST_FILE}: no query_blocks entry")))
+    }
+
+    pub fn read(directory: &Path) -> io::Result<Option<Self>> {
+        let path = Self::path(directory);
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "Error reading file {}: {error}",
+                    path.display()
+                )))
+            }
+        };
+        let mut manifest = Self::default();
+        for line in String::from_utf8_lossy(&text).lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(io::Error::other(format!(
+                    "Invalid multiprocessing manifest {}",
+                    path.display()
+                )));
+            };
+            if key == "job" {
+                manifest.job = value.to_owned();
+            } else {
+                manifest.push(key, value);
+            }
+        }
+        Ok(Some(manifest))
+    }
+
+    /// Writes the manifest with a new job id, replacing any earlier one
+    /// atomically (rename).
+    pub fn write_new_job(&mut self, directory: &Path) -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        self.job = format!(
+            "{}_{}_{nanos}",
+            local_host_name().unwrap_or_default(),
+            std::process::id()
+        );
+        let mut text = format!("job={}\n", self.job);
+        for (key, value) in &self.entries {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+        let path = Self::path(directory);
+        let temporary = directory.join(format!("{MANIFEST_FILE}.{}", std::process::id()));
+        std::fs::write(&temporary, text)
+            .and_then(|()| std::fs::rename(&temporary, &path))
+            .map_err(|error| {
+                io::Error::other(format!("Error writing file {}: {error}", path.display()))
+            })
+    }
+
+    /// The first entry of `self` whose value in `other` differs or is
+    /// missing: (key, value in other, value in self).
+    pub fn first_difference<'a>(&'a self, other: &'a Self) -> Option<(&'a str, &'a str, &'a str)> {
+        self.entries.iter().find_map(|(key, value)| {
+            let theirs = other.get(key).unwrap_or("(none)");
+            (theirs != value).then_some((key.as_str(), theirs, value.as_str()))
+        })
+    }
+
+    /// Checks a worker's own value against the manifest.
+    pub fn check(&self, directory: &Path, key: &str, ours: &str) -> io::Result<()> {
+        let theirs = self.get(key).unwrap_or("(none)");
+        if theirs == ours {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "The --parallel-tmpdir {} was set up by --mp-init for a different run: {key} is \
+             {theirs} there but {ours} for this worker. Run every worker with the inputs and \
+             options given to --mp-init, or use a separate --parallel-tmpdir.",
+            directory.display()
+        )))
+    }
+
+    /// The manifest of a worker's directory, which must exist.
+    pub fn require(directory: &Path) -> io::Result<Self> {
+        Self::read(directory)?.ok_or_else(|| {
+            io::Error::other(format!(
+                "No multiprocessing run is set up in --parallel-tmpdir {} ({MANIFEST_FILE} is \
+                 missing): run with --mp-init first.",
+                directory.display()
+            ))
+        })
+    }
+
+    /// Fails when another `--mp-init` replaced the manifest since `job`.
+    pub fn check_job(directory: &Path, job: &str) -> io::Result<()> {
+        let current = Self::require(directory)?;
+        if current.job == job {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "The --parallel-tmpdir {} was set up again by another --mp-init while this worker \
+             was running; its results are incomplete.",
+            directory.display()
+        )))
+    }
+
+    /// Whether some query block of this run has not been joined.
+    pub fn unfinished(&self, directory: &Path) -> io::Result<bool> {
+        for query in 0..self.query_blocks()? {
+            let done = get_ref_part_file_name(directory, STACK_JOIN_DONE, query, "");
+            match std::fs::metadata(&done) {
+                Ok(metadata) if metadata.len() != 0 => (),
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// `--mp-init` in a directory that holds another run: refused while that
+/// run is unfinished, since resetting it would destroy its work.
+pub fn check_reinitialization(directory: &Path, new: &Manifest) -> io::Result<()> {
+    let Some(old) = Manifest::read(directory)? else {
+        return Ok(());
+    };
+    let Some((key, _, _)) = new
+        .first_difference(&old)
+        .or_else(|| old.first_difference(new))
+    else {
+        return Ok(());
+    };
+    if !old.unfinished(directory)? {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "The --parallel-tmpdir {} holds an unfinished multiprocessing run of different inputs \
+         or options ({key} differs). Use a separate --parallel-tmpdir for each run, or delete \
+         {} to discard the other run.",
+        directory.display(),
+        Manifest::path(directory).display()
+    )))
+}
+
+/// Per reference chunk: the queries of the block with an alignment and the
+/// targets returned by extension, kept for the join when `--un`, `--al` or
+/// `--unaligned-targets` is set (round 25 MP-2).
+pub fn aligned_file_name(directory: &Path, query: usize, chunk: usize) -> PathBuf {
+    directory.join(format!("ref_aligned_{query}_{chunk}"))
+}
+
+/// Per query block, written by its join: `aux_un_<q>` and `aux_al_<q>`
+/// (formatted `--un`/`--al` records) and `aux_targets_<q>` (target OIDs).
+pub fn aux_piece_file_name(directory: &Path, kind: &str, query: usize) -> PathBuf {
+    directory.join(format!("aux_{kind}_{query}"))
+}
+
+/// Stack of the query blocks whose auxiliary pieces have been merged into
+/// the final `--un`/`--al`/`--unaligned-targets` files.
+pub const STACK_AUX_DONE: &str = "aux_done";
+
+/// Line-oriented record `q <id>` / `t <oid>` lists of an aligned file.
+pub fn write_aligned_file(path: &Path, queries: &[usize], targets: &[u64]) -> io::Result<()> {
+    let mut text = String::new();
+    for query in queries {
+        text.push_str(&format!("q {query}\n"));
+    }
+    for target in targets {
+        text.push_str(&format!("t {target}\n"));
+    }
+    std::fs::write(path, text)
+        .map_err(|error| io::Error::other(format!("Error writing file {}: {error}", path.display())))
+}
+
+pub fn read_aligned_file(path: &Path) -> io::Result<(Vec<usize>, Vec<u64>)> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| io::Error::other(format!("Error reading file {}: {error}", path.display())))?;
+    let invalid = || io::Error::other(format!("Invalid multiprocessing work file {}", path.display()));
+    let (mut queries, mut targets) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        match line.split_once(' ') {
+            Some(("q", id)) => queries.push(id.parse().map_err(|_| invalid())?),
+            Some(("t", oid)) => targets.push(oid.parse().map_err(|_| invalid())?),
+            _ => return Err(invalid()),
+        }
+    }
+    Ok((queries, targets))
+}
+
 /// Work-list and block files a multiprocessing run keeps in
 /// `--parallel-tmpdir`: `<stack>_<query>` for the align/join stacks and
 /// `ref_block_<query>_<chunk>` / `ref_dict_<query>_<chunk>`.
@@ -208,7 +461,19 @@ fn is_run_file(name: &str) -> bool {
             }
         }
     }
-    for prefix in ["ref_block_", "ref_dict_"] {
+    if let Some(rest) = name.strip_prefix(STACK_AUX_DONE) {
+        if rest.is_empty() {
+            return true;
+        }
+    }
+    for kind in ["un", "al", "targets"] {
+        if let Some(rest) = name.strip_prefix("aux_").and_then(|r| r.strip_prefix(kind)) {
+            if rest.strip_prefix('_').is_some_and(digits) {
+                return true;
+            }
+        }
+    }
+    for prefix in ["ref_block_", "ref_dict_", "ref_aligned_"] {
         if let Some((query, chunk)) = name.strip_prefix(prefix).and_then(|r| r.split_once('_')) {
             if digits(query) && digits(chunk) {
                 return true;
@@ -244,81 +509,119 @@ pub fn reset_work_directory(directory: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
-/// End of a worker: query blocks whose join has not run while reference
-/// chunks listed as in progress (`align_wip_<query>`) belong to no running
-/// worker, so the block's output will be missing until `--mp-recover`
-/// requeues them; the source reports nothing (round 13 SS-1). A chunk's
-/// worker is the one whose parallelizer log (`log_<host>_<pid>`) holds a
-/// `SEARCH BEGIN <query> <chunk>` without the matching `SEARCH END`. It
-/// counts as running when it is on another host (not observable) or is a
-/// live process on this host; a chunk without such a log entry counts as
-/// interrupted. Returns (query block, interrupted chunk count).
-pub fn interrupted_blocks(directory: &Path) -> io::Result<Vec<(usize, usize)>> {
-    use std::collections::HashMap;
-    let lines = |path: &Path| -> io::Result<Vec<Vec<u8>>> {
-        match std::fs::read(path) {
-            Ok(data) => Ok(data
-                .split(|&b| b == b'\n')
-                .filter(|l| !l.is_empty())
-                .map(<[u8]>::to_vec)
-                .collect()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
+/// Work of a query block that no running worker owns, found at the end of a
+/// worker (`interrupted_blocks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupted {
+    /// Reference chunks listed as in progress (`align_wip_<query>`).
+    Chunks { query: usize, count: usize },
+    /// A join listed as in progress (`join_wip_<query>`).
+    Join { query: usize },
+}
+
+/// Parallelizer log records per (query, chunk), chunk `-1` for the join:
+/// workers with an open BEGIN and the number of ENDs.
+#[derive(Default)]
+struct LogState {
+    open: Vec<String>,
+    ends: usize,
+}
+
+fn read_lines(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(data) => Ok(data
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_logs(directory: &Path) -> io::Result<std::collections::HashMap<(i64, i64), LogState>> {
+    let mut state: std::collections::HashMap<(i64, i64), LogState> = Default::default();
+    let Ok(entries) = std::fs::read_dir(directory.join("parallelizer")) else {
+        return Ok(state);
     };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_prefix("log_") else {
+            continue;
+        };
+        for line in read_lines(&entry.path())? {
+            let text = String::from_utf8_lossy(&line);
+            let fields: Vec<&str> = text.split(' ').skip(1).collect();
+            let (phase, key) = match fields.as_slice() {
+                ["SEARCH", phase, q, c, ..] => match (q.parse(), c.parse()) {
+                    (Ok(q), Ok(c)) => (*phase, (q, c)),
+                    _ => continue,
+                },
+                ["JOIN", phase, q, ..] => match q.parse() {
+                    Ok(q) => (*phase, (q, -1)),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let record = state.entry(key).or_default();
+            match phase {
+                "BEGIN" => record.open.push(id.to_owned()),
+                "END" => {
+                    record.open.retain(|owner| owner != id);
+                    record.ends += 1;
+                }
+                _ => (),
+            }
+        }
+    }
+    Ok(state)
+}
+
+/// End of a worker: query blocks whose join has not run while reference
+/// chunks listed as in progress (`align_wip_<query>`), or a join listed as
+/// in progress (`join_wip_<query>`), belong to no running worker, so the
+/// block's output will be missing until `--mp-recover` requeues them; the
+/// source reports nothing (round 13 SS-1). The owner of a chunk is the
+/// worker whose parallelizer log (`log_<host>_<pid>`) holds a
+/// `SEARCH BEGIN <query> <chunk>` without the matching `SEARCH END`
+/// (`JOIN BEGIN/END <query>` for a join). It counts as running when it is on
+/// another host (not observable) or is a live process on this host.
+///
+/// Other workers keep working meanwhile: a chunk that one of them finishes
+/// between the reads is gone from its log's open records but still in the
+/// list read. The logs are therefore read before and after the lists, and a
+/// chunk counts as interrupted only when neither read shows a running owner
+/// and no END for it was logged between the two reads (round 25 MP-1). A
+/// claimer logs BEGIN before it lists the chunk as in progress, so a listed
+/// chunk's BEGIN is always in the second read.
+pub fn interrupted_blocks(directory: &Path) -> io::Result<Vec<Interrupted>> {
+    let before = read_logs(directory)?;
     let mut pending = Vec::new();
     for query in 0..65_536 {
         let todo = get_ref_part_file_name(directory, STACK_ALIGN_TODO, query, "");
         if !source_file_exists(&todo) {
             break;
         }
-        let wip = lines(&get_ref_part_file_name(directory, STACK_ALIGN_WIP, query, ""))?;
-        if wip.is_empty()
-            || !lines(&get_ref_part_file_name(directory, STACK_JOIN_DONE, query, ""))?.is_empty()
-        {
+        if !read_lines(&get_ref_part_file_name(directory, STACK_JOIN_DONE, query, ""))?.is_empty() {
             continue;
         }
-        let chunks: Vec<i64> = wip
+        let wip = read_lines(&get_ref_part_file_name(directory, STACK_ALIGN_WIP, query, ""))?;
+        let mut keys: Vec<i64> = wip
             .iter()
             .filter_map(|line| crate::data::dmnd::to_chunk_bytes(line).ok())
             .map(|chunk| i64::from(chunk.i))
             .collect();
-        pending.push((query, chunks));
+        if !read_lines(&get_ref_part_file_name(directory, STACK_JOIN_WIP, query, ""))?.is_empty() {
+            keys.push(-1);
+        }
+        if !keys.is_empty() {
+            pending.push((query, keys));
+        }
     }
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    // Open SEARCH BEGIN records per (query, chunk) -> worker ids.
-    let mut owners: HashMap<(i64, i64), Vec<String>> = HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(directory.join("parallelizer")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_prefix("log_") else {
-                continue;
-            };
-            for line in lines(&entry.path())? {
-                let text = String::from_utf8_lossy(&line);
-                let mut fields = text.split(' ').skip(1);
-                let (Some(kind), Some(phase), Some(q), Some(c)) =
-                    (fields.next(), fields.next(), fields.next(), fields.next())
-                else {
-                    continue;
-                };
-                let (Ok(q), Ok(c)) = (q.parse::<i64>(), c.parse::<i64>()) else {
-                    continue;
-                };
-                if kind != "SEARCH" {
-                    continue;
-                }
-                let list = owners.entry((q, c)).or_default();
-                match phase {
-                    "BEGIN" => list.push(id.to_owned()),
-                    "END" => list.retain(|owner| owner != id),
-                    _ => (),
-                }
-            }
-        }
-    }
+    let after = read_logs(directory)?;
     let host = local_host_name();
     let own_pid = std::process::id();
     let running = |id: &str| -> bool {
@@ -333,20 +636,33 @@ pub fn interrupted_blocks(directory: &Path) -> io::Result<Vec<(usize, usize)>> {
             _ => true,
         }
     };
-    Ok(pending
-        .into_iter()
-        .filter_map(|(query, chunks)| {
-            let interrupted = chunks
-                .iter()
-                .filter(|&&chunk| {
-                    !owners
-                        .get(&(query as i64, chunk))
-                        .is_some_and(|ids| ids.iter().any(|id| running(id)))
-                })
-                .count();
-            (interrupted != 0).then_some((query, interrupted))
-        })
-        .collect())
+    let owned = |key: (i64, i64)| -> bool {
+        let open_running = |state: Option<&LogState>| {
+            state.is_some_and(|state| state.open.iter().any(|id| running(id)))
+        };
+        let ends = |state: Option<&LogState>| state.map_or(0, |state| state.ends);
+        open_running(before.get(&key))
+            || open_running(after.get(&key))
+            || ends(after.get(&key)) > ends(before.get(&key))
+    };
+    let mut interrupted = Vec::new();
+    for (query, keys) in pending {
+        let q = query as i64;
+        let chunks = keys
+            .iter()
+            .filter(|&&chunk| chunk >= 0 && !owned((q, chunk)))
+            .count();
+        if chunks != 0 {
+            interrupted.push(Interrupted::Chunks {
+                query,
+                count: chunks,
+            });
+        }
+        if keys.contains(&-1) && !owned((q, -1)) {
+            interrupted.push(Interrupted::Join { query });
+        }
+    }
+    Ok(interrupted)
 }
 
 #[cfg(unix)]
@@ -508,8 +824,22 @@ mod tests {
             "join_done_0",
             "ref_block_0_21",
             "ref_dict_4_0",
+            "ref_aligned_1_2",
+            "aux_un_0",
+            "aux_al_3",
+            "aux_targets_1",
+            "aux_done",
         ];
-        let keep = ["align_todo_", "align_todo_x", "ref_block_1", "notes.txt", "parallelizer/log_h_1"];
+        let keep = [
+            "align_todo_",
+            "align_todo_x",
+            "ref_block_1",
+            "aux_un_",
+            "aux_done_1",
+            "notes.txt",
+            "mp_manifest",
+            "parallelizer/log_h_1",
+        ];
         for name in run.iter().chain(keep.iter()) {
             std::fs::write(root.join(name), b"x\n").unwrap();
         }
@@ -558,11 +888,38 @@ mod tests {
         )
         .unwrap();
         let blocks = interrupted_blocks(&root).unwrap();
+        let chunks = |query, count| Interrupted::Chunks { query, count };
         if cfg!(unix) {
-            assert_eq!(blocks, vec![(0, 2)]);
+            assert_eq!(blocks, vec![chunks(0, 2)]);
         } else {
-            assert_eq!(blocks, vec![(0, 1)]);
+            assert_eq!(blocks, vec![chunks(0, 1)]);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manifest_round_trip_and_reinitialization() {
+        let root = root("manifest");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut first = Manifest::default();
+        first.push("database", "10 sequences");
+        first.push("query_blocks", "1");
+        first.write_new_job(&root).unwrap();
+        let read = Manifest::require(&root).unwrap();
+        assert_eq!(read, first);
+        assert!(read.check(&root, "database", "10 sequences").is_ok());
+        assert!(read.check(&root, "database", "11 sequences").is_err());
+        assert!(Manifest::check_job(&root, &first.job).is_ok());
+        let mut other = Manifest::default();
+        other.push("database", "11 sequences");
+        other.push("query_blocks", "1");
+        // Unfinished (block 0 not joined): refused; identical: allowed.
+        assert!(check_reinitialization(&root, &other).is_err());
+        assert!(check_reinitialization(&root, &first).is_ok());
+        std::fs::write(get_ref_part_file_name(&root, STACK_JOIN_DONE, 0, ""), b"TOKEN\n").unwrap();
+        assert!(check_reinitialization(&root, &other).is_ok());
+        other.write_new_job(&root).unwrap();
+        assert!(Manifest::check_job(&root, &first.job).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

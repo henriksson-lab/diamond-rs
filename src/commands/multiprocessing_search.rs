@@ -20,7 +20,10 @@ use crate::output::intermediate::{IntermediateRecord, OutputFormat};
 use crate::run::double_indexed::{
     get_ref_block_tmpfile_name, get_ref_part_file_name, STACK_ALIGN_TODO,
 };
-use crate::run::multiprocessing::{stop_exists, MultiprocessingQueues};
+use crate::run::multiprocessing::{
+    aligned_file_name, aux_piece_file_name, read_aligned_file, stop_exists, write_aligned_file,
+    Manifest, MultiprocessingQueues, StableHash, STACK_AUX_DONE,
+};
 
 fn needs_self_scores(config: &BlastpConfig) -> bool {
     config
@@ -172,6 +175,72 @@ pub(super) fn prepare_join_only_queries(
     }
 }
 
+/// Manifest entries every worker must share with `--mp-init` (round 25
+/// MP-3): the database, its reference chunks and the options that shape the
+/// work files. Query blocks are added by `--mp-init` and checked per block.
+fn run_manifest(
+    config: &BlastpConfig,
+    totals: (u64, u64),
+    partition: &[crate::data::dmnd::Chunk],
+    query_mode: i32,
+) -> Manifest {
+    let mut manifest = Manifest::default();
+    manifest.push(
+        "database",
+        format!("{} sequences, {} letters", totals.0, totals.1),
+    );
+    manifest.push("reference_chunks", partition.len().to_string());
+    let mut hash = StableHash::default();
+    for chunk in partition {
+        hash.bytes(&(chunk.i as i64).to_le_bytes())
+            .bytes(&(chunk.offset as u64).to_le_bytes())
+            .bytes(&chunk.n_seqs.to_le_bytes());
+    }
+    manifest.push("reference_partition", hash.finish());
+    manifest.push("query_mode", query_mode.to_string());
+    let mut format = StableHash::default();
+    for field in &config.outfmt {
+        format.field(field);
+    }
+    manifest.push("output_format", format.finish());
+    manifest.push(
+        "mp_self",
+        u8::from(config.tuning.multiprocessing.self_compare).to_string(),
+    );
+    let flag = |enabled: bool| if enabled { "1" } else { "0" };
+    manifest.push(
+        "aux_outputs",
+        format!(
+            "un={} al={} unaligned_targets={}",
+            flag(!config.auxiliary_output.unaligned.as_os_str().is_empty()),
+            flag(!config.auxiliary_output.aligned.as_os_str().is_empty()),
+            flag(!config.tuning.unaligned_targets.as_os_str().is_empty()),
+        ),
+    );
+    manifest
+}
+
+/// Sequence count and content hash of a loaded (unprepared) query block.
+fn query_block_identity(chunk: &QueryChunk) -> io::Result<String> {
+    let mut hash = StableHash::default();
+    for id in 0..chunk.count() {
+        let query = chunk.query(id)?;
+        let letters: Vec<u8> = query.source.iter().map(|&letter| letter as u8).collect();
+        hash.field(query.title).field(&letters);
+    }
+    Ok(format!("{} {}", chunk.count(), hash.finish()))
+}
+
+fn query_mode(config: &BlastpConfig, dna: bool) -> i32 {
+    if dna {
+        4
+    } else if config.translated_query_layout.is_some() {
+        3
+    } else {
+        2
+    }
+}
+
 pub(super) fn run(
     config: &BlastpConfig,
     references: ReferenceSource,
@@ -296,14 +365,18 @@ fn run_impl(
             unreachable!()
         };
         let check_query_protein = input.checks_protein_input();
+        let query_mode = query_mode(config, dna.is_some());
+        let mut manifest = run_manifest(config, references.totals(), &partition, query_mode);
         if mp.initialize {
             let _ = crate::util::system::log_rss();
             let mut query = 0;
+            let mut blocks = Vec::new();
             loop {
                 let chunk = input.chunk(budget)?;
                 if chunk.count() == 0 {
                     break;
                 }
+                blocks.push((Manifest::query_block_key(query), query_block_identity(&chunk)?));
                 if dna.is_none() && check_query_protein && query == 0 && chunk.translated.is_none()
                 {
                     crate::data::sequence_file::check_protein_input(
@@ -318,6 +391,9 @@ fn run_impl(
                 query += 1;
             }
             input.rewind_after_count()?;
+            manifest.push("query_blocks", query.to_string());
+            manifest.entries.extend(blocks);
+            crate::run::multiprocessing::check_reinitialization(&mp.directory, &manifest)?;
             let removed = crate::run::multiprocessing::reset_work_directory(&mp.directory)?;
             if removed != 0 {
                 crate::util::log_stream::message_stream()
@@ -336,7 +412,13 @@ fn run_impl(
                     .map_err(io::Error::other)?;
                 }
             }
+            manifest.write_new_job(&mp.directory)?;
             return Ok(references);
+        }
+        // Each worker checks the run it joins (round 25 MP-3).
+        let run = Manifest::require(&mp.directory)?;
+        for (key, value) in &manifest.entries {
+            run.check(&mp.directory, key, value)?;
         }
         let (sequence_count, full_letters) = references.totals();
         let unaligned_targets = super::UnalignedTargets::new(config, &mut references)?;
@@ -378,13 +460,6 @@ fn run_impl(
         });
         let masker = (dna.is_none() && config.masking == crate::masking::MaskingMode::Tantan)
             .then(|| crate::commands::blastp::native_tantan_masker(config, &matrix));
-        let query_mode = if dna.is_some() {
-            4
-        } else if config.translated_query_layout.is_some() {
-            3
-        } else {
-            2
-        };
         let min_length_ratio = if dna.is_some() {
             dna_min_length_ratio
         } else {
@@ -427,13 +502,26 @@ fn run_impl(
             check_query_protein,
             query_begin: 0,
             source_reference_block: 0,
+            manifest: run,
         })?;
-        for (query, chunks) in crate::run::multiprocessing::interrupted_blocks(&directory)? {
-            crate::util::log_stream::write_source_error_line(format_args!(
-                "Warning: query block {query} is incomplete: {chunks} reference chunk(s) were interrupted \
-                 (in progress, but their worker is no longer running). Its output is missing: \
-                 run with --mp-recover, then start a worker again."
-            ));
+        use crate::run::multiprocessing::Interrupted;
+        for interrupted in crate::run::multiprocessing::interrupted_blocks(&directory)? {
+            match interrupted {
+                Interrupted::Chunks { query, count } => {
+                    crate::util::log_stream::write_source_error_line(format_args!(
+                        "Warning: query block {query} is incomplete: {count} reference chunk(s) were interrupted \
+                         (in progress, but their worker is no longer running). Its output is missing: \
+                         run with --mp-recover, then start a worker again."
+                    ))
+                }
+                Interrupted::Join { query } => {
+                    crate::util::log_stream::write_source_error_line(format_args!(
+                        "Warning: query block {query} is incomplete: its join was interrupted \
+                         (in progress, but its worker is no longer running). Its output is missing: \
+                         run with --mp-recover, then start a worker again."
+                    ))
+                }
+            }
         }
         Ok(references)
     })
@@ -446,7 +534,6 @@ struct MppQuery {
     begin: u64,
     master_oids: Vec<u64>,
     output_oids: Vec<u64>,
-    aligned: Vec<bool>,
     prepared: bool,
     master_prepared: bool,
     block_config: BlastpConfig,
@@ -466,7 +553,8 @@ struct MppOutput {
     main: NativeSearchWriter,
     format: OutputFormat,
     layout: DictionaryLayout,
-    auxiliary: crate::commands::query_output::QueryOutputs,
+    /// Input type of the `--un`/`--al` records.
+    auxiliary_type: crate::basic::value::SequenceType,
 }
 
 struct MppBackend<'cfg, 'input, 'options> {
@@ -492,6 +580,8 @@ struct MppBackend<'cfg, 'input, 'options> {
     check_query_protein: bool,
     query_begin: u64,
     source_reference_block: u32,
+    /// The run set up by `--mp-init`, read at the worker's start.
+    manifest: Manifest,
 }
 
 impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, '_, '_> {
@@ -518,29 +608,35 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
         main.set_database_letters(self.full_letters);
         let format = main.intermediate_format();
         let layout = dictionary_layout(config, &main);
-        let auxiliary = crate::commands::query_output::QueryOutputs::new(
-            &config.auxiliary_output,
-            if self.dna.is_some() || config.translated_query_layout.is_some() {
-                crate::basic::value::SequenceType::Nucleotide
-            } else {
-                crate::basic::value::SequenceType::AminoAcid
-            },
-            config.file_buffer_size,
-        )?;
+        // `--un`/`--al` are written by the join of the last query block
+        // (`finish_auxiliary_outputs`), not by every worker.
+        let auxiliary_type = if self.dna.is_some() || config.translated_query_layout.is_some() {
+            crate::basic::value::SequenceType::Nucleotide
+        } else {
+            crate::basic::value::SequenceType::AminoAcid
+        };
         self.output = Some(MppOutput {
             main,
             format,
             layout,
-            auxiliary,
+            auxiliary_type,
         });
         Ok(())
     }
     fn load_query(&mut self, ordinal: usize) -> io::Result<Option<MppQuery>> {
         let chunk = self.input.chunk(self.budget)?;
         let count = chunk.count();
+        let directory = &self.config.tuning.multiprocessing.directory;
         if count == 0 {
+            self.manifest
+                .check(directory, "query_blocks", &ordinal.to_string())?;
             return Ok(None);
         }
+        self.manifest.check(
+            directory,
+            &Manifest::query_block_key(ordinal),
+            &query_block_identity(&chunk)?,
+        )?;
         if self.dna.is_none()
             && self.check_query_protein
             && ordinal == 0
@@ -563,7 +659,6 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
             begin,
             master_oids: Vec::new(),
             output_oids: Vec::new(),
-            aligned: vec![false; count],
             prepared: false,
             master_prepared: self.dna.is_none(),
             block_config: self.config.clone(),
@@ -692,11 +787,13 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
             master_oids,
             output_oids,
             prepared,
-            aligned,
             block_config,
             work,
             ..
         } = query;
+        let auxiliary = config.auxiliary_output.enabled() || unaligned_targets.is_some();
+        let mut aligned_queries = Vec::new();
+        let mut aligned_targets = Vec::new();
         let work = work.as_ref().expect("query queues prepared");
         let ClaimedReference {
             record,
@@ -833,7 +930,7 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
             chunk.records = std::mem::take(&mut capture.queries);
             chunk.translated = capture.translated.take();
             if let Some(tracker) = &unaligned_targets {
-                tracker.mark_capture(&capture, &oids)?;
+                aligned_targets = tracker.capture_oids(&capture, &oids)?;
             }
             if !*prepared {
                 if dna.is_none() && !capture.query_oids.is_empty() {
@@ -851,9 +948,11 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
                     chunk.self_aln_scores = std::mem::take(&mut capture.query_self_aln_scores);
                 }
             }
-            for (query, matches) in capture.matches.iter().enumerate() {
-                if matches.iter().any(|target| !target.hsps.is_empty()) {
-                    aligned[query] = true;
+            if config.auxiliary_output.enabled() {
+                for (query, matches) in capture.matches.iter().enumerate() {
+                    if matches.iter().any(|target| !target.hsps.is_empty()) {
+                        aligned_queries.push(query);
+                    }
                 }
             }
             dictionary.write_block(&mut capture, &records, &oids, &format, &mut output)?;
@@ -869,6 +968,13 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
             layout,
             config.file_buffer_size,
         )?;
+        if auxiliary {
+            write_aligned_file(
+                &aligned_file_name(&mp.directory, query_block, reference_id),
+                &aligned_queries,
+                &aligned_targets,
+            )?;
+        }
         queues.finish_reference(&work, &record, reference, partition.len())?;
         let _ = crate::util::system::log_rss();
 
@@ -933,28 +1039,33 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
         let queues = &self.queues;
         let references = &mut self.references;
         let cluster_owner = self.cluster_owner;
-        let auxiliary = &mut resources.auxiliary;
+        let auxiliary_type = resources.auxiliary_type;
+        let unaligned_targets = &mut self.unaligned_targets;
+        let manifest = &self.manifest;
         let query_count = query.chunk.count();
         let query_block = query.ordinal;
         let query_begin = query.begin;
         let MppQuery {
             chunk,
             output_oids,
-            aligned,
             work,
             ..
         } = &mut query;
         let work = work.as_ref().expect("query queues prepared");
         if let Some(token) = queues.claim_join(&work)? {
+            Manifest::check_job(&mp.directory, &manifest.job)?;
             self.source_reference_block = u32::try_from(partition.len())
                 .map_err(|_| io::Error::other("Reference block count exceeds uint32"))?;
             let mut dictionary = ReferenceDictionary::new(sequence_count, layout.sequences);
             let mut mappings = Vec::new();
             let mut files = Vec::new();
             for reference in 0..partition.len() {
+                // Removed only after the join succeeded, so that an
+                // interrupted join can be redone after --mp-recover (round
+                // 25 MP-5; the source deletes each dictionary as it loads it).
                 let path = dictionary_file_name(&mp.directory, query_block, reference);
-                let entries = load_dictionary(&path, layout, config.file_buffer_size)?;
-                std::fs::remove_file(source_c_path(&(path)).as_ref())?;
+                let entries = load_dictionary(&path, layout, config.file_buffer_size)
+                    .map_err(|error| with_path(error, &path))?;
                 let mut ids = Vec::new();
                 for entry in entries {
                     let id = dictionary.entries.len();
@@ -970,14 +1081,11 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
                     });
                 }
                 mappings.push(ids);
+                let path = get_ref_block_tmpfile_name(&mp.directory, query_block, reference);
                 files.push(io::BufReader::with_capacity(
                     config.file_buffer_size,
-                    File::open(
-                        source_c_path(
-                            &(get_ref_block_tmpfile_name(&mp.directory, query_block, reference)),
-                        )
-                        .as_ref(),
-                    )?,
+                    File::open(source_c_path(&path).as_ref())
+                        .map_err(|error| with_path(error, &path))?,
                 ));
             }
             references.load_matched_taxonomy(&mut dictionary)?;
@@ -1087,26 +1195,30 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
                 }
             }
             output.finish_multiprocessing_chunk()?;
+            let auxiliary =
+                config.auxiliary_output.enabled() || unaligned_targets.is_some();
+            if auxiliary {
+                write_auxiliary_pieces(
+                    config,
+                    chunk,
+                    query_block,
+                    partition.len(),
+                    auxiliary_type,
+                )?;
+                finish_auxiliary_outputs(config, manifest, query_block, unaligned_targets)?;
+            }
             queues.finish_join(&work, &token)?;
             for reference in 0..partition.len() {
-                std::fs::remove_file(
-                    source_c_path(
-                        &(get_ref_block_tmpfile_name(&mp.directory, query_block, reference)),
-                    )
-                    .as_ref(),
-                )?;
-            }
-        }
-        for pass in [false, true] {
-            for query in 0..query_count {
-                if aligned[query] == pass {
-                    let query = chunk.query(query)?;
-                    auxiliary.write_query_bytes(
-                        pass,
-                        query.title,
-                        query.source,
-                        (!query.quality.is_empty()).then_some(query.quality),
-                    )?;
+                let mut paths = vec![
+                    get_ref_block_tmpfile_name(&mp.directory, query_block, reference),
+                    dictionary_file_name(&mp.directory, query_block, reference),
+                ];
+                if auxiliary {
+                    paths.push(aligned_file_name(&mp.directory, query_block, reference));
+                }
+                for path in paths {
+                    std::fs::remove_file(source_c_path(&path).as_ref())
+                        .map_err(|error| with_path(error, &path))?;
                 }
             }
         }
@@ -1121,12 +1233,181 @@ impl crate::run::double_indexed::owned::DoubleIndexedBackend for MppBackend<'_, 
     fn finish(mut self) -> io::Result<ReferenceSource> {
         crate::data::accession_spool::source_scope(self.references.accession_spool(), || {
             let output = self.output.take().expect("master output initialized");
-            output.auxiliary.finish()?;
             output.main.finish(&self.matrix)?;
-            if let Some(tracker) = self.unaligned_targets {
-                tracker.finish_spooled()?;
-            }
             Ok(self.references)
         })
     }
+}
+
+fn with_path(error: io::Error, path: &Path) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// The join's share of `--un`, `--al` and `--unaligned-targets` (round 25
+/// MP-2). The source has every worker write these files from the chunks it
+/// searched itself, so with several workers the last writer's partial view
+/// wins. A query is aligned, and a target returned by extension, when it is
+/// in any reference chunk's record (`ref_aligned_<q>_<c>`), as in a
+/// single-process run. The block's records go to pieces in the parallel
+/// tmpdir, which `finish_auxiliary_outputs` concatenates.
+fn write_auxiliary_pieces(
+    config: &BlastpConfig,
+    chunk: &QueryChunk,
+    query_block: usize,
+    reference_count: usize,
+    input_type: crate::basic::value::SequenceType,
+) -> io::Result<()> {
+    let directory = &config.tuning.multiprocessing.directory;
+    let count = chunk.count();
+    let mut aligned = vec![false; count];
+    let mut targets = Vec::new();
+    for reference in 0..reference_count {
+        let (queries, oids) =
+            read_aligned_file(&aligned_file_name(directory, query_block, reference))?;
+        for query in queries {
+            *aligned.get_mut(query).ok_or_else(|| {
+                io::Error::other(format!(
+                    "Query id {query} is outside the query block of {} sequences (multiprocessing \
+                     work files of another run in --parallel-tmpdir?)",
+                    count
+                ))
+            })? = true;
+        }
+        targets.extend(oids);
+    }
+    if config.auxiliary_output.enabled() {
+        let piece = |enabled: &std::path::Path, kind| {
+            if enabled.as_os_str().is_empty() {
+                std::path::PathBuf::new()
+            } else {
+                aux_piece_file_name(directory, kind, query_block)
+            }
+        };
+        let options = crate::commands::query_output::AuxiliaryOutputOptions {
+            unaligned: piece(&config.auxiliary_output.unaligned, "un"),
+            aligned: piece(&config.auxiliary_output.aligned, "al"),
+            ..config.auxiliary_output.clone()
+        };
+        let mut pieces = crate::commands::query_output::QueryOutputs::new(
+            &options,
+            input_type,
+            config.file_buffer_size,
+        )?;
+        // Source order: the block's unaligned queries, then its aligned ones.
+        for pass in [false, true] {
+            for (id, &is_aligned) in aligned.iter().enumerate() {
+                if is_aligned == pass {
+                    let query = chunk.query(id)?;
+                    pieces.write_query_bytes(
+                        pass,
+                        query.title,
+                        query.source,
+                        (!query.quality.is_empty()).then_some(query.quality),
+                    )?;
+                }
+            }
+        }
+        pieces.finish()?;
+    }
+    if !config.tuning.unaligned_targets.as_os_str().is_empty() {
+        targets.sort_unstable();
+        targets.dedup();
+        write_aligned_file(
+            &aux_piece_file_name(directory, "targets", query_block),
+            &[],
+            &targets,
+        )?;
+    }
+    Ok(())
+}
+
+/// Records that the join of `query_block` wrote its pieces and, in the join
+/// that completes the set of query blocks, writes the final `--un`, `--al`
+/// and `--unaligned-targets` files from all pieces. The check and the
+/// record are one locked step, so exactly one join writes them; a join
+/// redone after --mp-recover does not write them again.
+fn finish_auxiliary_outputs(
+    config: &BlastpConfig,
+    manifest: &Manifest,
+    query_block: usize,
+    unaligned_targets: &mut Option<super::UnalignedTargets>,
+) -> io::Result<()> {
+    let directory = &config.tuning.multiprocessing.directory;
+    let blocks = manifest.query_blocks()?;
+    let stack =
+        crate::util::parallel::filestack::FileStack::try_new(directory.join(STACK_AUX_DONE))
+            .map_err(io::Error::other)?;
+    let assembled = stack
+        .update_locked(|lines| {
+            let mut done = vec![false; blocks];
+            for line in lines {
+                if let Some(q) = std::str::from_utf8(line)
+                    .ok()
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .filter(|&q| q < blocks)
+                {
+                    done[q] = true;
+                }
+            }
+            if query_block >= blocks || done[query_block] {
+                return Ok((false, None));
+            }
+            done[query_block] = true;
+            let last = done.iter().all(|&done| done);
+            if last {
+                assemble_auxiliary_outputs(config, blocks, unaligned_targets)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok((last, Some(query_block.to_string().into_bytes())))
+        })
+        .map_err(io::Error::other)?;
+    if assembled {
+        for query in 0..blocks {
+            for kind in ["un", "al", "targets"] {
+                let path = aux_piece_file_name(directory, kind, query);
+                match std::fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(with_path(error, &path))
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assemble_auxiliary_outputs(
+    config: &BlastpConfig,
+    blocks: usize,
+    unaligned_targets: &mut Option<super::UnalignedTargets>,
+) -> io::Result<()> {
+    let directory = &config.tuning.multiprocessing.directory;
+    let pieces = |kind| -> Vec<std::path::PathBuf> {
+        (0..blocks)
+            .map(|query| aux_piece_file_name(directory, kind, query))
+            .collect()
+    };
+    // Source creation order: --un, then --al.
+    for (path, kind) in [
+        (&config.auxiliary_output.unaligned, "un"),
+        (&config.auxiliary_output.aligned, "al"),
+    ] {
+        if !path.as_os_str().is_empty() {
+            crate::commands::query_output::concatenate_pieces(
+                path,
+                &pieces(kind),
+                config.file_buffer_size,
+            )?;
+        }
+    }
+    if let Some(tracker) = unaligned_targets.take() {
+        for piece in pieces("targets") {
+            for oid in read_aligned_file(&piece)?.1 {
+                tracker.mark_oid(oid)?;
+            }
+        }
+        tracker.finish_spooled()?;
+    }
+    Ok(())
 }

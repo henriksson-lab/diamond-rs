@@ -150,3 +150,22 @@ impl QueryOutputs {
         Ok(())
     }
 }
+
+/// Writes `pieces` one after another to `path` (multiprocessing joins write
+/// the records of each query block to a piece, round 25 MP-2).
+pub(crate) fn concatenate_pieces(
+    path: &std::path::Path,
+    pieces: &[std::path::PathBuf],
+    file_buffer_size: usize,
+) -> io::Result<()> {
+    let mut output =
+        OutputFile::with_source_profile_path(path, Compressor::None, "wb", file_buffer_size)
+            .map_err(io::Error::other)?;
+    for piece in pieces {
+        let bytes = std::fs::read(piece).map_err(|error| {
+            io::Error::other(format!("Error reading file {}: {error}", piece.display()))
+        })?;
+        output.write_raw(&bytes).map_err(io::Error::other)?;
+    }
+    output.close().map_err(io::Error::other)
+}

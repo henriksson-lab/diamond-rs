@@ -703,6 +703,44 @@ impl UnalignedTargets {
         Ok(())
     }
 
+    /// OIDs `mark_capture` would mark, sorted and distinct (multiprocessing
+    /// keeps them per reference chunk for the join, round 25 MP-2).
+    fn capture_oids(&self, capture: &NativeSearchCapture, oids: &[u64]) -> io::Result<Vec<u64>> {
+        let size = self
+            .aligned
+            .lock()
+            .map_err(|_| io::Error::other("Target tracking lock poisoned."))?
+            .size();
+        let mut marked = Vec::new();
+        for matches in &capture.matches {
+            for target in matches {
+                let sorted = target.target_block_id as usize;
+                let local = capture.target_oids.get(sorted).copied().unwrap_or(sorted as u64) as usize;
+                let oid = *oids
+                    .get(local)
+                    .ok_or_else(|| io::Error::other("Target tracking OID outside block."))?;
+                if oid >= size {
+                    return Err(io::Error::other("Target tracking OID outside database."));
+                }
+                marked.push(oid);
+            }
+        }
+        marked.sort_unstable();
+        marked.dedup();
+        Ok(marked)
+    }
+    fn mark_oid(&self, oid: u64) -> io::Result<()> {
+        let mut aligned = self
+            .aligned
+            .lock()
+            .map_err(|_| io::Error::other("Target tracking lock poisoned."))?;
+        if oid >= aligned.size() {
+            return Err(io::Error::other("Target tracking OID outside database."));
+        }
+        aligned.set(oid as usize);
+        Ok(())
+    }
+
     /// Provided original owners already have real OID-to-accession metadata;
     /// stream it to the same disk format without retaining another ID vector.
     fn from_accessions(
@@ -1511,6 +1549,14 @@ impl QueryChunk {
             .map_or(self.records.len(), |block| block.source_seqs().len())
     }
     fn query(&self, id: usize) -> io::Result<QueryView<'_>> {
+        // Ids from multiprocessing work files are checked (round 25 MP-4).
+        if id >= self.count() {
+            return Err(io::Error::other(format!(
+                "Query id {id} is outside the query block of {} sequences (multiprocessing \
+                 work files of another run in --parallel-tmpdir?)",
+                self.count()
+            )));
+        }
         if let Some(block) = &self.translated {
             Ok(QueryView {
                 oid: Some(block.block_id2oid(id as u32)),

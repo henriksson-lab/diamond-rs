@@ -1029,3 +1029,24 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 ### `random-seqs` index computation overflows signed `int` (ES-4)
 - Upstream location: `run/tools.cpp:75`, `n.insert((rand()*RAND_MAX + rand()) % r.size())`. With glibc's `RAND_MAX = 2^31-1`, `rand()*RAND_MAX` overflows `int`, which is undefined behaviour; the result is then converted to `size_t` and stored in a `std::set<unsigned>`. The selected subset depends on the compiler's treatment of the overflow and on the C runtime's `rand()`.
 - The port (`extra` feature only) combines two 31-bit draws of its process-global MT19937-64 generator as `(first * 2^31 + second) % count` in `u64`, with no wrap. The subset is deterministic on every target but is not upstream's (which is not portable either).
+
+## Additional upstream bugs found in audit round 25
+
+### `--un`, `--al` and `--unaligned-targets` are wrong with more than one `--multiprocessing` worker (MP-2)
+- Upstream location: `align/align.cpp:160-206` sets `query_aligned` and `aligned_targets` only from the worker's own alignments, and every worker writes these files for every query block (`run/double_indexed.cpp:552-560, 750-752`) to the same paths. With several workers, whichever worker writes last decides the content, and concurrent truncation and writes can interleave.
+- Not runnable here (upstream multiprocessing does not run on macOS). Seen in the port, which had the same design: q.faa against db.dmnd at `-b 0.00005 -c 1` with three workers gave `--un` 123, `--al` 33 and unaligned-target 1409 lines, against 57, 93 and 1259 in a single-process run.
+- The port records, per reference chunk, the queries with an alignment and the targets returned by extension (`ref_aligned_<q>_<c>` in the parallel tmpdir). The join of each query block merges them and writes the block's records to pieces (`aux_un_<q>`, `aux_al_<q>`, `aux_targets_<q>`). The join that completes the last query block writes the final files from all pieces, under the lock of `aux_done`. The files are byte-identical to a single-process run with any number of workers.
+
+### Multiprocessing workers do not check that they match the `--mp-init` run (MP-3)
+- Upstream location: the join token is pushed when the done list's length equals the worker's own `db_file.get_n_partition_chunks()` (`run/double_indexed.cpp:374-376`), and the join reads the worker's own chunk count (`:513-518`); query blocks are recomputed from the worker's own `-q`/`-b`. Nothing compares them with what `--mp-init` wrote.
+- Seen in the port (same structure): workers with `-b 0.0001` after an init with `-b 0.00005` (15 chunks, 8 in the workers) joined after 8 chunks and wrote 279 of 513 lines, exit 0. Two jobs that share a `--parallel-tmpdir` wrote 127 of 513 and 0 of 319 lines.
+- The port's `--mp-init` writes `mp_manifest`: the database (sequence and letter counts), the reference partition (chunk count and hash), the query mode, the output format, `--mp-self`, which of `--un/--al/--unaligned-targets` are set, and the count and content hash of every query block, plus a job id. The values are content-based, so workers on other hosts can use their own copies of the inputs. A worker fails on a missing manifest or on any mismatch, and a join fails if another `--mp-init` replaced the manifest. `--mp-init` refuses to reset a directory whose manifest belongs to different inputs while that run is unfinished.
+
+### An interrupted multiprocessing join cannot be recovered (MP-5)
+- Upstream location: `SequenceFile::load_dictionary` calls `close_and_delete()` on each `ref_dict` file as it loads it (`data/sequence_file.cpp:493-497`), before `join_blocks` writes the output (`run/double_indexed.cpp:526`). `--mp-recover` moves the `join_wip` token back to `join_todo`, but the dictionaries are gone, so the redone join fails and the block's output is lost.
+- Seen in the port (same order): a join whose output could not be created left `join_wip_0` = TOKEN and no dictionaries; after `--mp-recover` the next worker failed with `No such file or directory`.
+- The port removes the dictionaries together with the block files after the join has succeeded. A worker that ends while a join is listed as in progress with no running owner warns that the block is incomplete.
+
+### `--target-indexed` hangs when the index has a different number of shapes (PM-6)
+- Upstream location: `HashedSeedSet(const string&)` throws "Index has a different number of shapes." (`data/seed_set.cpp:129-130`), constructed at `run/double_indexed.cpp:179` while worker and I/O threads are running. The process never exits.
+- Verified (round 25): `makedb` + `makeidx -p 1` with the default shapes, then `blastp --target-indexed -c1 --sensitive -p 1` sleeps until `timeout` kills it (30 s real, 0 s user, no output). The port exits at once with `Error: Index has a different number of shapes.`, rc 1. The default sensitivity works in both.
