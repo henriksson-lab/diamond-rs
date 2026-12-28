@@ -5142,10 +5142,14 @@ fn run_impl(
                         stage2_query_set = block.take_seqs();
                     }
                 } else {
-                    let mut database_path = PathBuf::from(&config.database);
-                    if !crate::util::io::source_c_path(&database_path).exists() {
-                        database_path.as_mut_os_string().push(".dmnd");
-                    }
+                    // Upstream `db_file.file_name() + ".seed_idx"`: the
+                    // index sits next to the file the database was opened
+                    // from (`<db>.dmnd` whenever it exists, as makeidx
+                    // writes it), not next to a FASTA `<db>` (IM-1).
+                    let mut database_path =
+                        crate::data::sequence_file::source_dmnd_candidate(Path::new(
+                            &config.database,
+                        ));
                     database_path.as_mut_os_string().push(".seed_idx");
                     target_seeds = Some(
                         crate::data::seed_set::HashedSeedSet::from_index_file(

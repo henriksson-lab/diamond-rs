@@ -218,7 +218,8 @@ accepts go behind the opt-in `validateinput` cargo feature.
   target), as upstream; the normal output path had recomputed it against the
   unmasked target (55.0 vs 100 on self hits of repeat-rich proteins, and
   contradicting --approx-id filtering). Blocked join still computes it when no
-  DP value exists; global ranking recomputes (as upstream re-derives it).
+  DP value exists; global ranking recomputes (upstream re-derives it only
+  when a traceback field is requested; see round 20 OF-2).
 - **blastx blocked qframe:** joined blastx records always store the query
   start, so the frame is decoded correctly (upstream decodes garbage from an
   uninitialized query_begin when no coordinate field is requested).
@@ -3138,3 +3139,81 @@ Findings in `findings19/round18-review.md` (R19-RV-1),
   blocked and single-block runs), unit tests in `format.rs`,
   `blast_tab_format.rs`, `interval.rs`, `fasta.rs`, `fasta_file.rs`,
   `string.rs`.
+
+## Round 20 (2026-12-28)
+
+Findings in `findings20/round19-review.md` (R20-RV-1),
+`findings20/index-modes.md` (IM-1, IM-2) and `findings20/option-fuzz.md`
+(OF-1..OF-3). Scripts in `work/fix30` (`of1.sh`, `of1t.sh`, `im1.sh`,
+`rv1/t1.sh`, `ident.sh`).
+
+### Round 20
+- **R20-RV-1 (Medium, port regression): a .dmnd given as `/dev/stdin`,
+  `/dev/fd/N` or `/proc/self/fd/N` naming a regular file was classified as
+  FASTA** (round 19 IO-1 skipped the magic probe for these names). The
+  detectors (`detect_type`, `detect_type_source_with_buffer`) now treat the
+  descriptor aliases separately (`cluster_database::is_descriptor_alias`):
+  the probe runs only when `metadata` (which follows the `/dev/fd` and
+  `/proc` links) says regular file, and it reads the magic with a
+  positional read (`descriptor_alias_is_dmnd`, `read_at(.., 0)`), so an
+  offset shared with the inherited descriptor (macOS dups on open) is not
+  moved. Linux finds the .dmnd as before round 19 and as upstream; macOS
+  now finds it too (upstream and the round-18 port fail there with
+  "Unexpected end of input" / a FASTA error, because their sequential
+  probe consumed the shared offset). A pipe, FIFO or device behind an
+  alias is still never probed (IO-1 unchanged). `is_stream_input` keeps
+  the alias rule for FASTA consumers (copy first): on macOS reopening a
+  regular-file alias shares the offset, so multi-pass readers need the
+  copy; on Linux the copy is only redundant work.
+- **IM-1 (Medium, port bug): `--target-indexed` looked for
+  `<db>.seed_idx` when a FASTA `<db>` sits next to `<db>.dmnd`**, while
+  makeidx writes and the loader opens `<db>.dmnd`. The index path is now
+  `source_dmnd_candidate(db) + ".seed_idx"` (upstream
+  `db_file.file_name() + ".seed_idx"` with `auto_append_extension_if_exists`):
+  `<db>.dmnd.seed_idx` whenever `<db>.dmnd` exists and `<db>` does not end
+  in `.dmnd`, else the path as given (FASTA databases keep
+  `<fasta>.seed_idx`). Output equals upstream (632 rows, `im1.sh`).
+- **OF-1 (High, port handling of upstream UB): blastx lost every hit of
+  translated queries of 61-85 letters when `ungapped_evalue_short` is 0**
+  (fast-mode traits with `--ungapped-evalue`, explicit
+  `--ungapped-evalue-short 0`, the `--iterate` FAST round). Upstream's
+  `(int)ceil(+inf)` is UB but yields a negative cutoff on arm64 (-1) and
+  x86 (INT_MIN) alike, accepting every hit; the port's saturating cast gave
+  i32::MAX. Intent: an e-value of 0 means "no ungapped filter" for
+  `ungapped_evalue` (`stage2.h:46`), and the fast traits pair ug_ev 0 with
+  ug_ev_s 0, so no short-query filter is intended as well; the observed
+  upstream result agrees. `CutoffTable::new` maps +inf to -1 (the arm64
+  value; the cutoff is non-zero, so the ungapped scores are still computed
+  and stored, as upstream). NaN (negative e-value) stays 0 as in both
+  upstream builds; -inf (`--ungapped-evalue-short inf`) keeps the
+  saturating i32::MIN (x86 value; arm64 gives 0, both accept non-negative
+  scores in the comparison). `of1.sh`: `--fast`/`--faster`/`--shapes-6x10`/
+  `--shapes-30x10`/`--linclust-20` with `--ungapped-evalue`,
+  `--ungapped-evalue-short 0` (default and `--sensitive`), `--iterate`
+  (`-p 1`, `--fast` also `-p 2`): byte-identical to upstream arm64 and x86 (35, 25, 57, 70, 54,
+  50, 101, 36 rows).
+- **OF-2 (Medium, upstream bug, documented only):** `-g` approx_pident
+  without a traceback field. The port keeps recomputing (self-consistent,
+  equals upstream whenever a traceback field is present); the round-3 note
+  is corrected.
+- **OF-3 (High, upstream-only crash) and IM-2 (Medium, upstream-only
+  memory growth):** documented in UPSTREAM_BUGS.md; the port is
+  unaffected (IM-2 leak site in upstream not proven).
+
+### Verification
+- `ident.sh`, new binary vs the e9e464a binary, 120 cases at `-p 1/2`
+  (exit code and output; DAA compared as files):
+  blastp (sensitivities incl. `--fast`/`--faster`, `-f 0/5/6/100`,
+  `--unal 1`, blocked, `-g 5`, `--iterate`, `--swipe`, FASTA db), blastx
+  (`--fast`/`--faster`/`--sensitive`, `-F 15`, `--iterate`, `--long-reads`,
+  `--unal 1`, DAA), `--target-indexed` (blastp and blastx with a
+  `.dmnd`-only database), FASTA databases through `/dev/stdin`, `-` and
+  FIFOs, a .dmnd through a FIFO (error in both), `view -f 0/5/6/100/101`,
+  cluster, linclust, deepclust, cluster `-d /dev/stdin`. All identical
+  except the intended changes: OF-1 cases (35/30 and 50/44 rows, equal to
+  upstream), `--target-indexed` with a FASTA sibling (632 rows, was rc 1),
+  `-d /dev/stdin < db.dmnd` and `dbinfo -d /dev/stdin < db.dmnd` (now
+  work), and the SAM `@PG` binary path.
+- Tests: `tests/native_round20_cli.rs` (one per finding), unit tests in
+  `score_matrix.rs` (`test_cutoff_tables`) and `cluster_database.rs`
+  (`stream_input_classifier`).

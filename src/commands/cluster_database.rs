@@ -64,6 +64,46 @@ fn is_stream_alias(path: &Path) -> bool {
         || stream_alias_child(path, "/proc/self/fd")
 }
 
+/// The descriptor aliases `/dev/stdin`, `/dev/fd/N` and `/proc/self/fd/N`
+/// (not `-` or the empty name, which read standard input directly).
+pub(crate) fn is_descriptor_alias(path: &Path) -> bool {
+    path == Path::new("/dev/stdin")
+        || stream_alias_child(path, "/dev/fd")
+        || stream_alias_child(path, "/proc/self/fd")
+}
+
+/// Database type probe for a descriptor alias: true when the alias resolves
+/// (following the `/dev/fd` and `/proc` links) to a regular file that starts
+/// with the .dmnd magic. The magic is read positionally: on macOS opening
+/// `/dev/fd/N` dups the descriptor, so a sequential read would move the
+/// offset it shares with the inherited descriptor, and the reader opened next
+/// would start past the header. On Linux each open starts at offset 0, which
+/// is what upstream's `is_diamond_db` probe relies on. A non-regular target
+/// (pipe, FIFO, device) is never probed, so it is not consumed (IO-1).
+pub(crate) fn descriptor_alias_is_dmnd(path: &Path) -> bool {
+    let c_path = source_c_path(path);
+    if !std::fs::metadata(c_path.as_ref()).is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(c_path.as_ref()) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let mut magic = [0u8; 8];
+    let mut filled = 0;
+    while filled < magic.len() {
+        match crate::util::io::scratch_file::read_at(&file, &mut magic[filled..], filled as u64) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    u64::from_le_bytes(magic) == crate::data::dmnd::MAGIC_NUMBER
+}
+
 /// A direct child of `dir` (`/dev/fd/0`, not `/dev/fd` or `/dev/fd/0/x`).
 fn stream_alias_child(path: &Path, dir: &str) -> bool {
     path.parent() == Some(Path::new(dir)) && path.file_name().is_some()
@@ -660,6 +700,20 @@ mod byte_tests {
         std::fs::write(&file, b">a\nACGT\n").unwrap();
         assert!(!is_stream_input(&file));
         assert!(!is_stream_input(&dir));
+        // R20-RV-1: only aliases are probed positionally, and only a regular
+        // file with the magic counts as a database.
+        assert!(is_descriptor_alias(Path::new("/dev/stdin")));
+        assert!(is_descriptor_alias(Path::new("/dev/fd/3")));
+        assert!(is_descriptor_alias(Path::new("/proc/self/fd/3")));
+        assert!(!is_descriptor_alias(Path::new("-")));
+        assert!(!is_descriptor_alias(Path::new("")));
+        assert!(!is_descriptor_alias(&file));
+        assert!(!descriptor_alias_is_dmnd(&file));
+        let dmnd = dir.join("db.dmnd");
+        std::fs::write(&dmnd, crate::data::dmnd::MAGIC_NUMBER.to_le_bytes()).unwrap();
+        assert!(descriptor_alias_is_dmnd(&dmnd));
+        assert!(!descriptor_alias_is_dmnd(&dir));
+        std::fs::remove_file(&dmnd).unwrap();
         #[cfg(unix)]
         {
             let fifo = dir.join("fifo");

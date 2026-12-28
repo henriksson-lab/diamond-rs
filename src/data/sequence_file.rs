@@ -135,7 +135,9 @@ fn append_path_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     PathBuf::from(name)
 }
-fn source_dmnd_candidate(path: &std::path::Path) -> PathBuf {
+/// Upstream `auto_append_extension_if_exists(path, ".dmnd")`: the database
+/// file name that DatabaseFile opens.
+pub(crate) fn source_dmnd_candidate(path: &std::path::Path) -> PathBuf {
     let candidate = append_path_suffix(path, ".dmnd");
     #[cfg(unix)]
     let has_suffix = {
@@ -178,7 +180,11 @@ pub fn detect_type(
             return Ok((SequenceFileType::Blast, path.clone()));
         }
         let dmnd = source_dmnd_candidate(path);
-        if !crate::commands::cluster_database::is_stream_input(&dmnd)
+        if crate::commands::cluster_database::is_descriptor_alias(&dmnd) {
+            if crate::commands::cluster_database::descriptor_alias_is_dmnd(&dmnd) {
+                return Ok((SequenceFileType::Dmnd, dmnd));
+            }
+        } else if !crate::commands::cluster_database::is_stream_input(&dmnd)
             && crate::data::dmnd::is_diamond_db_file(&dmnd)
         {
             return Ok((SequenceFileType::Dmnd, dmnd));
@@ -226,12 +232,20 @@ pub fn detect_type_source_with_buffer(
             return Ok((SequenceFileType::Blast, path.clone()));
         }
         let candidate = source_dmnd_candidate(path);
-        // A stream (FIFO, character device, `/dev/stdin`, `/dev/fd/N`) is
-        // not probed: the probe would consume it (or, for a FIFO, leave the
-        // reopen waiting for a writer forever), and a DIAMOND database
-        // cannot be read from a stream anyway because its reader seeks.
-        // Upstream probes it and hangs or reports an empty file (IO-1).
-        if !candidate.as_os_str().is_empty()
+        // A stream (FIFO, character device, or `/dev/stdin`, `/dev/fd/N`
+        // naming one) is not probed: the probe would consume it (or, for a
+        // FIFO, leave the reopen waiting for a writer forever), and a DIAMOND
+        // database cannot be read from a stream anyway because its reader
+        // seeks. Upstream probes it and hangs or reports an empty file
+        // (IO-1). A descriptor alias naming a regular file is probed
+        // positionally, so a .dmnd there is found as upstream finds it on
+        // Linux, without moving an offset shared with the inherited
+        // descriptor (R20-RV-1).
+        if crate::commands::cluster_database::is_descriptor_alias(&candidate) {
+            if crate::commands::cluster_database::descriptor_alias_is_dmnd(&candidate) {
+                return Ok((SequenceFileType::Dmnd, candidate));
+            }
+        } else if !candidate.as_os_str().is_empty()
             && candidate.as_os_str() != std::ffi::OsStr::new("-")
             && !crate::commands::cluster_database::is_stream_input(&candidate)
         {

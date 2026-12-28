@@ -1248,7 +1248,18 @@ impl CutoffTable {
     pub fn new(score_matrix: &ScoreMatrix, evalue: f64) -> Self {
         let mut data = [0; Self::MAX_BITS + 1];
         for b in 1..=Self::MAX_BITS {
-            data[b] = score_matrix.rawscore_int(score_matrix.bitscore_norm(evalue, 1 << (b - 1)));
+            let raw = score_matrix
+                .rawscore(score_matrix.bitscore_norm(evalue, 1 << (b - 1)))
+                .ceil();
+            // An e-value of 0 (the fast-mode `ungapped_evalue_short` trait,
+            // or an explicit `--ungapped-evalue-short 0`) gives ceil(+inf).
+            // Upstream's `(int)ceil(...)` is undefined there; its arm64 and
+            // x86 builds both yield a negative value (-1 and INT_MIN) that
+            // accepts every ungapped hit, which is also what an e-value of
+            // 0 means for `ungapped_evalue` (no filter). Rust's saturating
+            // cast would give i32::MAX and drop every hit (OF-1). NaN (a
+            // negative e-value) keeps the cast's 0, as both upstream builds.
+            data[b] = if raw == f64::INFINITY { -1 } else { raw as i32 };
         }
         Self { data }
     }
@@ -1451,6 +1462,15 @@ mod tests {
         let table = CutoffTable::new(&sm, 1e-3);
         assert_eq!(table.get(1), sm.rawscore_int(sm.bitscore_norm(1e-3, 1)));
         assert_eq!(table.get(513), sm.rawscore_int(sm.bitscore_norm(1e-3, 512)));
+
+        // OF-1: e-value 0 (fast-mode short-query trait) accepts every hit as
+        // upstream's arm64/x86 builds do, instead of saturating to i32::MAX.
+        let zero = CutoffTable::new(&sm, 0.0);
+        for len in [1, 61, 64, 85, 1000] {
+            assert_eq!(zero.get(len), -1);
+        }
+        // A negative e-value (NaN) stays 0, as in both upstream builds.
+        assert_eq!(CutoffTable::new(&sm, -1.0).get(70), 0);
 
         let table2 = CutoffTable2D::new(&sm, 1e-3);
         let cutoff = table2.get(200, 700);
