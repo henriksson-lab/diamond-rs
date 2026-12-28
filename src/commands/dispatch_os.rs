@@ -382,11 +382,12 @@ fn output_options(options: &Options) -> io::Result<(Option<PathBuf>, Vec<Vec<u8>
         .first()
         .is_some_and(|s| s == b"100" || s.eq_ignore_ascii_case(b"daa"))
     {
-        let path = output
-            .as_mut()
-            .ok_or_else(|| io::Error::other("DAA output requires -a/--daa or -o/--out."))?;
-        if !options.has("no-auto-append") {
-            append_path(path, ".daa");
+        // Without -o the DAA goes to standard output, as upstream (it must
+        // be a seekable file; checked when the output is opened).
+        if let Some(path) = output.as_mut() {
+            if !options.has("no-auto-append") {
+                append_path(path, ".daa");
+            }
         }
     }
     let compression = options.raw("compress")?.unwrap_or_default();

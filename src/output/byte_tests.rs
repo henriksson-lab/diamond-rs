@@ -87,7 +87,8 @@ fn tabular_and_json_query_titles_follow_source_c_string_extent() {
         None,
     )
     .unwrap();
-    assert_eq!(out, b"\n\t{\n\t\"qtitle\":\"q\xff\"\n\t}");
+    // JSON escapes the stray byte (read as Latin-1); round 11, OP-1.
+    assert_eq!(out, b"\n\t{\n\t\"qtitle\":\"q\\u00ff\"\n\t}");
 }
 #[test]
 fn quality_slicing_is_byte_based_and_applies_source_cstring_output() {

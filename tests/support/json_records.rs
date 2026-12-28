@@ -1,13 +1,19 @@
 //! Upstream `-f 104` fixtures are not valid JSON: upstream separates records
 //! only when `hit_num != 0` (plus a ',' between some join tasks). The port
-//! writes exactly one comma between consecutive records (OUT-3). This maps an
-//! upstream fixture to the port's bytes; record contents are left untouched.
+//! writes exactly one comma between consecutive records (OUT-3). Upstream
+//! also writes string values and taxon name lists unescaped/malformed; the
+//! port writes valid JSON values (round 11, OP-1). This maps an upstream
+//! fixture to the port's bytes.
 
 /// Rewrites every record boundary (`\t}` + commas + `\n\t{`) to `\t},\n\t{`,
 /// drops commas before the first record (`[` + commas + `\n\t{`) and after the
 /// last one (`\t}` + commas + `\n]`).
 #[allow(dead_code)]
 pub fn upstream_json_to_port(bytes: &[u8]) -> Vec<u8> {
+    upstream_json_values_to_port(&upstream_json_commas_to_port(bytes))
+}
+
+fn upstream_json_commas_to_port(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 64);
     let mut i = 0;
     while i < bytes.len() {
@@ -39,6 +45,157 @@ pub fn upstream_json_to_port(bytes: &[u8]) -> Vec<u8> {
         }
         out.push(bytes[i]);
         i += 1;
+    }
+    out
+}
+
+/// RFC 8259 string body, as `diamond::output::format::json_escape_bytes`.
+fn escape(bytes: &[u8], out: &mut Vec<u8>) {
+    let mut rest = bytes;
+    let hex = |byte: u8, out: &mut Vec<u8>| {
+        out.extend_from_slice(format!("\\u{byte:04x}").as_bytes());
+    };
+    loop {
+        let (valid, bad) = match std::str::from_utf8(rest) {
+            Ok(_) => (rest, &b""[..]),
+            Err(e) => {
+                let (valid, after) = rest.split_at(e.valid_up_to());
+                (valid, &after[..e.error_len().unwrap_or(after.len())])
+            }
+        };
+        for &byte in valid {
+            match byte {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0..=0x1f => hex(byte, out),
+                _ => out.push(byte),
+            }
+        }
+        for &byte in bad {
+            hex(byte, out);
+        }
+        rest = &rest[valid.len() + bad.len()..];
+        if rest.is_empty() {
+            return;
+        }
+    }
+}
+
+fn quoted_list(names: &[&[u8]], out: &mut Vec<u8>) {
+    out.push(b'[');
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        escape(name, out);
+        out.push(b'"');
+    }
+    out.push(b']');
+}
+
+fn split<'a>(bytes: &'a [u8], separator: &[u8]) -> Vec<&'a [u8]> {
+    let mut parts = Vec::new();
+    let mut rest = bytes;
+    while let Some(at) = rest.windows(separator.len()).position(|w| w == separator) {
+        parts.push(&rest[..at]);
+        rest = &rest[at + separator.len()..];
+    }
+    parts.push(rest);
+    parts
+}
+
+const STRING_KEYS: &[&str] = &[
+    "qseqid", "sseqid", "qseq", "sseq", "btop", "stitle", "qtitle", "full_sseq", "qqual",
+    "full_qqual", "full_qseq", "qseq_gapped", "sseq_gapped", "qstrand", "cigar",
+    "full_qseq_mate", "qseq_translated",
+];
+
+/// Rewrites the record values upstream writes raw (one `\t"key":value`
+/// line per field): string bodies are escaped; `staxids` uses `,`; taxon name
+/// lists become quoted, escaped string arrays (`[N/A]` becomes `[]`);
+/// `sallseqid`/`salltitles` elements and `slineages` names are escaped.
+fn upstream_json_values_to_port(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    let mut in_lineages = false;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let (body, newline) = match line.last() {
+            Some(b'\n') => (&line[..line.len() - 1], &b"\n"[..]),
+            _ => (line, &b""[..]),
+        };
+        if in_lineages {
+            // `\t\t["A", "B"]` lines, then `\t]`.
+            if body.starts_with(b"\t\t[\"") {
+                let close = body.iter().rposition(|&b| b == b']').unwrap();
+                let names = split(&body[4..close - 1], b"\", \"");
+                out.extend_from_slice(b"\t\t[");
+                for (i, name) in names.iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(b", ");
+                    }
+                    out.push(b'"');
+                    escape(name, &mut out);
+                    out.push(b'"');
+                }
+                out.extend_from_slice(&body[close..]);
+                out.extend_from_slice(newline);
+                continue;
+            }
+            in_lineages = false;
+        }
+        let rewritten = body
+            .strip_prefix(b"\t\"")
+            .and_then(|rest| {
+                let colon = rest.windows(2).position(|w| w == b"\":")?;
+                Some((&rest[..colon], &rest[colon + 2..]))
+            })
+            .and_then(|(key, value)| {
+                let key = std::str::from_utf8(key).ok()?;
+                let (value, comma) = match value.strip_suffix(b",") {
+                    Some(v) if !(STRING_KEYS.contains(&key) && !v.ends_with(b"\"")) => (v, &b","[..]),
+                    _ => (value, &b""[..]),
+                };
+                let mut new = Vec::new();
+                if key == "slineages" {
+                    in_lineages = value == b" [";
+                    return None;
+                } else if STRING_KEYS.contains(&key) {
+                    let inner = value.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+                    new.push(b'"');
+                    escape(inner, &mut new);
+                    new.push(b'"');
+                } else if key == "staxids" {
+                    new = value.iter().map(|&b| if b == b';' { b',' } else { b }).collect();
+                } else if key == "sallseqid" || key == "sallacc" || key == "salltitles" {
+                    let inner = value.strip_prefix(b"[\"")?.strip_suffix(b"\"]")?;
+                    quoted_list(&split(inner, b"\",\""), &mut new);
+                } else if value.starts_with(b"[") && value.ends_with(b"]") && key.starts_with('s') {
+                    // sscinames/sskingdoms (`"A"",B"`), skingdoms/sphylums and
+                    // the dynamic rank fields (`A;B`), `N/A` when empty.
+                    let inner = &value[1..value.len() - 1];
+                    let names = if inner == b"N/A" || inner.is_empty() {
+                        Vec::new()
+                    } else if key == "sscinames" || key == "sskingdoms" {
+                        split(inner.strip_prefix(b"\"")?.strip_suffix(b"\"")?, b"\"\",")
+                    } else {
+                        split(inner, b";")
+                    };
+                    quoted_list(&names, &mut new);
+                } else {
+                    return None;
+                }
+                let mut line = b"\t\"".to_vec();
+                line.extend_from_slice(key.as_bytes());
+                line.extend_from_slice(b"\":");
+                line.extend_from_slice(&new);
+                line.extend_from_slice(comma);
+                Some(line)
+            });
+        match rewritten {
+            Some(line) => out.extend_from_slice(&line),
+            None => out.extend_from_slice(body),
+        }
+        out.extend_from_slice(newline);
     }
     out
 }

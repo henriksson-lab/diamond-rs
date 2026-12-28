@@ -527,11 +527,13 @@ fn parse_native_search_output(args: &[String]) -> Result<(Option<String>, Vec<St
         .first()
         .is_some_and(|format| format == "100" || format.eq_ignore_ascii_case("daa"))
     {
-        let path = output
-            .as_mut()
-            .ok_or_else(|| "DAA output requires -a/--daa or -o/--out.".to_string())?;
-        if !has_flag(args, "--no-auto-append") && !path.is_empty() && !path.ends_with(".daa") {
-            path.push_str(".daa");
+        // Without -o the DAA goes to standard output, as upstream (it must
+        // be a seekable file; checked when the output is opened).
+        if let Some(path) = output.as_mut() {
+            if !has_flag(args, "--no-auto-append") && !path.is_empty() && !path.ends_with(".daa")
+            {
+                path.push_str(".daa");
+            }
         }
     }
 
@@ -1817,8 +1819,10 @@ mod tests {
             "diamond", "blastp", "-a", "hits", "--outfmt", "6"
         ]))
         .is_err());
-        assert!(
-            parse_native_search_output(&args(&["diamond", "blastp", "--outfmt", "100"])).is_err()
+        // DAA without -o writes to standard output, as upstream.
+        assert_eq!(
+            parse_native_search_output(&args(&["diamond", "blastp", "--outfmt", "100"])),
+            Ok((None, vec!["100".to_string()]))
         );
     }
 

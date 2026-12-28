@@ -87,8 +87,16 @@ fn clustering_reads_stdin_database_once() {
     let leftovers: Vec<_> = std::fs::read_dir(&directory)
         .unwrap()
         .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("diamond-tmp"))
+        .filter(|entry| is_diamond_temp_name(&entry.file_name().to_string_lossy()))
         .collect();
     assert!(leftovers.is_empty());
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Temporary file names of `TempFileData::init_in`: `diamond-tmp-XXXXXX`
+/// (Unix `mkstemp`, and other non-Windows targets `diamond-tmp-{pid}-{n}.tmp`)
+/// or `diamond-{hash}-{n}.tmp` (Windows). The test's own files are named
+/// otherwise.
+fn is_diamond_temp_name(name: &str) -> bool {
+    name.starts_with("diamond-tmp") || (name.starts_with("diamond-") && name.ends_with(".tmp"))
 }

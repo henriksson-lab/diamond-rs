@@ -1239,6 +1239,14 @@ unchanged.
   needs semi-global 32-bit score/endpoint/traceback paths (scalar
   `banded_sw_table_range`, `full_score_endpoint_i32`). Not seen in the
   test data (the long synthetic cases 4500/4700 aa gave equal scores).
+  *Round 11:* reproduced (R11-RV-1, 626 vs 688) and resolved for the
+  traceback paths: the 32-bit traceback tier is semi-global in semi-global
+  mode and every field set of a target above `max_swipe_dp` uses it (round
+  11 decision). Semi-global score-only requests do not reach the 32-bit
+  score/endpoint kernels any more (traceback tiers since round 10), so no
+  semi-global 32-bit score/endpoint kernel is needed. Remaining: a target
+  whose walk cannot reproduce the 32-bit end score falls back to the local
+  recurrence (not seen).
 
 ### Round 9 performance
 Findings in `findings9/resource-limits.md` (RL-1..RL-4). CPU = user+sys
@@ -1622,3 +1630,144 @@ passes the 3-frame, stage-0 and `DoubleArray` unit tests.
     is the open single-thread efficiency item.
   - The AVX2 3-frame kernel shares the new layout and compiles, but Rosetta
     has no AVX2, so only the NEON and SSE2 kernels have run.
+
+## Round 11 (2026-12-28)
+
+Findings in `findings11/output-parity.md` (OP-1..OP-4),
+`findings11/round10-review.md` (R11-RV-1) and
+`findings11/features-portability.md` (FP-1, fixed in a7816be, and the
+low note on leftover-temp checks).
+
+### Fixed
+- **OP-1 (Medium): `-f 104` was not valid JSON** (replicated upstream bug,
+  UPSTREAM_BUGS.md). The JSON branch of `write_tabular_context_row_json_bytes`
+  now writes:
+  - string values (qseqid, sseqid, qtitle, stitle, qqual, full_qqual, btop,
+    ...) escaped per RFC 8259 (`json_escape_bytes_into`): `"` and `\` with a
+    backslash, U+0000..U+001F as `\u00XX`, valid UTF-8 copied, bytes that
+    are not valid UTF-8 as `\u00XX`;
+  - `sallseqid`/`sallacc`/`salltitles` elements escaped the same way
+    (`print_title_json_bytes`), and `slineages` names;
+  - taxon name lists (`sscinames`, `sskingdoms`, `skingdoms`, `sphylums`, the
+    dynamic `s<rank>` fields) as quoted, escaped string arrays
+    (`print_taxon_names_json_bytes`): `["Genus a sp1","sp B"]` instead of
+    `["Genus a sp1"",sp B"]`, `["K one"]` instead of `[K one]`;
+  - `staxids` as a numeric array `[7,10]` (upstream `[7;10]`);
+  - an empty taxon list as `[]` (upstream `[N/A]`);
+  - with a blocked join and `--unal 1`, no tabular line for an unaligned
+    query (upstream writes `q0\t*` into the JSON; the unblocked search and
+    `view` already wrote nothing);
+  - the non-upstream seed-only `N/A` for numeric fields as `null`
+    (unreachable from the CLI: `--ext none` is rejected).
+
+  Records without these fields or characters are byte-identical to
+  upstream's (apart from the round 2 comma fix). Tests: `format.rs`
+  `json_escape_follows_rfc8259` and the updated helper tests;
+  `tests/native_round11_cli.rs` parses the output with a minimal RFC 8259
+  parser (no serde_json in the tree) and checks every value. The upstream
+  fixture helper `tests/support/json_records.rs` maps upstream's raw values
+  to the port's (as it maps the commas), so the fixture tests still compare
+  every other byte.
+- **OP-2 (Medium): `-f 100` without `-o` was refused.** Upstream writes the
+  DAA to standard output; it needs a seekable stdout (on a pipe it fails at
+  the end with "Illegal seek / Error calling ftell." after writing most of
+  the file). The three refusals (`dispatch.rs`, `dispatch_os.rs`,
+  `NativeBlockSink::new`) are gone; when the DAA goes to stdout,
+  `util::io::require_seekable_stdout_for_daa` checks before anything is
+  written that stdout is a regular file and otherwise fails with "Error: DAA
+  output to standard output requires it to be redirected to a regular file
+  (it is not seekable). Use -o/--out to name the output file." (exit 1, no
+  panic). The stdout file is byte-identical to `-o` (blastp, blocked
+  blastp, blastx, `--outfmt daa`), and to upstream's except the documented
+  reward/penalty header bytes (offsets 77, 81-84); `view` of it is identical
+  in both binaries.
+- **R11-RV-1 (Medium): `--ext global` scores depended on the output fields
+  for targets whose DP exceeds `max_swipe_dp`** (1M cells): q3/t3_2
+  (`tests/data/round11`, cbs 0) gave 626 with score-only and coordinate
+  fields (semi-global DP), 627 with `pident` and 688 with traceback fields
+  (local 32-bit tier). See the decision below. All field sets now give 627
+  at 1880-3000 / 5456-8223 (the printed alignment scores 627).
+- **Low (features-portability note): leftover-temp checks** in
+  `native_round4_cli.rs`/`native_round5_cli.rs` matched only `diamond-tmp*`;
+  Windows names temporary files `diamond-{hash}-{n}.tmp`
+  (`TempFileData::init_in`). `is_diamond_temp_name` matches both schemes
+  (and the other-target `diamond-tmp-{pid}-{n}.tmp`); the tests' own files
+  are named otherwise.
+- Docs: UPSTREAM_BUGS.md entries for OP-1 (extends the JSON entry), OP-3
+  (XML escaping reads out of bounds for bytes >= 0x80; the port is correct),
+  OP-4 (visible effect of the arm64 popcount bug: extra hitless-query records
+  with taxon filters on arm64 upstream only) and the R11-RV-1 reproduction,
+  all verified on the upstream arm64 binary (OP-4 also on x86_64, which
+  agrees with the port). `util::algo::libcxx_sort` states that it models
+  libc++ `std::sort` for non-arithmetic element types only.
+
+### Decisions
+- **JSON values (OP-1).** Unmapped taxon lists are `[]`, not `["N/A"]`:
+  `N/A` is not a taxon name, an empty array is the natural JSON for "no
+  taxa", and upstream's own JSON already writes `[]` for an unmapped target
+  in `slineages`. Bytes that are not valid UTF-8 are escaped as `\u00XX`
+  (Latin-1 reading, lossless and keeps the document valid UTF-8) rather
+  than replaced by U+FFFD. Tabular output (`-f 6`) keeps upstream's bytes
+  (`;`, `N/A`, raw titles). *Revisitable* (e.g. `["N/A"]` if downstream
+  tools expect a string).
+- **Semi-global targets above `max_swipe_dp` (R11-RV-1; supersedes the
+  round 9/10 "targets above `max_swipe_dp` keep the score-only kernels").**
+  - The 32-bit traceback tier is semi-global in semi-global mode:
+    `simd_trace_narrow_portable::trace_semi_global_i32` runs the narrow
+    semi-global recurrence (no zero floor, the same boundary, tie and flag
+    rules) and the same walk (`finish_results`, including the round 10
+    boundary-gap rule) on one target in 32-bit cells. Where the 16-bit tier
+    does not saturate it gives the 16-bit result exactly (unit test
+    `semi_global_i32_trace_matches_narrow_semi_global_tiers`, portable and,
+    on AVX2 hosts, the AVX2 kernel); above it, it stays semi-global.
+    Upstream's (and the port's former) 32-bit tier is always local.
+  - Every semi-global request for a target above `max_swipe_dp` (score-only,
+    coordinates, statistics, transcript) goes to that tier
+    (`semi_global_traceback_bin`), one target at a time. So the score is the
+    printed alignment's score and does not depend on the fields, as for
+    smaller targets since round 10.
+  - Memory: one trace byte per DP cell of the target, the same bound the
+    traceback path already had for these targets (upstream's 32-bit
+    traceback uses more). Score-only and coordinate requests on such
+    targets used O(band) memory before; now they use that byte per cell too
+    (8.4 MB for q3/t3_2). Batching them into the narrow SIMD tiers would
+    cost a byte per cell of the batch's common band per lane instead.
+  - Where upstream gives the same score for score-only and traceback fields,
+    the port equals it (big1: 18/18 such rows). Where upstream differs from
+    itself, the port gives the semi-global traceback (q3/t3_2 627, upstream
+    626/688; t4_0 1812, upstream 1799/1841).
+  - If the 32-bit walk cannot reproduce its end score (the narrow tiers would
+    promote; not seen), the target falls back to the local recurrence as
+    before.
+  - *Revisitable:* keep the score-only kernels for score-only requests on
+    these targets (O(band) memory) and accept that their score is the DP end
+    score, up to `(n - 1) * gap_extend` below the traceback score in
+    boundary-gap cases (round 9 semantics).
+- **OP-2:** a non-seekable stdout gets a clear error up front instead of
+  upstream's late ftell failure and truncated file; the condition is the
+  same (a regular file is required).
+
+### Verification
+- Against the a7816be binary (`work/fix18/bench.sh`, the round 10 bench
+  list): 345 outputs (blastp default/`--very-sensitive`/`--ext full`/
+  `--ext global`/self, `--swipe` cbs 0/1, blastx with and without `-F 15`,
+  long reads, cluster/linclust/deepclust and the cluster-parity case lists at
+  `-p 1`/`-p 4`) are byte-identical; CPU and RSS unchanged within noise
+  (`--ext global` q200 0.35/0.36 s, q.faa `-p 4` 1.09/1.09 s).
+- The output-parity case lists (807 cases: tabular with every field,
+  -f 0/5/6/101/102/103/104, headers, `--unal`, `--un`/`--al`, compression,
+  blocks, blastx, taxonomy, view): 796 identical; the 11 that differ are the
+  ten `-f 104` cases with titles containing `"`/`\`, FASTQ qualities with
+  `"`/`\`, taxon fields or blocked `--unal 1` (only the intended fields
+  change; every output parses as JSON) and the DAA-to-stdout case (now exit
+  0). DAA files (`-o`, `-a`, blocked) and their `view` output in -f 0/5/6/
+  101/103 are identical.
+- `--ext global --very-sensitive` on `round10-review/big1` (6 queries of
+  3000 aa, 18 targets of 4000-8000 aa, most above `max_swipe_dp`): the
+  score-only, coordinate, `pident` and traceback field sets now report the
+  same score in all 18 rows (before: 3 rows differed with `pident`, 7 with
+  traceback fields), and every printed alignment rescores to the reported
+  score (cbs 0). 15 rows are unchanged; q1/t1_2 (11227 -> 11228), q3/t3_2
+  (626 -> 627) and q4/t4_0 (1799 -> 1812) changed. CPU (`-p 1`): score-only
+  0.25 -> 0.31 s, RSS 15 -> 21 MB; traceback fields 0.55 -> 0.55 s, RSS 36 ->
+  21 MB.

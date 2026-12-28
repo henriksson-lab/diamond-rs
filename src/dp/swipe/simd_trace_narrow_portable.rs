@@ -1349,6 +1349,121 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     (results, promote)
 }
 
+/// Semi-global (`--ext global`) traceback of one target in 32-bit cells
+/// (round 11, R11-RV-1). The recurrence, the boundary handling, the best-cell
+/// tie rule, the trace flags and the walk (`finish_results`) are those of the
+/// narrow semi-global tiers (`trace_i16_core::<true>` run on the target
+/// alone), without their saturation: wherever the 16-bit tier does not
+/// saturate, this gives its result exactly, and otherwise the value the 16-bit
+/// tier would give with wider cells. Upstream's 32-bit tier (and the port's
+/// `banded_sw_table_range`) is always local (`saturate(int32)` floors at 0),
+/// so a semi-global target that reached it (DP above `max_swipe_dp` with
+/// traceback fields, or a promoted narrow lane) was aligned locally and its
+/// score depended on the output fields.
+///
+/// Memory: one trace byte per computed cell of this target (as the local
+/// 32-bit traceback) plus O(band) cell vectors.
+///
+/// Returns `None` when the walk cannot reproduce the end score (the narrow
+/// tiers promote such a lane; there is no wider tier, so the caller falls
+/// back to the local recurrence, as before round 11).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn trace_semi_global_i32(
+    query: &[Letter],
+    target: &TraceTarget<'_>,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+) -> Option<SwResult> {
+    const LANES: usize = 1;
+    let targets = std::slice::from_ref(target);
+    if !valid(query, targets, cbs, LANES) {
+        return None;
+    }
+    let qlen = query.len() as i32;
+    let (band, i0, subject_start, _band_offset, cols) = geometry::<LANES>(query.len(), targets);
+    let scale = target.matrix_scale.max(1);
+    let go = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
+    let ge = matrix.gap_extend().saturating_mul(scale);
+    let use_cbs = !cbs.is_empty() && target.matrix.is_none();
+    let mut ph = vec![0i32; band];
+    let mut ch = vec![0i32; band];
+    let mut pe = vec![0i32; band + 1];
+    let mut ce = vec![0i32; band + 1];
+    let mut trace = LaneTrace::<LANES>::new(i0, band, cols, query.len(), subject_start, LANES);
+    let mut best = 0i32;
+    let mut best_i = [0usize; LANES];
+    let mut best_j = [0usize; LANES];
+    for column in 0..cols {
+        let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
+        clear_rows(&mut ch, &mut ce, r_lo, r_hi, 0, 0);
+        let pos = subject_start[0] + column as i32;
+        if pos < 0 || pos >= target.subject.len() as i32 {
+            // Dead lane: every cell is held at zero and stores no flags.
+            for r in r_lo..r_hi {
+                ch[r] = 0;
+                ce[r] = 0;
+                trace.cell_mut(column, r, r_lo)[0] = 0;
+            }
+            std::mem::swap(&mut ph, &mut ch);
+            std::mem::swap(&mut pe, &mut ce);
+            continue;
+        }
+        let sl = (target.subject[pos as usize] & LETTER_MASK) as usize;
+        let mut vertical = 0i32;
+        let mut improved = false;
+        for r in r_lo..r_hi {
+            let q = i0 + column as i32 + r as i32;
+            if q < 0 || q >= qlen {
+                vertical = 0;
+                trace.cell_mut(column, r, r_lo)[0] = 0;
+                continue;
+            }
+            let qpos = q as usize;
+            let ql = (query[qpos] & LETTER_MASK) as usize;
+            let mut subst = i32::from(raw_score(target, matrix, sl, ql));
+            if use_cbs {
+                subst += i32::from(cbs[qpos]);
+            }
+            let diag = ph[r].saturating_add(subst);
+            let horizontal = pe[r + 1];
+            let score = diag.max(horizontal).max(vertical);
+            let open = score.saturating_sub(go);
+            let next_h = horizontal.saturating_sub(ge).max(open);
+            let next_v = vertical.saturating_sub(ge).max(open);
+            ch[r] = score;
+            ce[r] = next_h;
+            trace.cell_mut(column, r, r_lo)[0] = ACTIVE
+                | u8::from(score == vertical) * GAP_V
+                | u8::from(score == horizontal) * GAP_H
+                | u8::from(next_v == open) * OPEN_V
+                | u8::from(next_h == open) * OPEN_H;
+            if score > best || (score == best && improved) {
+                best = score;
+                improved = true;
+                best_i[0] = qpos + 1;
+                best_j[0] = pos as usize + 1;
+            }
+            vertical = next_v;
+        }
+        std::mem::swap(&mut ph, &mut ch);
+        std::mem::swap(&mut pe, &mut ce);
+    }
+    let (mut results, promote) = finish_results::<true, LANES>(
+        query, targets, matrix, cbs, &trace, &[best], &best_i, &best_j, 0,
+    );
+    (promote == 0).then(|| results.pop().unwrap_or_default())
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn trace_semi_global_i32(
+    _query: &[Letter],
+    _target: &TraceTarget<'_>,
+    _matrix: &ScoreMatrix,
+    _cbs: &[i8],
+) -> Option<SwResult> {
+    None
+}
+
 // The small wrappers below keep the recurrence shared while letting each
 // architecture compile it under the exact runtime-checked feature set.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

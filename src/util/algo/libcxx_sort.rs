@@ -10,6 +10,15 @@
 //! (`make_heap`/`sort_heap`, `__floyd_sift_down`, `__sift_up`). The
 //! branchless and bitset variants apply only to arithmetic element types
 //! with `std::less`/`std::greater`, where ties are indistinguishable.
+//!
+//! Scope: this models libc++ `std::sort` for NON-arithmetic element types
+//! only (upstream's call sites sort `DiagonalNode*` and `DiagonalNode`). For
+//! an arithmetic element type (`int`, `double`, ...) libc++ also takes a
+//! different heap path (`__make_heap` with `__assume_both_children =
+//! is_arithmetic<T>`: odd-sized sift-down plus a final `__sift_up`) and a
+//! different partition (branchless/bitset with `less`/`greater`), so the heap
+//! fallback's permutation would differ. Do not use this module to replay an
+//! upstream `std::sort` over arithmetic values without adding that variant.
 
 const LIMIT: usize = 24;
 const NINTHER_THRESHOLD: usize = 128;

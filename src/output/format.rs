@@ -1958,6 +1958,45 @@ pub fn print_title_escaped_bytes(
     escape_sequences: Option<&EscapeSequences>,
     json_array: bool,
 ) -> Vec<u8> {
+    print_title_with(id, full_titles, all_titles, separator, json_array, |value, output| {
+        if let Some(escape) = escape_sequences {
+            escape.escape_bytes_into(value, output);
+        } else {
+            output.extend_from_slice(value);
+        }
+    })
+}
+
+/// `print_title` for the JSON (-f 104) branch: every title (or seqid) is
+/// escaped as a JSON string body (`json_escape_bytes_into`). Upstream writes
+/// the bytes raw (see UPSTREAM_BUGS.md, "JSON output ... string values are not
+/// escaped"); titles without `"`, `\`, control characters or invalid UTF-8
+/// give upstream's bytes.
+pub fn print_title_json_bytes(
+    id: &[u8],
+    full_titles: bool,
+    all_titles: bool,
+    separator: &[u8],
+    json_array: bool,
+) -> Vec<u8> {
+    print_title_with(
+        id,
+        full_titles,
+        all_titles,
+        separator,
+        json_array,
+        json_escape_bytes_into,
+    )
+}
+
+fn print_title_with(
+    id: &[u8],
+    full_titles: bool,
+    all_titles: bool,
+    separator: &[u8],
+    json_array: bool,
+    mut escape: impl FnMut(&[u8], &mut Vec<u8>),
+) -> Vec<u8> {
     // Source accepts const char* here. Stop NUL at this consumer, never in
     // canonical title storage.
     let mut rest = c_string_bytes(id);
@@ -1986,11 +2025,7 @@ pub fn print_title_escaped_bytes(
                 .position(|byte| matches!(*byte, b' ' | 1 | 7 | 8 | 9 | 10 | 11 | 12 | 13))
                 .unwrap_or(title.len())]
         };
-        if let Some(escape) = escape_sequences {
-            escape.escape_bytes_into(value, &mut output);
-        } else {
-            output.extend_from_slice(value);
-        }
+        escape(value, &mut output);
         if json_array {
             output.push(b'"');
         }
@@ -2041,19 +2076,94 @@ pub fn print_title_xml(
     )
 }
 
-pub fn print_staxids(taxids: &[TaxId], _json: bool) -> String {
-    // C++ `TextBuffer::print(vector<T>, char separator)`
-    // (`diamond/src/util/text_buffer.h:267-276`) takes a separator argument
-    // BUT hard-codes `';'` in the body — so blast_tab_format.cpp:139's
-    // `out.print(taxids, json ? ',' : ';')` always emits `;`. Mirror this
-    // bug for byte-identical output rather than silently emitting "correct"
-    // JSON with commas; downstream tools that parse C++ output have
-    // adapted to the `;` form.
+/// `staxids`. Tabular output joins the ids with `;`. JSON (-f 104) joins
+/// them with `,` so the value is a numeric array: upstream's
+/// `out.print(taxids, json ? ',' : ';')` (blast_tab_format.cpp:139) intends
+/// that, but `TextBuffer::print(vector, separator)` (util/text_buffer.h:274)
+/// ignores its separator and always writes `;`, which is invalid JSON
+/// (UPSTREAM_BUGS.md).
+pub fn print_staxids(taxids: &[TaxId], json: bool) -> String {
     taxids
         .iter()
         .map(|taxid| taxid.to_string())
         .collect::<Vec<_>>()
-        .join(";")
+        .join(if json { "," } else { ";" })
+}
+
+/// RFC 8259 string body: `"` and `\` are backslash-escaped, control
+/// characters (U+0000..U+001F) are written as `\u00XX`, valid UTF-8 is copied
+/// unchanged. A byte that is not part of valid UTF-8 (titles are raw bytes) is
+/// written as `\u00XX`, i.e. read as Latin-1, so the document stays valid
+/// UTF-8 and no byte is lost. Bytes that need none of this are copied, so
+/// plain values are byte-identical to upstream's unescaped output.
+pub fn json_escape_bytes_into(bytes: &[u8], out: &mut Vec<u8>) {
+    fn hex_escape(byte: u8, out: &mut Vec<u8>) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.extend_from_slice(b"\\u00");
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 15) as usize]);
+    }
+    fn escape_valid(bytes: &[u8], out: &mut Vec<u8>) {
+        for &byte in bytes {
+            match byte {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0..=0x1f => hex_escape(byte, out),
+                _ => out.push(byte),
+            }
+        }
+    }
+    if bytes
+        .iter()
+        .all(|&byte| (0x20..0x80).contains(&byte) && byte != b'"' && byte != b'\\')
+    {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(_) => {
+                escape_valid(rest, out);
+                return;
+            }
+            Err(error) => {
+                let (valid, after) = rest.split_at(error.valid_up_to());
+                escape_valid(valid, out);
+                let bad = error.error_len().unwrap_or(after.len());
+                for &byte in &after[..bad] {
+                    hex_escape(byte, out);
+                }
+                rest = &after[bad..];
+            }
+        }
+    }
+}
+
+pub fn json_escape_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    json_escape_bytes_into(bytes, &mut out);
+    out
+}
+
+/// Body of a JSON array of taxon names: `"A","B"`, names escaped, nothing for
+/// an empty list (so the field reads `[]`, as upstream's own `slineages`
+/// writes for an unmapped target). Upstream's `print_taxon_names` writes
+/// `"A"",B"` and a bare `N/A` (invalid JSON, UPSTREAM_BUGS.md).
+pub fn print_taxon_names_json_bytes<I>(taxids: I, tree: &TaxonomyTree) -> Vec<u8>
+where
+    I: IntoIterator<Item = TaxId>,
+{
+    let mut out = Vec::new();
+    for (i, taxid) in taxids.into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        json_escape_bytes_into(&tree.taxon_scientific_name_bytes(taxid), &mut out);
+        out.push(b'"');
+    }
+    out
 }
 
 pub fn print_taxon_names<I>(taxids: I, tree: &TaxonomyTree, json: bool) -> String
@@ -2067,23 +2177,19 @@ pub fn print_taxon_names_bytes<I>(taxids: I, tree: &TaxonomyTree, json: bool) ->
 where
     I: IntoIterator<Item = TaxId>,
 {
+    if json {
+        return print_taxon_names_json_bytes(taxids, tree);
+    }
     let taxids = taxids.into_iter().collect::<Vec<_>>();
     if taxids.is_empty() {
         return b"N/A".to_vec();
     }
     let mut out = Vec::new();
     for (i, taxid) in taxids.iter().enumerate() {
-        // Source opens each quote before its separator, even in flat JSON.
-        if json {
-            out.push(b'"');
-        }
         if i > 0 {
-            out.push(if json { b',' } else { b';' });
+            out.push(b';');
         }
         out.extend_from_slice(&tree.taxon_scientific_name_bytes(*taxid));
-        if json {
-            out.push(b'"');
-        }
     }
     out
 }
@@ -2159,10 +2265,10 @@ pub fn print_lineage_bytes(taxids: &[TaxId], tree: &TaxonomyTree, json: bool) ->
             }
             if json {
                 out.push(b'"');
-            }
-            out.extend_from_slice(&tree.taxon_scientific_name_bytes(*taxid));
-            if json {
+                json_escape_bytes_into(&tree.taxon_scientific_name_bytes(*taxid), &mut out);
                 out.push(b'"');
+            } else {
+                out.extend_from_slice(&tree.taxon_scientific_name_bytes(*taxid));
             }
         }
         if json {
@@ -2210,6 +2316,20 @@ pub fn print_dynamic_rank_names_bytes(
         .into_iter()
         .filter(|&id| id > 1);
     print_taxon_names_bytes(ids, tree, false)
+}
+
+/// JSON (-f 104) body of a dynamic rank field (`s<rank>`), see
+/// `print_taxon_names_json_bytes`.
+pub fn print_dynamic_rank_names_json_bytes(
+    taxids: &[TaxId],
+    tree: &TaxonomyTree,
+    rank: crate::data::taxonomy_nodes::Rank,
+) -> Vec<u8> {
+    let ids = tree
+        .rank_taxids(taxids, rank.name())
+        .into_iter()
+        .filter(|&id| id > 1);
+    print_taxon_names_json_bytes(ids, tree)
 }
 
 pub fn print_qqual(qual: &str, range: crate::util::interval::Interval) -> String {
@@ -2710,36 +2830,42 @@ pub fn write_tabular_context_row_json_bytes<W: Write, T: AsRef<[u8]>>(
                 | FieldId::HspNum
                 | FieldId::SLineages
         );
+        // String values are rendered into `cell` and JSON-escaped when the
+        // closing quote is written; array and lineage bodies escape their
+        // own elements.
+        let mut cell = Vec::new();
         if r.seed_only() && !seed_only_available {
             if !is_string && !is_array {
-                write!(writer, "N/A")?;
+                // Not an upstream path (no seed-only records there); `null`
+                // keeps the record valid JSON where tabular prints N/A.
+                write!(writer, "null")?;
             }
         } else {
             match field {
                 field if field.taxonomy_rank().is_some() => {
                     if let Some(tree) = tree {
-                        writer.write_all(&print_dynamic_rank_names_bytes(
+                        writer.write_all(&print_dynamic_rank_names_json_bytes(
                             subject_taxids,
                             tree,
                             field.taxonomy_rank().unwrap(),
                         ))?;
                     }
                 }
-                FieldId::SAllSeqId | FieldId::SAllacc => writer.write_all(&print_title_bytes(
+                FieldId::SAllSeqId | FieldId::SAllacc => writer.write_all(&print_title_json_bytes(
                     r.target_title.as_ref(),
                     false,
                     true,
                     b",",
                     true,
                 ))?,
-                FieldId::STitle | FieldId::Stitle0 => writer.write_all(&print_title_bytes(
+                FieldId::STitle | FieldId::Stitle0 => cell = print_title_bytes(
                     r.target_title.as_ref(),
                     true,
                     false,
                     b",",
                     false,
-                ))?,
-                FieldId::SAllTitles => writer.write_all(&print_title_bytes(
+                ),
+                FieldId::SAllTitles => writer.write_all(&print_title_json_bytes(
                     r.target_title.as_ref(),
                     true,
                     true,
@@ -2749,10 +2875,9 @@ pub fn write_tabular_context_row_json_bytes<W: Write, T: AsRef<[u8]>>(
                 FieldId::STaxIds => write!(writer, "{}", print_staxids(subject_taxids, true))?,
                 FieldId::SSciNames => {
                     if let Some(tree) = tree {
-                        writer.write_all(&print_taxon_names_bytes(
+                        writer.write_all(&print_taxon_names_json_bytes(
                             subject_taxids.iter().copied(),
                             tree,
-                            true,
                         ))?;
                     }
                 }
@@ -2772,7 +2897,7 @@ pub fn write_tabular_context_row_json_bytes<W: Write, T: AsRef<[u8]>>(
                             subject_taxids,
                             tree,
                             "kingdom",
-                            false,
+                            true,
                         ))?;
                     }
                 }
@@ -2782,7 +2907,7 @@ pub fn write_tabular_context_row_json_bytes<W: Write, T: AsRef<[u8]>>(
                             subject_taxids,
                             tree,
                             "phylum",
-                            false,
+                            true,
                         ))?;
                     }
                 }
@@ -2791,13 +2916,10 @@ pub fn write_tabular_context_row_json_bytes<W: Write, T: AsRef<[u8]>>(
                         writer.write_all(&print_lineage_bytes(subject_taxids, tree, true))?;
                     }
                 }
-                FieldId::QQual => {
-                    writer.write_all(&print_qqual_bytes(query_qual, *r.query_source_range()))?
-                }
-                FieldId::FullQQual => writer.write_all(&print_full_qqual_bytes(query_qual))?,
-                FieldId::FullQSeqMate => write!(writer, "{}", print_full_qseq_mate(mate_seq))?,
+                FieldId::QQual => cell = print_qqual_bytes(query_qual, *r.query_source_range()),
+                FieldId::FullQQual => cell = print_full_qqual_bytes(query_qual).to_vec(),
+                FieldId::FullQSeqMate => cell = print_full_qseq_mate(mate_seq).into_bytes(),
                 _ => {
-                    let mut cell = Vec::new();
                     write_tabular_context_row_bytes(
                         &mut cell,
                         r,
@@ -2811,13 +2933,15 @@ pub fn write_tabular_context_row_json_bytes<W: Write, T: AsRef<[u8]>>(
                     if cell.last() == Some(&b'\n') {
                         cell.pop();
                     }
-                    writer.write_all(&cell)?;
                 }
             }
         }
 
         if is_string {
+            writer.write_all(&json_escape_bytes(&cell))?;
             write!(writer, "\"")?;
+        } else {
+            writer.write_all(&cell)?;
         }
         if is_array {
             write!(writer, "]")?;
@@ -4039,20 +4163,40 @@ mod tests {
     }
 
     #[test]
+    fn json_escape_follows_rfc8259() {
+        assert_eq!(json_escape_bytes(b"plain title 1.2|x"), b"plain title 1.2|x");
+        assert_eq!(
+            json_escape_bytes(b"a\"b\\c\td\x01e\x7f"),
+            b"a\\\"b\\\\c\\u0009d\\u0001e\x7f".to_vec()
+        );
+        // Valid UTF-8 is kept; stray bytes are read as Latin-1.
+        assert_eq!(
+            json_escape_bytes("caf\u{e9} ".as_bytes()),
+            "caf\u{e9} ".as_bytes()
+        );
+        assert_eq!(json_escape_bytes(b"x\xff\xc3"), b"x\\u00ff\\u00c3".to_vec());
+        assert_eq!(
+            print_title_json_bytes(b"A1 \"q\"\x01A\\2 t", false, true, b",", true),
+            b"\"A1\",\"A\\\\2\"".to_vec()
+        );
+    }
+
+    #[test]
     fn test_tabular_taxonomy_print_helpers() {
         let tree = tabular_taxonomy_tree();
         assert_eq!(print_staxids(&[20, 30], false), "20;30");
-        // C++ `TextBuffer::print` hard-codes `;` even for JSON, see comment
-        // on `print_staxids`. Mirror this here.
-        assert_eq!(print_staxids(&[20, 30], true), "20;30");
+        // Upstream's `TextBuffer::print` writes `;` even for JSON (invalid);
+        // the port writes a numeric JSON array.
+        assert_eq!(print_staxids(&[20, 30], true), "20,30");
         assert_eq!(
             print_taxon_names([20, 30], &tree, false),
             "Proteobacteria;Euryarchaeota"
         );
         assert_eq!(
             print_taxon_names([20, 30], &tree, true),
-            "\"Proteobacteria\"\",Euryarchaeota\""
+            "\"Proteobacteria\",\"Euryarchaeota\""
         );
+        assert_eq!(print_taxon_names([], &tree, true), "");
         assert_eq!(print_taxon_names([], &tree, false), "N/A");
         assert_eq!(lineage(20, &tree), vec![20, 10, 2]);
         assert_eq!(
@@ -4382,7 +4526,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
-            ",\n\t{\n\t\"qseqid\":\"query\",\n\t\"pident\":N/A,\n\t\"qseq\":\"\"\n\t}"
+            ",\n\t{\n\t\"qseqid\":\"query\",\n\t\"pident\":null,\n\t\"qseq\":\"\"\n\t}"
         );
     }
 

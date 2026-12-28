@@ -359,7 +359,8 @@ fn flat_json_preserves_source_callbacks_and_separator_quirks() {
     for row in cases.lines() {
         let columns = row.split('\t').collect::<Vec<_>>();
         assert_eq!(columns.len(), 8);
-        // Upstream JSON lacks commas at query boundaries (OUT-3).
+        // Upstream JSON lacks commas at query boundaries (OUT-3) and writes
+        // values unescaped (round 11 OP-1); the helper maps both.
         let mut expected = json_records::upstream_json_to_port(
             &std::fs::read(fixtures.join(format!("{}.out", columns[0]))).unwrap(),
         );

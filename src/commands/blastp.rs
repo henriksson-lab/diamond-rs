@@ -2107,8 +2107,8 @@ impl NativeBlockOutput {
 }
 impl NativeBlockSink {
     fn new(config: &BlastpConfig, daa: bool) -> io::Result<Self> {
-        if daa && config.output.is_none() {
-            return Err(io::Error::other("DAA output requires -a/--daa or -o/--out"));
+        if daa && config.output.as_deref().is_none_or(|path| path.as_os_str().is_empty()) {
+            crate::util::io::require_seekable_stdout_for_daa()?;
         }
         let compressor = match config.compression.as_slice() {
             b"" | b"0" => crate::util::io::Compressor::None,

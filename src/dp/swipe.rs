@@ -2305,7 +2305,18 @@ fn dispatch_swipe_with_scratch(
                     for ((&target, trace_target), plan) in
                         lane_targets.iter().zip(trace_targets).zip(plans)
                     {
+                        let semi_global_i32 = if semi_global && score_bin == 2 {
+                            simd_trace_narrow_portable::trace_semi_global_i32(
+                                p.query,
+                                trace_target,
+                                p.score_matrix,
+                                bias,
+                            )
+                        } else {
+                            None
+                        };
                         let sw = match plan {
+                            _ if semi_global_i32.is_some() => semi_global_i32,
                             ScalarLane::Overflow => None,
                             ScalarLane::Run(table) => {
                                 let sw = banded_sw_table_range(
@@ -2926,30 +2937,29 @@ fn reversed_composition_bias(bias: &[i8], query_len: usize) -> Vec<i8> {
 
 /// Semi-global (`--ext global`) targets that upstream's `bin()` puts in a
 /// traceback-free COORDS bin (`SCORE_BINS..`) only because coordinates
-/// without a transcript were requested are moved to the traceback bin of the
-/// same score width. Upstream scores them forward and then reports the
-/// score of the reversed DP that recovers the start coordinates; without a
-/// zero floor that score differs from the forward one, so the same hit got a
-/// different score, e-value and alignment depending on the output fields and
-/// the sensitivity (round 9 decision, UPSTREAM_BUGS.md). The traceback tiers
-/// give the forward score and the traceback coordinates every other request
-/// gets. Targets whose DP exceeds `max_swipe_dp` stay in the memory-light
-/// COORDS bins (as upstream); `recompute_reversed` then keeps their forward
-/// score.
+/// without a transcript were requested are moved to a traceback bin.
+/// Upstream scores them forward and then reports the score of the reversed
+/// DP that recovers the start coordinates; without a zero floor that score
+/// differs from the forward one, so the same hit got a different score,
+/// e-value and alignment depending on the output fields and the sensitivity
+/// (round 9 decision, UPSTREAM_BUGS.md). The traceback tiers give the forward
+/// score and the traceback coordinates every other request gets.
+///
+/// A target goes to the traceback bin of its score width, or, if its DP
+/// exceeds `max_swipe_dp`, to the 32-bit traceback bin
+/// (`semi_global_traceback_bin`).
 fn semi_global_traceback_bins(targets: &Targets, p: &Params<'_>) -> Option<Targets> {
     if !p.flags.any(Flags::SEMI_GLOBAL) || p.flags.any(Flags::FULL_MATRIX) {
         return None;
     }
-    let qlen = p.query.len() as i32;
-    let movable = |t: &DpTarget| t.cells(p.flags, qlen) <= p.max_swipe_dp;
-    if !(SCORE_BINS..BINS).any(|bin| targets[bin].as_slice().iter().any(movable)) {
+    if (SCORE_BINS..BINS).all(|bin| targets[bin].empty()) {
         return None;
     }
     let mut out = self::targets();
     for bin in 0..BINS {
         for target in targets[bin].as_slice() {
-            let to = if bin >= SCORE_BINS && movable(target) {
-                bin - SCORE_BINS
+            let to = if bin >= SCORE_BINS {
+                semi_global_traceback_bin(target, bin - SCORE_BINS, p)
             } else {
                 bin
             };
@@ -2959,41 +2969,50 @@ fn semi_global_traceback_bins(targets: &Targets, p: &Params<'_>) -> Option<Targe
     Some(out)
 }
 
+/// Traceback bin of a semi-global target whose score bin is `score_bin`.
+/// Targets whose DP exceeds `max_swipe_dp` (round 11, R11-RV-1) take the
+/// 32-bit bin, where each target is traced alone by the semi-global 32-bit
+/// recurrence (`simd_trace_narrow_portable::trace_semi_global_i32`): one trace
+/// byte per cell of that target, as the 32-bit traceback that upstream's
+/// `bin()` already selects for them when a transcript is requested. In a
+/// narrow SIMD batch their trace would take a byte per cell of the batch's
+/// common band and lane. The result equals what the narrow semi-global tiers
+/// give (they are batch independent and promote every saturating lane).
+fn semi_global_traceback_bin(target: &DpTarget, score_bin: usize, p: &Params<'_>) -> usize {
+    if target.cells(p.flags, p.query.len() as i32) > p.max_swipe_dp {
+        SCORE_BINS - 1
+    } else {
+        score_bin
+    }
+}
+
 /// Semi-global (`--ext global`) score-only requests (round 10, R10-RR-2):
 /// the reported score of a semi-global hit is the score of the alignment
 /// the traceback walk prints, which exceeds the DP end score when the walk
 /// stops at a leading boundary gap (`semi_global_boundary_gap`). Score-only
-/// requests therefore run with `HspValues::COORDS`, which
-/// `semi_global_traceback_bins` sends to the traceback tiers, so every
-/// output field set reports the same score. Targets whose DP exceeds
-/// `max_swipe_dp` keep the memory-light score-only kernels.
+/// requests therefore run with `HspValues::COORDS` in the traceback tiers,
+/// so every output field set reports the same score. Since round 11 this
+/// includes targets whose DP exceeds `max_swipe_dp`, which take the 32-bit
+/// semi-global traceback (`semi_global_traceback_bin`); before, they kept
+/// the score-only kernels (DP end score) while traceback fields aligned them
+/// locally (R11-RV-1).
 pub fn swipe(targets: &Targets, p: &mut Params<'_>) -> Vec<Hsp> {
     if p.v == HspValues::NONE
         && p.flags.any(Flags::SEMI_GLOBAL)
         && !p.flags.any(Flags::FULL_MATRIX)
+        && (0..BINS).any(|bin| !targets[bin].empty())
     {
-        let qlen = p.query.len() as i32;
-        let movable = |t: &DpTarget| t.cells(p.flags, qlen) <= p.max_swipe_dp;
-        if (0..BINS).any(|bin| targets[bin].as_slice().iter().any(movable)) {
-            let mut traced = self::targets();
-            let mut rest = self::targets();
-            for bin in 0..BINS {
-                for target in targets[bin].as_slice() {
-                    if movable(target) {
-                        traced[bin].push_back(target.clone());
-                    } else {
-                        rest[bin].push_back(target.clone());
-                    }
-                }
+        let mut traced = self::targets();
+        for bin in 0..BINS {
+            for target in targets[bin].as_slice() {
+                let to = semi_global_traceback_bin(target, bin % SCORE_BINS, p);
+                traced[to.max(bin % SCORE_BINS)].push_back(target.clone());
             }
-            p.v = HspValues::COORDS;
-            let mut out = swipe_bins(&traced, p);
-            p.v = HspValues::NONE;
-            if (0..BINS).any(|bin| !rest[bin].empty()) {
-                out.extend(swipe_bins(&rest, p));
-            }
-            return out;
         }
+        p.v = HspValues::COORDS;
+        let out = swipe_bins(&traced, p);
+        p.v = HspValues::NONE;
+        return out;
     }
     swipe_bins(targets, p)
 }
@@ -3994,6 +4013,119 @@ mod tests {
         }
         assert!(compared[0] > 2000 && compared[1] > 2000, "{compared:?}");
         assert!(overflowed[0] > 10, "{overflowed:?}");
+    }
+
+    #[test]
+    fn semi_global_i32_trace_matches_narrow_semi_global_tiers() {
+        // Round 11 (R11-RV-1): the 32-bit semi-global traceback gives the
+        // narrow semi-global tiers' result (score, coordinates, transcript)
+        // wherever they do not saturate, and stays semi-global (not local)
+        // above their range.
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x7a11_0b1e_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let summary = |r: &SwResult| {
+            (
+                r.score,
+                r.query_begin,
+                r.query_end,
+                r.subject_begin,
+                r.subject_end,
+                r.identities,
+                r.mismatches,
+                r.gap_openings,
+                r.gaps,
+                r.length,
+                r.operations.clone(),
+            )
+        };
+        let mut compared = 0usize;
+        let mut boundary = 0usize;
+        for iteration in 0..600 {
+            let qlen = 8 + next() as usize % 150;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let cbs: Vec<i8> = if iteration % 3 == 0 {
+                (0..qlen).map(|_| (next() % 5) as i8 - 2).collect()
+            } else {
+                Vec::new()
+            };
+            let subject: Vec<Letter> = if next() % 3 != 0 {
+                let start = next() as usize % qlen;
+                let len = 1 + next() as usize % (qlen - start);
+                let mut s = query[start..start + len].to_vec();
+                for letter in s.iter_mut() {
+                    if next() % 6 == 0 {
+                        *letter = (next() % 20) as Letter;
+                    }
+                }
+                if next() % 2 == 0 {
+                    let at = next() as usize % s.len();
+                    let n = 1 + next() as usize % 8;
+                    for _ in 0..n {
+                        s.insert(at, (next() % 20) as Letter);
+                    }
+                }
+                s
+            } else {
+                (0..1 + next() as usize % 150).map(|_| (next() % 20) as Letter).collect()
+            };
+            let d_end = next() as i32 % (qlen as i32 + 20) - 10;
+            let width = 1 + next() as i32 % 80;
+            let target = simd_trace::TraceTarget {
+                subject: &subject,
+                d_begin: d_end - width,
+                d_end,
+                matrix: None,
+                matrix_scale: 1,
+            };
+            let Some(wide) =
+                simd_trace_narrow_portable::trace_semi_global_i32(&query, &target, &matrix, &cbs)
+            else {
+                continue;
+            };
+            let narrow = [
+                simd_trace_narrow_portable::trace_batch_i16(&query, &[target], &matrix, &cbs, true)
+                    .map(|b| (b.results[0].clone(), b.overflow_mask)),
+                simd_trace::trace_batch_tier_avx2(&query, &[target], &matrix, &cbs, 1, true)
+                    .map(|b| (b.results[0].clone(), b.overflow_mask)),
+            ];
+            for (result, overflow) in narrow.into_iter().flatten() {
+                if overflow == 0 {
+                    assert_eq!(summary(&wide), summary(&result), "iteration {iteration}");
+                    compared += 1;
+                }
+            }
+            if wide.score > 0 && wide.query_begin > 0 && wide.subject_begin > 0 {
+                boundary += 1;
+            }
+        }
+        assert!(compared > 300, "compared {compared}");
+        assert!(boundary > 0);
+
+        // Above the 16-bit range: a long identical pair. The semi-global
+        // score is the full-length sum; the 16-bit tier overflows.
+        let query: Vec<Letter> = (0..4000).map(|i| [17u8, 4, 17, 18][i % 4] as Letter).collect();
+        let subject = query.clone();
+        let target = simd_trace::TraceTarget {
+            subject: &subject,
+            d_begin: -20,
+            d_end: 20,
+            matrix: None,
+            matrix_scale: 1,
+        };
+        let narrow =
+            simd_trace_narrow_portable::trace_batch_i16(&query, &[target], &matrix, &[], true);
+        if let Some(batch) = narrow {
+            assert_eq!(batch.overflow_mask, 1);
+        }
+        let want: i32 = query.iter().map(|&l| matrix.score(l, l)).sum();
+        let wide =
+            simd_trace_narrow_portable::trace_semi_global_i32(&query, &target, &matrix, &[]).unwrap();
+        assert_eq!((wide.score, wide.query_begin, wide.query_end), (want, 0, 4000));
+        assert_eq!(wide.length, 4000);
     }
 
     /// Round 9 (SP-3/SP-4/SP-5): in semi-global mode every banded kernel

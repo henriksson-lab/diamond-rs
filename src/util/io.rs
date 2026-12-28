@@ -1692,3 +1692,47 @@ impl IoErrorOwner {
         }
     }
 }
+
+/// DAA output without `-o` goes to standard output, as upstream. The DAA
+/// writer seeks back to patch the header, so standard output must be a
+/// regular (seekable) file. Upstream fails on a pipe only at the end, after
+/// writing most of the file ("Illegal seek" / "Error calling ftell."); the port
+/// checks before anything is written.
+pub fn require_seekable_stdout_for_daa() -> std::io::Result<()> {
+    if stdout_is_regular_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "DAA output to standard output requires it to be redirected to a regular file (it is not seekable). Use -o/--out to name the output file.",
+        ))
+    }
+}
+
+fn stdout_is_regular_file() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let stdout = std::io::stdout();
+        let Ok(fd) = stdout.as_fd().try_clone_to_owned() else {
+            return false;
+        };
+        std::fs::File::from(fd)
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let stdout = std::io::stdout();
+        let Ok(handle) = stdout.as_handle().try_clone_to_owned() else {
+            return false;
+        };
+        std::fs::File::from(handle)
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
