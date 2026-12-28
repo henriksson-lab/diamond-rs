@@ -116,7 +116,7 @@ impl RecordReader {
         if self.eof {
             return Ok(None);
         }
-        let offset = self.offset;
+        let mut offset = self.offset;
         match self.format {
             SeqFileFormat::Fasta => {
                 let mut raw = Vec::new();
@@ -172,10 +172,18 @@ impl RecordReader {
                 }))
             }
             SeqFileFormat::Fastq => {
-                let header = self.getline()?;
-                if self.eof && header.is_empty() {
-                    return Ok(None);
-                }
+                // Blank lines between or after records are skipped, as in
+                // FASTA input (upstream rejects them, IO-4).
+                let header = loop {
+                    offset = self.offset;
+                    let header = self.getline()?;
+                    if !header.is_empty() {
+                        break header;
+                    }
+                    if self.eof {
+                        return Ok(None);
+                    }
+                };
                 let start_line = self.line;
                 let malformed =
                     || io::Error::other(format!("Malformed FASTQ record on line {start_line}"));

@@ -28,6 +28,32 @@ pub unsafe fn enable_process_stdout_ownership() {
     PROCESS_STDOUT.store(true, Ordering::Release);
 }
 
+#[cfg(unix)]
+static STDOUT_CLOSED_AT_START: AtomicBool = AtomicBool::new(false);
+
+/// Record that descriptor 1 was closed when the process started (probed by
+/// the executable before Rust's runtime reopened it on `/dev/null`). Process
+/// stdout output then fails with EBADF instead of being discarded (IO-3);
+/// upstream fails too (its `fdopen(1)` gets a reused read-only descriptor).
+#[doc(hidden)]
+pub fn mark_process_stdout_closed_at_start() {
+    #[cfg(unix)]
+    STDOUT_CLOSED_AT_START.store(true, Ordering::Release);
+}
+
+/// The error for an unusable process stdout (FD1), if any.
+#[cfg(unix)]
+fn process_stdout_error() -> Option<std::io::Error> {
+    if STDOUT_CLOSED_AT_START.load(Ordering::Acquire) {
+        return Some(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: F_GETFD only queries the descriptor flags.
+    if unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) } < 0 {
+        return Some(std::io::Error::last_os_error());
+    }
+    None
+}
+
 #[cfg(any(unix, windows))]
 pub(crate) fn owns_process_stdio() -> bool {
     PROCESS_STDOUT.load(Ordering::Acquire)
@@ -99,11 +125,8 @@ impl FileSink {
             {
                 use std::os::fd::{AsFd, FromRawFd};
                 let file = if PROCESS_STDOUT.load(Ordering::Acquire) {
-                    if unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) } < 0 {
-                        return Err(IoError::file_open(
-                            file_name,
-                            std::io::Error::last_os_error(),
-                        ));
+                    if let Some(error) = process_stdout_error() {
+                        return Err(IoError::file_open(file_name, error));
                     }
                     if STDOUT_CLAIMED
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -291,7 +314,7 @@ mod fallback {
                         // Source fdopen(1) creates a new FILE*, distinct from
                         // stdout; fclose therefore closes the actual descriptor.
                         // Validate before constructing the unique Rust owner.
-                        if unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) } < 0
+                        if process_stdout_error().is_some()
                             || STDOUT_CLAIMED
                                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                                 .is_err()

@@ -3141,12 +3141,15 @@ pub fn write_tabular_query_intro_for_type_bytes<W: Write>(
         }
         match field {
             field if field.taxonomy_rank().is_some() => write!(writer, "*")?,
+            // Upstream gives these four fields no `query_intro` callback, so
+            // its unaligned record throws "Invalid output field" (an
+            // upstream bug, UPSTREAM_BUGS.md R19-RV-1); print the `-1` of the
+            // other numeric fields instead.
             FieldId::HspNum
             | FieldId::NormalizedBitscore
             | FieldId::NormalizedNident
-            | FieldId::CorrectedBitScore
-            | FieldId::Reserved1
-            | FieldId::Reserved2 => {
+            | FieldId::CorrectedBitScore => write!(writer, "-1")?,
+            FieldId::Reserved1 | FieldId::Reserved2 => {
                 let key = field
                     .output_field()
                     .map_or("reserved", |definition| definition.key);
@@ -4583,6 +4586,21 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "query\t4\t*\t0\tARND\t-1\n"
         );
+    }
+
+    #[test]
+    fn test_write_tabular_query_intro_match_only_fields_print_minus_one() {
+        // R19-RV-1: upstream has no unaligned value for these and throws.
+        let fields = [
+            FieldId::QSeqId,
+            FieldId::HspNum,
+            FieldId::CorrectedBitScore,
+            FieldId::NormalizedBitscore,
+            FieldId::NormalizedNident,
+        ];
+        let mut buf = Vec::new();
+        write_tabular_query_intro(&mut buf, "q", 1, &[0], &fields, true).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "q\t-1\t-1\t-1\t-1\n");
     }
 
     #[test]

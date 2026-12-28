@@ -750,6 +750,24 @@ mod tests {
     }
 
     #[test]
+    fn fastq_blank_lines_between_and_after_records_are_skipped() {
+        // IO-4: upstream rejects these ("Malformed FASTQ record on line N").
+        let path = temp("fasta-file-blank.fq");
+        std::fs::write(&path, b"@one\nAR\n+\n!!\n\n\r\n@two\nND\n+\n##\n\n").unwrap();
+        let mut file = FastaFile::open(&[path.clone()], FastaFileConfig::default()).unwrap();
+        assert_eq!(file.read_seq().unwrap().unwrap().id, "one");
+        assert_eq!(file.read_seq().unwrap().unwrap().id, "two");
+        assert!(file.read_seq().unwrap().is_none());
+        file.close().unwrap();
+        std::fs::write(&path, b"@one\nAR\n+\n!!\n\nbad\n").unwrap();
+        let mut file = FastaFile::open(&[path.clone()], FastaFileConfig::default()).unwrap();
+        assert_eq!(file.read_seq().unwrap().unwrap().id, "one");
+        assert_eq!(file.read_seq().unwrap_err(), "Malformed FASTQ record on line 6");
+        file.close().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn fastq_multiline_sequence_reaches_source_schema_error() {
         let path = temp("fasta-file.fq");
         std::fs::write(&path, b"@read one\nAR\nND\n+\n!!\n##\n").unwrap();

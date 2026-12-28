@@ -489,7 +489,10 @@ pub(crate) fn parse_sequence_record_bytes(
         record = Some(parsed);
         Ok(())
     };
-    if bytes.first() == Some(&b'@') {
+    // A FASTQ range starts with the blank lines skipped before its record
+    // (IO-4); FASTA ranges always start with '>'.
+    let first = bytes.iter().find(|&&byte| !matches!(byte, b'\n' | b'\r'));
+    if first == Some(&b'@') {
         for_each_source_fastq(&mut reader, &encoding, emit)?;
     } else {
         for_each_source_fasta(&mut reader, &encoding, emit)?;
@@ -585,8 +588,13 @@ fn for_each_source_fastq<R: BufRead, F: FnMut(ByteFastaRecord) -> io::Result<()>
     let mut number = 0;
     loop {
         let (header, eof) = line(reader, &mut number)?;
-        if eof && header.is_empty() {
-            return Ok(());
+        if header.is_empty() {
+            // Blank lines between or after records are skipped, as in FASTA
+            // input (upstream rejects them, IO-4).
+            if eof {
+                return Ok(());
+            }
+            continue;
         }
         let start = number;
         let malformed = || {
@@ -851,6 +859,9 @@ fn for_each_fasta_with_encoding_buffered<R: Read, F: FnMut(FastaRecord) -> io::R
         let line = line?;
         let line = line.trim_end_matches('\r');
         match state {
+            0 if line.is_empty() => {
+                // Blank lines between or after records (IO-4).
+            }
             0 => {
                 if let Some(previous) = id.take() {
                     f(FastaRecord {
@@ -1050,6 +1061,59 @@ mod tests {
         assert_eq!(records[0].sequence, [0, 1, 2, 3]);
         assert_eq!(records[0].quality.as_deref(), Some("!!!!!"));
         assert_eq!(records[1].quality.as_deref(), Some("Q"));
+    }
+
+    #[test]
+    fn fastq_blank_lines_between_and_after_records_are_skipped() {
+        // IO-4: upstream rejects these ("Malformed FASTQ record on line N").
+        let inputs: [&[u8]; 4] = [
+            b"@a\nARND\n+\n!!!!\n\n@b\nRR\n+\n!!\n\n",
+            b"@a\r\nARND\r\n+\r\n!!!!\r\n\r\n\r\n@b\r\nRR\r\n+\r\n!!\r\n\r\n",
+            b"@a\nARND\n+\n!!!!\n\n\n@b\nRR\n+\n!!",
+            b"@a\nARND\n+\n!!!!\n@b\nRR\n+\n!!\n\n\n",
+        ];
+        for input in inputs {
+            let mut prepared = Vec::new();
+            for_each_prepared_sequence_reader(input, SequenceType::AminoAcid, 2, |record| {
+                prepared.push(record);
+                Ok(())
+            })
+            .unwrap();
+            let mut ranged = Vec::new();
+            for_each_prepared_sequence_reader_bytes_with_ranges(
+                input,
+                SequenceType::AminoAcid,
+                2,
+                |start, end, record| {
+                    let reparsed = parse_sequence_record_bytes(
+                        &input[start as usize..end as usize],
+                        SequenceType::AminoAcid,
+                    )?;
+                    assert_eq!(reparsed.id, record.id);
+                    assert_eq!(reparsed.sequence, record.sequence);
+                    ranged.push(record.id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(ranged, [b"a".to_vec(), b"b".to_vec()]);
+            let encoding = CharRepresentation::new(AMINO_ACID_ALPHABET, MASK_LETTER, b"UO-");
+            let lines = read_fasta_with_encoding(input, &encoding).unwrap();
+            for records in [&prepared, &lines] {
+                assert_eq!(records.len(), 2);
+                assert_eq!(records[0].id, "a");
+                assert_eq!(records[0].sequence, [0, 1, 2, 3]);
+                assert_eq!(records[1].id, "b");
+                assert_eq!(records[1].quality.as_deref(), Some("!!"));
+            }
+        }
+        let encoding = CharRepresentation::new(AMINO_ACID_ALPHABET, MASK_LETTER, b"UO-");
+        assert_eq!(
+            read_fasta_with_encoding(&b"@a\nAR\n+\n!!\n\nx\n"[..], &encoding)
+                .unwrap_err()
+                .to_string(),
+            "Malformed FASTQ record on line 6"
+        );
     }
 
     #[test]

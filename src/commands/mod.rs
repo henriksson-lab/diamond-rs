@@ -11,7 +11,7 @@ pub mod blastn;
 pub mod blastp;
 pub mod blastx;
 pub mod cluster_cmd;
-mod cluster_database;
+pub(crate) mod cluster_database;
 pub mod dbinfo;
 pub mod deprecated;
 pub mod dispatch;

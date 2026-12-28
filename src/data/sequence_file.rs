@@ -178,7 +178,9 @@ pub fn detect_type(
             return Ok((SequenceFileType::Blast, path.clone()));
         }
         let dmnd = source_dmnd_candidate(path);
-        if crate::data::dmnd::is_diamond_db_file(&dmnd) {
+        if !crate::commands::cluster_database::is_stream_input(&dmnd)
+            && crate::data::dmnd::is_diamond_db_file(&dmnd)
+        {
             return Ok((SequenceFileType::Dmnd, dmnd));
         }
     }
@@ -224,7 +226,15 @@ pub fn detect_type_source_with_buffer(
             return Ok((SequenceFileType::Blast, path.clone()));
         }
         let candidate = source_dmnd_candidate(path);
-        if !candidate.as_os_str().is_empty() && candidate.as_os_str() != std::ffi::OsStr::new("-") {
+        // A stream (FIFO, character device, `/dev/stdin`, `/dev/fd/N`) is
+        // not probed: the probe would consume it (or, for a FIFO, leave the
+        // reopen waiting for a writer forever), and a DIAMOND database
+        // cannot be read from a stream anyway because its reader seeks.
+        // Upstream probes it and hangs or reports an empty file (IO-1).
+        if !candidate.as_os_str().is_empty()
+            && candidate.as_os_str() != std::ffi::OsStr::new("-")
+            && !crate::commands::cluster_database::is_stream_input(&candidate)
+        {
             let mut input =
                 crate::util::io::InputFile::with_source_profile_path(&candidate, 0, buffer_size)
                     .map_err(std::io::Error::other)?;

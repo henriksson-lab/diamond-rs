@@ -27,6 +27,10 @@ fn main() {
     // run APIs never enable this policy and preserve their host's descriptors.
     unsafe {
         diamond::util::io::file_sink::enable_process_stdout_ownership();
+        #[cfg(unix)]
+        if source_signals::stdout_closed_at_start() {
+            diamond::util::io::file_sink::mark_process_stdout_closed_at_start();
+        }
         diamond::util::io::file_source::enable_process_stdin_ownership();
     }
     let code = match dispatch::try_run_os(&args) {

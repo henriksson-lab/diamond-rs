@@ -1,5 +1,7 @@
 //! Preserve the executable's inherited SIGPIPE disposition across Rust's
 //! runtime initialization. Source's C++ main leaves that disposition intact.
+//! The same loader initializer records whether FD 1 was closed at start
+//! (IO-3), which the runtime's descriptor sanitizing would otherwise hide.
 //!
 //! This module belongs only to the binary; linking the library installs no
 //! initializer and changes no host-process signal policy.
@@ -10,7 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static mut INHERITED_SIGPIPE: MaybeUninit<libc::sigaction> = MaybeUninit::uninit();
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "C" fn capture_sigpipe() {
+    // IO-3: Rust's runtime also reopens a closed FD 0/1/2 on /dev/null before
+    // main, so record here whether FD 1 was closed at process start
+    // (F_GETFD only queries the descriptor flags).
+    if unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) } < 0 {
+        STDOUT_CLOSED.store(true, Ordering::Release);
+    }
     // Loader initializers run before Rust's runtime sets SIGPIPE to SIG_IGN.
     // Query only: do not install a handler, allocate, or invoke Rust I/O here.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -35,6 +45,12 @@ unsafe extern "C" fn capture_sigpipe() {
 )]
 #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
 static CAPTURE_SIGPIPE: unsafe extern "C" fn() = capture_sigpipe;
+
+/// True if FD 1 was closed when the process started (before Rust's runtime
+/// substituted /dev/null for it).
+pub(crate) fn stdout_closed_at_start() -> bool {
+    STDOUT_CLOSED.load(Ordering::Acquire)
+}
 
 pub(crate) fn restore() {
     if CAPTURED.load(Ordering::Acquire) {

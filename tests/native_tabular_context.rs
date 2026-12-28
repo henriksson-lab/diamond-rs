@@ -187,48 +187,67 @@ fn quality_and_field_validation_match_source_without_ffi() {
         ));
         assert!(!String::from_utf8_lossy(&result.stderr).contains("C++ FFI"));
     }
+    // R19-RV-1: upstream has no unaligned value for these four fields and
+    // throws "Invalid output field" in blocked runs; the port prints `-1`
+    // in unaligned records (the convention of the other numeric fields) and
+    // leaves the aligned rows unchanged, in blocked and single-block runs.
     for field in [
         "hspnum",
         "normalized_bitscore",
         "normalized_nident",
         "corrected_bitscore",
     ] {
-        let output = temporary.join("error-output.tsv");
-        let result = Command::new(binary)
-            .arg("blastp")
-            .arg("-q")
-            .arg(fixtures.join("query.faa"))
-            .arg("-d")
-            .arg(fixtures.join("reference.faa"))
-            .args([
-                "--masking",
-                "0",
-                "--max-hsps",
-                "0",
-                "--unal",
-                "1",
-                "-p1",
-                "-b0.0000001",
-                "-f",
-                "6",
-                "qseqid",
-                "qtitle",
-                field,
-            ])
-            .arg("-o")
-            .arg(&output)
-            .output()
-            .unwrap();
-        assert_eq!(result.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&result.stderr).ends_with(
-            &source_startup::source_console_text(&format!(
-                "Error: Invalid output field: {field}\n"
-            ))
-        ));
-        assert_eq!(
-            std::fs::read(output).unwrap(),
-            std::fs::read(fixtures.join(format!("unaligned-error.{field}.tsv"))).unwrap()
-        );
+        let run = |unal: &str, block: &str| {
+            let output = temporary.join(format!("unal-{field}-{unal}-{block}.tsv"));
+            let result = Command::new(binary)
+                .arg("blastp")
+                .arg("-q")
+                .arg(fixtures.join("query.faa"))
+                .arg("-d")
+                .arg(fixtures.join("reference.faa"))
+                .args([
+                    "--masking",
+                    "0",
+                    "--max-hsps",
+                    "0",
+                    "--unal",
+                    unal,
+                    "-p1",
+                    block,
+                    "-f",
+                    "6",
+                    "qseqid",
+                    "qtitle",
+                    field,
+                ])
+                .arg("-o")
+                .arg(&output)
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.code(),
+                Some(0),
+                "{field} {unal} {block}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(std::fs::read(output).unwrap()).unwrap()
+        };
+        let aligned = run("0", "-b0.0000001");
+        for block in ["-b0.0000001", "-b2"] {
+            let all = run("1", block);
+            let aligned_ids: std::collections::HashSet<&str> = aligned
+                .lines()
+                .map(|line| line.split('\t').next().unwrap())
+                .collect();
+            let (unaligned, rest): (Vec<&str>, Vec<&str>) = all
+                .lines()
+                .partition(|line| !aligned_ids.contains(line.split('\t').next().unwrap()));
+            assert!(!unaligned.is_empty(), "{field} {block}: no unaligned query");
+            for line in &unaligned {
+                assert!(line.ends_with("\t-1"), "{field} {block}: {line}");
+            }
+            assert_eq!(rest.join("\n") + "\n", aligned, "{field} {block}");
+        }
     }
     std::fs::remove_dir_all(temporary).unwrap();
 }

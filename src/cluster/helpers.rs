@@ -58,8 +58,13 @@ fn open_cluster_lines(
     String,
 > {
     // Both Source read overloads count the decoded lines before opening the
-    // parser, including before checking the optional header.
-    let count = if source_profile {
+    // parser, including before checking the optional header. A stream
+    // (`-`, a FIFO, `/dev/stdin`) cannot be read twice, so it is not counted
+    // (upstream counts it and then hangs on a FIFO or fails on stdin, IO-2);
+    // the count only sizes a reservation.
+    let count = if crate::commands::cluster_database::is_stream_input(path) {
+        0
+    } else if source_profile {
         if let Some(errors) = errors {
             errors.capture(
                 crate::util::tsv::tsv::count_lines_with_source_buffer_path_io(path, buffer_size),

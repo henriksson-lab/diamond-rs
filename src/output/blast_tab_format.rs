@@ -480,18 +480,17 @@ mod tests {
             .unwrap();
         assert_eq!(output, b"query\t4\t*\t!!!!\n");
 
-        let invalid = BlastTabFormat::new(BlastTabConfig {
-            output_format: ["6", "hspnum"].into_iter().map(str::to_string).collect(),
+        // R19-RV-1: upstream throws "Invalid output field: hspnum" here.
+        let hspnum = BlastTabFormat::new(BlastTabConfig {
+            output_format: ["6", "qseqid", "hspnum"].into_iter().map(str::to_string).collect(),
             report_unaligned: 1,
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(
-            invalid
-                .write_query_intro(&mut Vec::new(), "q", 1, &[0], "", true)
-                .unwrap_err()
-                .to_string(),
-            "Invalid output field: hspnum"
-        );
+        let mut output = Vec::new();
+        hspnum
+            .write_query_intro(&mut output, "q", 1, &[0], "", true)
+            .unwrap();
+        assert_eq!(output, b"q\t-1\n");
     }
 }

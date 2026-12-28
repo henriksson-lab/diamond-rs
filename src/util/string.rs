@@ -1246,6 +1246,18 @@ impl<'a> FastqTokenizer<'a> {
     }
 
     pub fn read_record(&mut self) -> Result<(bool, String), MalformedFastqRecord> {
+        // Blank lines between or after records are skipped, as in FASTA
+        // input (upstream throws here, IO-4).
+        loop {
+            let rest = &self.s.as_bytes()[self.ptr..self.end];
+            if rest.starts_with(b"\n") {
+                self.ptr += 1;
+            } else if rest.starts_with(b"\r\n") {
+                self.ptr += 2;
+            } else {
+                break;
+            }
+        }
         if self.ptr == self.end {
             return Ok((false, String::new()));
         }
@@ -1576,6 +1588,12 @@ mod tests {
             t.read_record().unwrap(),
             (true, "@id\nAC\n+\n!!\n".to_string())
         );
+        assert_eq!(t.read_record().unwrap(), (false, String::new()));
+
+        // IO-4: blank lines between and after records are skipped.
+        t.reset("@a\nAC\n+\n!!\n\n\r\n@b\nA\n+\n!\n\n");
+        assert_eq!(t.read_record().unwrap(), (true, "@a\nAC\n+\n!!\n".to_string()));
+        assert_eq!(t.read_record().unwrap(), (true, "@b\nA\n+\n!\n".to_string()));
         assert_eq!(t.read_record().unwrap(), (false, String::new()));
 
         t.reset("bad\n");

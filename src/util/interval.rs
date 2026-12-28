@@ -301,8 +301,33 @@ impl IntervalPartition {
         s
     }
 
-    pub fn segments_from(&self, p: i32) -> Vec<(Interval, IntervalNode)> {
-        let mut keys: Vec<i32> = self.nodes.keys().copied().collect();
+    /// Segments of the partition, starting with the one containing `p` (or
+    /// the first one if `p` lies before it), in order; the last segment ends
+    /// at `i32::MAX`. Lazy, like upstream util/geo/interval_partition.h's
+    /// map walk from `lower_bound`: callers stop at `k.end`, so a query costs
+    /// O(log N + overlapping nodes) (LC-1, round 19).
+    pub fn segments_from(&self, p: i32) -> impl Iterator<Item = (Interval, IntervalNode)> + '_ {
+        let start = self
+            .nodes
+            .range(..=p)
+            .next_back()
+            .or_else(|| self.nodes.iter().next())
+            .map(|(&key, _)| key);
+        let mut iter = start
+            .map(|start| self.nodes.range(start..))
+            .into_iter()
+            .flatten()
+            .peekable();
+        std::iter::from_fn(move || {
+            let (&begin, &node) = iter.next()?;
+            let end = iter.peek().map_or(i32::MAX, |(&key, _)| key);
+            Some((Interval::new(begin, end), node))
+        })
+    }
+
+    #[cfg(test)]
+    fn segments_from_reference(&self, p: i32) -> Vec<(Interval, IntervalNode)> {
+        let keys: Vec<i32> = self.nodes.keys().copied().collect();
         if keys.is_empty() {
             return Vec::new();
         }
@@ -315,13 +340,9 @@ impl IntervalPartition {
         while idx < keys.len() {
             let begin = keys[idx];
             let end = keys.get(idx + 1).copied().unwrap_or(i32::MAX);
-            out.push((
-                Interval::new(begin, end),
-                *self.nodes.get(&begin).expect("partition node"),
-            ));
+            out.push((Interval::new(begin, end), self.nodes[&begin]));
             idx += 1;
         }
-        keys.clear();
         out
     }
 }
@@ -428,5 +449,47 @@ mod tests {
         assert!(!tree.is_overlapped(Interval::new(0, 10), 0.8));
         tree.insert(Interval::new(5, 8));
         assert!(tree.is_overlapped(Interval::new(0, 10), 0.8));
+    }
+
+    #[test]
+    fn test_lazy_segments_match_full_walk_on_random_partitions() {
+        // LC-1: the lazy walk must visit exactly the segments of the old
+        // collect-everything walk, so every coverage query is unchanged.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |m: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % m) as i32
+        };
+        for _ in 0..200 {
+            let mut p = IntervalPartition::new(1 + next(3) as i64);
+            for _ in 0..next(40) {
+                let b = next(300) - 20;
+                let e = b + next(80) - 5;
+                p.insert(Interval::new(b, e), next(100));
+            }
+            for _ in 0..30 {
+                let b = next(340) - 30;
+                let k = Interval::new(b, b + next(120));
+                let lazy: Vec<_> = p.segments_from(k.begin).collect();
+                let full = p.segments_from_reference(k.begin);
+                assert_eq!(lazy.len(), full.len());
+                for (x, y) in lazy.iter().zip(&full) {
+                    assert_eq!(x.0, y.0);
+                    assert_eq!((x.1.count, x.1.min_score, x.1.max_score), (y.1.count, y.1.min_score, y.1.max_score));
+                }
+                let mut covered = 0;
+                for (interval, node) in &full {
+                    if interval.begin >= k.end {
+                        break;
+                    }
+                    if node.count >= p.cap {
+                        covered += k.overlap(interval) as i32;
+                    }
+                }
+                assert_eq!(p.covered(k), covered);
+            }
+        }
     }
 }

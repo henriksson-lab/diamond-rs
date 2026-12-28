@@ -3018,7 +3018,8 @@ Findings in `findings18/round17-review.md` (R18-RV-1) and
   1 with that error, like upstream's blocked run (`hn.sh`: upstream and
   port, blocked: error; port single-block: error, was 5095 rows). Before,
   only a query whose hits all failed extension triggered it in
-  single-block runs.
+  single-block runs. **Reversed in round 19 (R19-RV-1):** the port now
+  prints `-1` for these fields in unaligned records (see Round 19).
 
 ### Verification
 - `ident.sh`, current binary vs the 0c1d132 binary, 120 cases at `-p 1/2`:
@@ -3035,3 +3036,105 @@ Findings in `findings18/round17-review.md` (R18-RV-1) and
   and blastx (with and without `-F 15`) single-block at `-p 1/2` equal
   blocked output in 8 formats, with no-hit queries first, in the middle and
   last; DAA holds no records for them.
+
+## Round 19 (2026-12-28)
+
+Findings in `findings19/round18-review.md` (R19-RV-1),
+`findings19/longreads-culling.md` (LC-1) and `findings19/io-streams.md`
+(IO-1..IO-8). Scripts in `work/fix29` (`io.sh`, `perf.sh`, `up.sh`,
+`ident.sh`).
+
+### Round 19
+- **R19-RV-1 (Medium, upstream bug): `--unal 1` with `hspnum`,
+  `corrected_bitscore`, `normalized_bitscore` or `normalized_nident`
+  failed with "Invalid output field"** for every run with a query without
+  hits (single-block since D18-1, blocked before). Upstream has no
+  `query_intro` callback for these fields. The unaligned record now prints
+  `-1` for them (`write_tabular_query_intro_for_type_bytes`), the value of
+  every other numeric field there (`evalue`, `bitscore`, `approx_pident`,
+  ...); `0` was not used for `hspnum` because no other numeric field uses
+  it. Single-block and blocked output agree; aligned rows are unchanged.
+  Reverses the round-18 "D18-1 field errors" decision. `reserved1`/
+  `reserved2` (DP_STAT-only) still error. The old
+  `tests/data/tabular_context/unaligned-error*` fixtures (upstream's error
+  run, empty outputs) are no longer read by any test.
+- **LC-1 (Medium, performance): `IntervalPartition::segments_from`
+  collected every partition key and segment on each coverage query**, so
+  range culling was quadratic in the partition size. It is now a lazy
+  iterator from the node at or before `p` (`range(..=p).next_back()`, else
+  the first node) over `range(start..)` with the successor key as the end,
+  as upstream `interval_partition.h` walks its map; callers stop at
+  `k.end`. Visited segments and arithmetic are unchanged
+  (`test_lazy_segments_match_full_walk_on_random_partitions` compares it
+  with the old walk on random partitions). `perf.sh` (frag3 repro, 30000
+  fragments, `-p 1`, user s, before / after / upstream per the audit):
+  `-F 15 --range-culling -k 1000` 6.46 / 2.25 / 2.39; `-k 0 --max-hsps 0`
+  4.73 / 1.94 / 2.25; `--top 50 --max-hsps 0` 5.46 / 2.02 / 2.06;
+  `--long-reads` 3.06 / 1.41 / 1.21. Outputs byte-identical.
+- **IO-1 (High, upstream bug): a FASTA database given as a FIFO hung and
+  `-d /dev/stdin` was "empty".** `detect_type` and
+  `detect_type_source_with_buffer` no longer probe stream inputs
+  (`cluster_database::is_stream_input`: FIFO, character device, socket,
+  `-`, `/dev/stdin`, `/dev/fd/N`, `/proc/self/fd/N`) for the `.dmnd` magic
+  and classify them as FASTA; the existing stream copy then reads them
+  once. A `.dmnd` cannot be read from a stream anyway (the reader seeks).
+- **IO-2 (High, upstream bug): realign/recluster/reassign hung on a FIFO
+  `--clusters` and rejected `--clusters -`.** `open_cluster_lines` skips
+  the line-count pass for stream inputs (the count only sizes a
+  reservation). `-` reads standard input, as for upstream's other
+  `InputFile` inputs (`-q -`, `-d -`, `--in -`).
+- **IO-3 (Medium, port regression): with stdout closed (`>&-`) results
+  went to the `/dev/null` descriptor Rust's runtime substitutes, rc 0.**
+  The executable's existing load-time initializer (`source_signals.rs`,
+  `__mod_init_func` / `.init_array`, which already captures SIGPIPE before
+  the runtime changes it) now also records whether FD 1 was closed
+  (`fcntl(1, F_GETFD) < 0`). Initializers run before `std`'s
+  `sanitize_standard_fds`, so this is exact, not a heuristic: no
+  `/dev/null` access-mode guess is made, and an explicit `>/dev/null` or
+  `1<>/dev/null` stdout (e.g. systemd `StandardOutput=null`) still works.
+  The stdout `FileSink` then fails with "Error opening file : Bad file
+  descriptor" (rc 1), where upstream fails with "Error opening file :
+  Invalid argument" (its `fdopen(1)` meets a reused read-only descriptor);
+  the port reports the actual cause. `-o` runs with stdout closed are
+  unaffected, as upstream. Only process stdout output through `FileSink`
+  fails (upstream's `cout` writes fail silently too). Closed FD 0/2 are not
+  detected: a closed stdin read as `-` gives "Input file seems to be
+  empty" (an error in both programs) and a closed stderr only loses
+  messages. Library callers are unaffected (the initializer is in the
+  binary only).
+- **IO-4 (Medium, upstream bug): FASTQ files with blank lines between or
+  after records were rejected.** All FASTQ readers skip lines that are
+  empty after CR trimming at a record boundary, as FASTA readers do:
+  `SourceRecordReader::read` (record offsets start at the `@`),
+  `for_each_source_fastq` (prepared/ranged readers;
+  `parse_sequence_record_bytes` detects the format past the leading blank
+  lines a ranged FASTQ record may hold), the line-based
+  `for_each_fasta_with_encoding_buffered` and `FastqTokenizer::read_record`.
+  Query, makedb, FASTA-format database and cluster input agree. Blank lines
+  inside a record are still errors.
+- **UPSTREAM_BUGS.md:** R19-RV-1, IO-1, IO-2, IO-4 and the upstream-only
+  IO-5 (`-d -` from a pipe: 0 alignments), IO-6 (`-q - -d -`: SIGABRT),
+  IO-7 (cluster/linclust SIGABRT on empty headers) added; IO-8 (deepclust
+  FIFO / gzip FIFO hangs) merged into R6-4. All re-verified with the
+  upstream arm64 binary (`up.sh`).
+
+### Verification
+- `ident.sh`, new binary vs the c01245f binary, 114 cases at `-p 1/2`:
+  blastp (`--swipe`, sensitivities, FASTA db, `-f 0/5/6/101/102/100`,
+  `--unal 1`, blocked), blastx (with `-F 15`, `--swipe`, `-f 0/6/100`),
+  `--long-reads` and `-F 15 --range-culling` (`-k 1000`, `--top`,
+  `--range-cover`, `--max-hsps 0 -k 0`, blocked, `--culling-overlap`) on
+  lr1/lr2/lr3/rep/big/par2 and FASTQ (plain and gzip) reads, cluster,
+  linclust, deepclust. All identical (DAA files byte-identical) except the
+  intended R19-RV-1 change (`--unal 1` with `hspnum`/`corrected_bitscore`
+  in the field list: 5123 rows, was rc 1) and the SAM `@PG` binary path.
+- `io.sh`: FIFO and `/dev/stdin` databases (blastp, blastx), FIFO and `-`
+  `--clusters` (realign, recluster, reassign) equal the file runs; `>&-`
+  rc 1 with the error, `-o` with `>&-`, `>/dev/null`, `1<>/dev/null` and a
+  pipe rc 0; the audit's blank-line FASTQ files work as query, makedb
+  input, FASTA-format db and cluster input.
+- Tests: `tests/native_round19_cli.rs` (one per finding, FIFO/stdin tests
+  with a hang deadline), `native_tabular_context` (the four fields in
+  blocked and single-block runs), unit tests in `format.rs`,
+  `blast_tab_format.rs`, `interval.rs`, `fasta.rs`, `fasta_file.rs`,
+  `string.rs`.

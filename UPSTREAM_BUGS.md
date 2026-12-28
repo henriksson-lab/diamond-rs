@@ -720,6 +720,7 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 
 ### realign/recluster/reassign hang on a FIFO `-d` (R6-4)
 - With `-d` a named pipe, the database is opened, read in a metadata pass and then rewound/reopened; the pipe has no writer left, so the reopen or read blocks forever (killed by `timeout 20` for all three commands). The port reads a stream input once into a temporary copy, and its output equals the run from the file.
+- Round 19 addendum (IO-8, verified on upstream arm64): `deepclust -d <FIFO>` (plain FASTA) and `cluster -d <FIFO>` fed a gzip file hang the same way (`timeout` rc 124), and `cluster -d - < db.gz` fails with "First line must begin with '>'". The port gives the file result in all three cases (the same stream copy).
 
 ## Additional upstream bugs found in audit round 7
 
@@ -921,3 +922,37 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 - Upstream location: `src/align/align.cpp:186-189`, `align_worker`: `if (h->begin == nullptr && !single_query()) { output_sink->push(h->query, nullptr); continue; }`. `HitIterator::fetch` (align.cpp:100-125) yields the queries without seed hits on purpose, but they never reach `generate_output`, which writes the unaligned record of a query whose hits all fail extension (`align/output.cpp:46, 64, 118`). The blocked join prints a record for every query without hits (`output/join_blocks.cpp:310-316, 378-384`, under `config.report_unaligned != 0` and not DAA). So only queries with no seed hit at all, and only in single-block runs, lose the record; the output depends on `-b`/`-c`.
 - Reproduction (verified on upstream arm64, round 18; `tests/data/round18/q.faa`, whose `rnd_a`/`rnd_b`/`rnd_c` are random 28-32-mers, against `tests/data/round18/db.faa`): `blastp -k 1 -f 6 qseqid sseqid evalue --unal 1` prints only the `hom3` and `hom7` rows; with `-b 0.000002 -c 1` it also prints `rnd_a * -1`, `rnd_b * -1` and `rnd_c * -1`. The same for the format defaults (`-f 0` "No hits found", `-f 5` `<Iteration>`, `-f 101` flag-4 records, `-f 102`/`103`), and for blastx with and without `-F 15` (`tests/data/round18/reads.fna` against `tests/data/round17/r6_targets.faa`). On the audit's 687-query set, `-f 102` prints 659 lines single-block and 687 blocked. `--un`/`--al`, DAA and `--unal 0` agree in both modes.
 - The port prints the unaligned record of these queries in single-block runs too, under the join's condition (`--unal` not 0, or the format's default, and not DAA), so single-block output equals blocked output. Aligned records are unchanged.
+
+## Additional upstream bugs found in audit round 19
+
+### `--unal 1` with `hspnum`, `corrected_bitscore`, `normalized_bitscore` or `normalized_nident` fails with "Invalid output field" (R19-RV-1)
+- Upstream location: `src/output/blast_tab_format.cpp:597-619`. These four fields have only a `match` callback and no `query_intro` callback, so `TabularFormat::print_query_intro` (:736-742) throws "Invalid output field: <name>" for the first unaligned record. Whether a run fails therefore depends on the data (whether some query has no hits) and on `-b`/`-c`: upstream single-block runs drop the records of queries without seed hits (D18-1) and only fail when a query's seeds all fail extension.
+- Reproduction (verified on upstream arm64, round 19; `work/io-streams/b/q.faa` against `b/db.faa`): `blastp -f 6 qseqid sseqid hspnum --unal 1 -b 0.0000001 -c 1` exits 1 with "Error: Invalid output field: hspnum" and no rows; single-block prints 3 rows (the aligned ones only).
+- The port prints `-1` for these fields in unaligned records, as upstream does for every other numeric field (`evalue`, `bitscore`, `approx_pident`, ...), in single-block and blocked runs alike (6 rows in both). Aligned rows are unchanged.
+
+### A FASTA database given as a FIFO hangs, `-d /dev/stdin` reports an empty file (IO-1)
+- Upstream location: `data/sequence_file.cpp:463-475` (`SequenceFile::auto_create` probes `DatabaseFile::is_diamond_db`, `data/dmnd/dmnd.cpp:435-447`, which opens the path and reads the magic) and then opens the same path again as `FastaFile`.
+- Reproduction (verified on upstream arm64, round 19; `work/io-streams/t6.sh`): `mkfifo f; cat db.faa > f & diamond blastp -q q.faa -d f -o out` hangs (also blastx); `diamond blastp -q q.faa -d /dev/stdin -o out < db.faa` (or from a pipe) fails with "Error detecting input file format. Input file seems to be empty." The probe consumes the stream, and the FIFO reopen waits for a writer that never comes.
+- The port does not probe stream inputs (FIFO, character device, socket, `-`, `/dev/stdin`, `/dev/fd/N`) for the DIAMOND magic (a `.dmnd` cannot be read from a stream: its reader seeks) and reads them once into a temporary copy; the output equals the run from the file.
+
+### realign/recluster/reassign hang with `--clusters <FIFO>` and fail with `--clusters -` (IO-2)
+- Upstream location: `cluster/helpers.cpp:55` and `:84` (`Util::Tsv::count_lines(file_name)` before the `TextInputFile` open of the same path).
+- Reproduction (verified on upstream arm64, round 19; `work/io-streams/t16.sh`, `t17.sh`): `mkfifo f; cat clusters.tsv > f & diamond realign -d db.faa --clusters f -o out` hangs (recluster and reassign too); `cat clusters.tsv | diamond realign -d db.faa --clusters - -o out` fails with "Error opening file -: Bad file descriptor".
+- The port skips the counting pass for stream inputs (the count only sizes a reservation) and reads `-` as standard input, like upstream's other inputs; the output equals the run from the file.
+
+### FASTQ files with blank lines between or after records are rejected (IO-4)
+- Upstream location: `util/string/tokenizer_dyn.h:299-305` (`read_record(TextInputFile&)`: `if (file.line.empty() || file.line[0] != '@' ...) throw`) and `:264-267`.
+- Reproduction (verified on upstream arm64, round 19; `work/io-streams/t22/one.fq`, a valid 5-record FASTQ plus one trailing `\n`, and `t21.sh`): `blastp -q one.fq` and `makedb --in one.fq` fail with "Malformed FASTQ record on line 21". The FASTA equivalent with trailing or separating blank lines is accepted.
+- The port skips lines that are empty (after CR trimming) at FASTQ record boundaries in every FASTQ reader (query, makedb, FASTA-format database, cluster), as for FASTA. A non-blank line that does not start with `@` is still "Malformed FASTQ record on line N".
+
+### `blastp -d -` from a pipe reports 0 alignments (IO-5)
+- Reproduction (verified on upstream arm64, round 19; `work/io-streams/t6.sh`, case "-d - pipe"): `cat db.faa | diamond blastp -q q.faa -d - -o out -p 1` exits 0 with "Reported 0 pairwise alignments" and an empty output; the same data redirected from a file (`< db.faa`) gives 3 hits. Not traced further (`data/sequence_file.cpp:463-475`, `data/fasta/fasta_file.cpp`).
+- The port gives the 3 hits of the file run in both cases.
+
+### `-q - -d -` aborts (IO-6)
+- Reproduction (verified on upstream arm64, round 19): `diamond blastp -q - -d - -o out < db.faa` prints "Bad file descriptor" and aborts (SIGABRT, rc 134).
+- The port exits 1 with "Error: Error opening file -" (standard input can only be read once).
+
+### cluster/linclust abort on FASTA records with an empty or blank-only header (IO-7)
+- Reproduction (verified on upstream arm64, round 19; `work/io-streams/t8/one.faa` = `>a\n<30 aa>\n>\n<60 aa>\n`, and `sp.faa` = `>   \n<30 aa>\n`): `diamond cluster -d one.faa -o out -p 1` and `linclust` abort (SIGABRT, rc 134, no message) after "Generating output...".
+- The port exits 0 and prints `a a` / `N/A N/A` (the `fix_title` blank-title convention). blastp with the same file as query or FASTA database matches upstream (empty `qseqid`/`sseqid`).
