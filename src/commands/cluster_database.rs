@@ -597,7 +597,8 @@ mod byte_tests {
         ] {
             assert!(!is_stream_input(Path::new(path)), "{path}");
         }
-        // Character device by metadata.
+        // Character device by metadata (POSIX path; on Windows it names C:\dev\null).
+        #[cfg(unix)]
         assert!(is_stream_input(Path::new("/dev/null")));
         // Regular files and directories are opened directly.
         let dir = std::env::temp_dir().join(format!(

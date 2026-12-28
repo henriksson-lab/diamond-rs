@@ -80,7 +80,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             export RUST_TEST_THREADS=1
           fi
-          cargo test --locked --all-targets --manifest-path "$PACKAGE_DIR/Cargo.toml"
+          cargo test --locked --all-targets --no-fail-fast --manifest-path "$PACKAGE_DIR/Cargo.toml"
 
       # Run the optional suite once; the following build checks every feature
       # on all four native hosts, including both Apple architectures.
