@@ -1171,6 +1171,11 @@ struct DispatchScratch {
     score16: simd_score::SimdScoreScratch,
     score16_portable: simd_score_portable::PortableSimdScoreScratch,
     stat_lanes: stat_full::LaneScratch,
+    stat_band: stat_full::BandScratch,
+    /// `(target_idx, column)` of the targets a byte/word refilling kernel
+    /// promoted in this call: the 1-based subject column at which the lane
+    /// saturated (see `full_matrix_output_order`).
+    saturation_columns: Vec<(i64, usize)>,
 }
 
 thread_local! {
@@ -1193,7 +1198,13 @@ pub fn dispatch_swipe(
         let mut scratch = scratch.borrow_mut();
         let mut out = dispatch_swipe_with_scratch(subject_begin, overflow, p, &mut scratch, None);
         if p.flags.any(Flags::FULL_MATRIX) {
-            full_matrix_output_order(subject_begin, &mut out, overflow, p);
+            full_matrix_output_order(
+                subject_begin,
+                &mut out,
+                overflow,
+                p,
+                &scratch.saturation_columns,
+            );
         }
         out
     })
@@ -1214,7 +1225,7 @@ fn dispatch_swipe_precomputed(
         let mut scratch = scratch.borrow_mut();
         let mut out =
             dispatch_swipe_with_scratch(subject_begin, overflow, p, &mut scratch, Some(precomputed));
-        full_matrix_output_order(subject_begin, &mut out, overflow, p);
+        full_matrix_output_order(subject_begin, &mut out, overflow, p, &scratch.saturation_columns);
         out
     })
 }
@@ -1313,14 +1324,55 @@ fn unpack_stream_result(word: u64) -> (simd_endpoint::Endpoint, bool) {
     )
 }
 
+/// Keep the saturation column a byte/word kernel reported for a promoted
+/// full-matrix target (`column`, 1-based; 0: none), for
+/// `full_matrix_output_order`. It equals the column the scalar model
+/// `full_matrix_saturation_column` computes for local lanes with unscaled
+/// gaps whose substitution tables agree with the model's 32-bit table (no
+/// score outside `i8`; `tables_agree` caches that check per call); pinned by
+/// `refilling_kernel_saturation_column_matches_model` and
+/// `narrow_trace_saturation_column_matches_model`. Other targets keep the
+/// model.
+fn record_saturation_column(
+    target: &DpTarget,
+    column: u32,
+    p: &Params<'_>,
+    tables_agree: &mut Option<bool>,
+    columns: &mut Vec<(i64, usize)>,
+) {
+    if !p.flags.any(Flags::FULL_MATRIX)
+        || p.flags.any(Flags::SEMI_GLOBAL)
+        || column == 0
+        || target.matrix_scale() != 1
+    {
+        return;
+    }
+    let agree = *tables_agree.get_or_insert_with(|| {
+        let m = p.score_matrix;
+        (0..32 * 32).all(|k| {
+            let v = m.matrix32()[k];
+            i32::from(m.matrix8()[k]) == v && i32::from(m.matrix16()[k]) == v
+        })
+    });
+    if agree {
+        columns.push((target.target_idx, column as usize));
+    }
+}
+
 /// `AsyncTargetBuffer` refills a lane as soon as its subject ends or its score
 /// saturates. Batched kernels compute the same alignments independently; replay
 /// those completion events to retain the upstream output and promotion order.
+///
+/// `saturation_columns` holds the saturation column of the targets a
+/// refilling kernel promoted (round 25, PM-2): the column at which its lane
+/// was refilled, which is the column `full_matrix_saturation_column`
+/// recomputes in a scalar pass for the other promoted targets.
 fn full_matrix_output_order(
     targets: &[DpTarget],
     out: &mut [Hsp],
     overflow: &mut TargetVec,
     p: &Params<'_>,
+    saturation_columns: &[(i64, usize)],
 ) {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -1344,11 +1396,15 @@ fn full_matrix_output_order(
         1
     };
     let overflow_ids: HashSet<_> = overflow.as_slice().iter().map(|t| t.target_idx).collect();
+    let known: HashMap<i64, usize> = saturation_columns.iter().copied().collect();
     let mut durations = Vec::with_capacity(targets.len());
     for target in targets {
         let mut duration = target.seq.len().max(1);
         if overflow_ids.contains(&target.target_idx) && score_bin < 2 {
-            duration = full_matrix_saturation_column(target, p, score_bin);
+            duration = match known.get(&target.target_idx) {
+                Some(&column) => column,
+                None => full_matrix_saturation_column(target, p, score_bin),
+            };
         }
         durations.push(duration);
     }
@@ -1553,6 +1609,18 @@ fn full_score_endpoint_i32(
     let mut best = 0i32;
     let mut subject_end = 0;
     let mut score_row = [0i32; 32];
+    // Round 25 (PM-3): every value of this recurrence is bounded: cells lie
+    // in `0..=rows * max |substitution|`, gap values in `-(open + extend)..`
+    // above that. Where those bounds are far inside `i32`, plain arithmetic
+    // gives exactly the saturating results (upstream's 32-bit tier is plain
+    // `int` arithmetic too); otherwise keep the saturating recurrence.
+    let max_substitution = match target.matrix.as_deref() {
+        None => p.score_matrix.matrix32().iter().map(|v| i64::from(*v).abs()).max().unwrap_or(0),
+        Some(matrix) => matrix.scores.iter().map(|v| i64::from(*v).abs()).max().unwrap_or(0),
+    } + 128;
+    let plain = (0..1 << 20).contains(&open)
+        && (0..1 << 20).contains(&extend)
+        && (rows as i64 + 1) * max_substitution < 1 << 29;
     for column in 0..target.seq.len() {
         let sl = target.seq[if p.reverse_targets {
             target.seq.len() - column - 1
@@ -1572,29 +1640,17 @@ fn full_score_endpoint_i32(
                 }
             }
         }
-        let mut diagonal = 0i32;
-        let mut vertical = 0i32;
-        let mut column_best = 0i32;
-        for (((h, e), &ql), &bias) in prev_h
-            .iter_mut()
-            .zip(prev_e.iter_mut())
-            .zip(query_letters)
-            .zip(query_bias)
-        {
-            let previous = *h;
-            let substitution = score_row[ql as usize & 31].saturating_add(bias);
-            let score = diagonal
-                .saturating_add(substitution)
-                .max(*e)
-                .max(vertical)
-                .max(0);
-            *h = score;
-            let opened = score.saturating_sub(open);
-            *e = e.saturating_sub(extend).max(opened);
-            vertical = vertical.saturating_sub(extend).max(opened);
-            diagonal = previous;
-            column_best = column_best.max(score);
-        }
+        let column_best = match (plain, p.composition_bias.is_some()) {
+            (true, true) => full_score_column::<true, true>(
+                prev_h, prev_e, query_letters, query_bias, &score_row, open, extend,
+            ),
+            (true, false) => full_score_column::<true, false>(
+                prev_h, prev_e, query_letters, query_bias, &score_row, open, extend,
+            ),
+            (false, _) => full_score_column::<false, true>(
+                prev_h, prev_e, query_letters, query_bias, &score_row, open, extend,
+            ),
+        };
         if column_best > best {
             best = column_best;
             subject_end = column as i32 + 1;
@@ -1606,6 +1662,47 @@ fn full_score_endpoint_i32(
         subject_end,
         ..Default::default()
     }
+}
+
+/// One column of `full_score_endpoint_i32`; returns the column maximum.
+/// `PLAIN`: wrapping arithmetic (exact where the caller's bounds hold);
+/// `BIAS`: add the query composition bias.
+#[inline(always)]
+fn full_score_column<const PLAIN: bool, const BIAS: bool>(
+    prev_h: &mut [i32],
+    prev_e: &mut [i32],
+    query_letters: &[i32],
+    query_bias: &[i32],
+    score_row: &[i32; 32],
+    open: i32,
+    extend: i32,
+) -> i32 {
+    let add = |a: i32, b: i32| if PLAIN { a.wrapping_add(b) } else { a.saturating_add(b) };
+    let sub = |a: i32, b: i32| if PLAIN { a.wrapping_sub(b) } else { a.saturating_sub(b) };
+    let mut diagonal = 0i32;
+    let mut vertical = 0i32;
+    let mut column_best = 0i32;
+    for (((h, e), &ql), &bias) in prev_h
+        .iter_mut()
+        .zip(prev_e.iter_mut())
+        .zip(query_letters)
+        .zip(query_bias)
+    {
+        let previous = *h;
+        let substitution = if BIAS {
+            add(score_row[ql as usize & 31], bias)
+        } else {
+            score_row[ql as usize & 31]
+        };
+        let score = add(diagonal, substitution).max(*e).max(vertical).max(0);
+        *h = score;
+        let opened = sub(score, open);
+        *e = sub(*e, extend).max(opened);
+        vertical = sub(vertical, extend).max(opened);
+        diagonal = previous;
+        column_best = column_best.max(score);
+    }
+    column_best
 }
 
 fn dispatch_swipe_with_scratch(
@@ -1620,6 +1717,7 @@ fn dispatch_swipe_with_scratch(
     }
     let mut out = Vec::new();
     let bias = p.composition_bias.unwrap_or(&[]);
+    scratch.saturation_columns.clear();
 
     // Target-specific composition matrices use per-lane profiles and scaled
     // gap vectors. Keep them in the same byte -> word -> i32 promotion cascade
@@ -2182,9 +2280,20 @@ fn dispatch_swipe_with_scratch(
                 )
             };
             if done {
+                let mut tables_agree = None;
                 for (index, &target) in live.iter().enumerate() {
                     let (endpoint, saturated) = results[index];
                     if saturated {
+                        // The refilling kernel ends a lane at the column whose
+                        // best cell reaches the lane maximum, and reports that
+                        // column as the end.
+                        record_saturation_column(
+                            target,
+                            endpoint.subject_end.max(0) as u32,
+                            p,
+                            &mut tables_agree,
+                            &mut scratch.saturation_columns,
+                        );
                         overflow.push_back(target.clone());
                         continue;
                     }
@@ -2376,6 +2485,9 @@ fn dispatch_swipe_with_scratch(
     if let Some(out) = full_matrix_stat_swipe(subject_begin, overflow, p, bias, scratch) {
         return out;
     }
+    if let Some(out) = banded_stat_swipe(subject_begin, overflow, p, bias, scratch) {
+        return out;
+    }
 
     if p.v != HspValues::NONE {
         let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
@@ -2393,6 +2505,7 @@ fn dispatch_swipe_with_scratch(
             }
         };
         let mut reversed_sequences: [Vec<Letter>; 32] = std::array::from_fn(|_| Vec::new());
+        let mut tables_agree = None;
         for chunk in subject_begin.chunks(lane_width) {
             // These are fixed-width upstream SIMD lanes. Stack storage avoids
             // allocator traffic for lane references and TraceTarget metadata
@@ -2513,6 +2626,7 @@ fn dispatch_swipe_with_scratch(
                     continue;
                 }
             }
+            let mut narrow_saturation: Option<[u32; 16]> = None;
             let Some(batch) = simd_trace::trace_batch_tier_avx2(
                 p.query,
                 trace_targets,
@@ -2539,9 +2653,12 @@ fn dispatch_swipe_with_scratch(
                     ),
                     _ => None,
                 };
-                narrow.map(|batch| simd_trace::TraceBatch {
-                    results: batch.results,
-                    overflow_mask: batch.overflow_mask,
+                narrow.map(|batch| {
+                    narrow_saturation = Some(batch.saturation_columns);
+                    simd_trace::TraceBatch {
+                        results: batch.results,
+                        overflow_mask: batch.overflow_mask,
+                    }
                 })
             })
             .or_else(|| {
@@ -2590,6 +2707,23 @@ fn dispatch_swipe_with_scratch(
                 .enumerate()
             {
                 if batch.overflow_mask & (1 << lane) != 0 {
+                    // The portable narrow kernels report where a local lane
+                    // saturated: the full-matrix output order needs nothing
+                    // else (see `record_saturation_column`).
+                    // These kernels add no query bias to adjusted lanes; the
+                    // scalar model does, so such lanes keep the model.
+                    if let Some(columns) = narrow_saturation
+                        .as_ref()
+                        .filter(|_| bias.is_empty() || !target.adjusted_matrix())
+                    {
+                        record_saturation_column(
+                            target,
+                            columns[lane],
+                            p,
+                            &mut tables_agree,
+                            &mut scratch.saturation_columns,
+                        );
+                    }
                     overflow.push_back(target.clone());
                     continue;
                 }
@@ -3438,6 +3572,223 @@ fn full_matrix_stat_swipe(
     Some(out)
 }
 
+/// Statistics carried by the traceback-free cells of a bin `SCORE_BINS..BINS`
+/// pass: round 0 identities/length (`ForwardCell`) if those are requested,
+/// the reversed round 1 mismatches/gap openings (`BackwardCell`).
+fn stat_kind(p: &Params<'_>) -> stat_full::StatKind {
+    if p.reverse_targets {
+        if p.v.any(HspValues::MISMATCHES | HspValues::GAP_OPENINGS) {
+            stat_full::StatKind::Backward
+        } else {
+            stat_full::StatKind::None
+        }
+    } else if p.v.any(HspValues::IDENT | HspValues::LENGTH) {
+        stat_full::StatKind::Forward
+    } else {
+        stat_full::StatKind::None
+    }
+}
+
+/// Copy the statistics of a traceback-free pass into its HSP.
+fn assign_stats(hsp: &mut Hsp, kind: stat_full::StatKind, r: &stat_full::StatResult) {
+    match kind {
+        stat_full::StatKind::None => {}
+        stat_full::StatKind::Forward => {
+            hsp.identities = r.a;
+            hsp.length = r.b;
+        }
+        stat_full::StatKind::Backward => {
+            hsp.mismatches = r.a;
+            hsp.gap_openings = r.b;
+            hsp.gaps = hsp.length - hsp.identities - hsp.mismatches;
+        }
+    }
+}
+
+/// Upstream's traceback-free banded configurations (`banded_swipe.h` with
+/// `Matrix<Cell>`): bins `SCORE_BINS..BINS` of a banded, local swipe whose HSP
+/// values need no transcript, i.e. targets whose DP exceeds `max_swipe_dp`.
+/// The statistics are carried along the DP (`stat_full::stat_banded_sw`), so
+/// memory is O(band) per target instead of a trace byte per band cell and
+/// lane (hundreds of MB for long, divergent pairs; round 25, PM-1).
+///
+/// The 32-bit tier has no saturation, so the scalar recurrence is exactly the
+/// tier (upstream runs it with one channel too). The narrow tiers take this
+/// path where the portable SSE4.1/NEON traceback kernel is the one that would
+/// run (`portable_narrow_kernel_selected`), with that kernel's promotion
+/// rules (`banded_stat_target`); on AVX2 hosts they keep the AVX2 traceback
+/// port. Targets are processed, promoted and reported in input order, as by
+/// the lane batches.
+fn banded_stat_swipe(
+    subject_begin: &[DpTarget],
+    overflow: &mut TargetVec,
+    p: &Params<'_>,
+    bias: &[i8],
+    scratch: &mut DispatchScratch,
+) -> Option<Vec<Hsp>> {
+    let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
+    if p.v == HspValues::NONE
+        || p.swipe_bin < SCORE_BINS as i32
+        || p.flags.any(Flags::FULL_MATRIX)
+        || p.flags.any(Flags::SEMI_GLOBAL)
+        || !p.v.only(NO_TRACEBACK)
+        || (score_bin < 2 && !portable_narrow_kernel_selected())
+        || (!bias.is_empty() && bias.len() < p.query.len())
+        || subject_begin.iter().any(|t| t.matrix_scale() < 1)
+    {
+        return None;
+    }
+    let kind = stat_kind(p);
+    let byte_table: [i32; 32 * 32] =
+        std::array::from_fn(|k| i32::from(p.score_matrix.matrix8()[k]));
+    let mut out = Vec::new();
+    let mut reversed = Vec::new();
+    for target in subject_begin {
+        if target.blank() || target.seq.is_empty() {
+            continue;
+        }
+        let subject: &[Letter] = if p.reverse_targets {
+            reversed.clear();
+            reversed.extend(target.seq.iter().rev().copied());
+            &reversed
+        } else {
+            target.seq.as_ref()
+        };
+        let trace_target = simd_trace::TraceTarget {
+            subject,
+            d_begin: target.d_begin,
+            d_end: target.d_end,
+            matrix: target.matrix.as_deref(),
+            matrix_scale: target.matrix_scale(),
+        };
+        let Some(r) = banded_stat_target(
+            p.query,
+            &trace_target,
+            p.score_matrix,
+            &byte_table,
+            bias,
+            score_bin,
+            kind,
+            &mut scratch.stat_band,
+        ) else {
+            overflow.push_back(target.clone());
+            continue;
+        };
+        let sw = SwResult {
+            score: r.score,
+            query_end: r.max_i + 1,
+            subject_end: r.max_j + 1,
+            ..Default::default()
+        };
+        if let Some(mut hsp) = endpoint_hsp(target, target.d_begin, target.d_end, sw, p) {
+            assign_stats(&mut hsp, kind, &r);
+            out.push(hsp);
+        }
+    }
+    Some(out)
+}
+
+/// One local banded target of score bin `score_bin` through the statistics
+/// kernel; `None` where the traceback tier it replaces promotes the target
+/// to the next score width (`simd_trace_narrow_portable::trace_i8_core` /
+/// `trace_i16_core`; the 32-bit tier never does):
+/// - gap penalties outside the lane range (`0..=63` / `0..=16000`);
+/// - byte tier: a substitution score plus query bias outside the signed-byte
+///   range in some band cell (`byte_bias_overflow`);
+/// - some cell reaching the tier maximum (255 / 65535). Up to the first such
+///   cell the saturating lane arithmetic equals the exact one, so this is
+///   the best score reaching it.
+///
+/// Below those limits the narrow lane computes exactly the cells of the
+/// 32-bit recurrence on the byte matrix (`matrix8`), which the narrow tiers
+/// read.
+#[allow(clippy::too_many_arguments)]
+fn banded_stat_target(
+    query: &[Letter],
+    target: &simd_trace::TraceTarget<'_>,
+    matrix: &ScoreMatrix,
+    byte_table: &[i32; 32 * 32],
+    cbs: &[i8],
+    score_bin: usize,
+    kind: stat_full::StatKind,
+    scratch: &mut stat_full::BandScratch,
+) -> Option<stat_full::StatResult> {
+    let scale = target.matrix_scale;
+    let go = (matrix.gap_open() + matrix.gap_extend()).saturating_mul(scale);
+    let ge = matrix.gap_extend().saturating_mul(scale);
+    if score_bin < 2 {
+        let gap_limit = [63, 16_000][score_bin];
+        if !(0..=gap_limit).contains(&go) || !(0..=gap_limit).contains(&ge) {
+            return None;
+        }
+        if score_bin == 0
+            && target.matrix.is_none()
+            && !cbs.is_empty()
+            && byte_bias_overflow(query, target, matrix, cbs)
+        {
+            return None;
+        }
+    }
+    let r = stat_full::stat_banded_sw(
+        query,
+        target.subject,
+        target.d_begin,
+        target.d_end,
+        if score_bin < 2 { byte_table } else { matrix.matrix32() },
+        go,
+        ge,
+        cbs,
+        target.matrix,
+        kind,
+        scratch,
+    );
+    (score_bin == 2 || r.score < [255, 65535][score_bin]).then_some(r)
+}
+
+/// Whether some band cell of `target` has a byte substitution score plus
+/// query bias outside `i8` (the byte traceback tier flags such lanes, as
+/// upstream's i16 bias addition does). A per-query-letter bound settles the
+/// common case without visiting cells.
+fn byte_bias_overflow(
+    query: &[Letter],
+    target: &simd_trace::TraceTarget<'_>,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+) -> bool {
+    let byte = matrix.matrix8();
+    let out = |raw: i32, b: i8| !(-128..=127).contains(&(raw + i32::from(b)));
+    let mut lo = [i32::MAX; 32];
+    let mut hi = [i32::MIN; 32];
+    for ql in 0..32 {
+        for sl in 0..32 {
+            let raw = i32::from(byte[ql * 32 + sl]);
+            lo[ql] = lo[ql].min(raw);
+            hi[ql] = hi[ql].max(raw);
+        }
+    }
+    if query.iter().zip(cbs).all(|(&q, &b)| {
+        let ql = (q & LETTER_MASK) as usize;
+        !out(lo[ql], b) && !out(hi[ql], b)
+    }) {
+        return false;
+    }
+    let qlen = query.len() as i64;
+    for (j, &s) in target.subject.iter().enumerate() {
+        let j = j as i64;
+        let first = (i64::from(target.d_begin) + j).max(0);
+        let last = (i64::from(target.d_end) - 1 + j).min(qlen - 1);
+        let sl = (s & LETTER_MASK) as usize;
+        for i in first..=last {
+            let i = i as usize;
+            let ql = (query[i] & LETTER_MASK) as usize;
+            if out(i32::from(byte[ql * 32 + sl]), cbs[i]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Substitution table of a scalar single-target traceback.
 #[derive(Clone, Copy)]
 enum ScalarTable {
@@ -3896,6 +4247,10 @@ fn banded_sw_cbs_score(
 
 /// C++ `SwipeConfig<false, VectorRowCounter, Sv, DummyIdMask>`: compute the
 /// best score and its end coordinates without allocating a traceback matrix.
+/// This is the statistics-free banded kernel (`stat_full::stat_banded_sw`);
+/// round 25 (PM-1) replaced the row-offset loop kept as
+/// `tests::banded_sw_cbs_endpoint_reference`.
+#[allow(clippy::too_many_arguments)]
 fn banded_sw_cbs_endpoint(
     query: &[Letter],
     subject: &[Letter],
@@ -3907,103 +4262,39 @@ fn banded_sw_cbs_endpoint(
     matrix_scale: i32,
     scratch: &mut ScoreScratch,
 ) -> SwResult {
-    let qlen = query.len();
-    let slen = subject.len();
-    let gap_open = (score_matrix.gap_open() + score_matrix.gap_extend()) * matrix_scale;
-    let gap_extend = score_matrix.gap_extend() * matrix_scale;
-    let neg_inf = i32::MIN / 4;
-    let use_cbs = target_matrix.is_none() && !query_cbs.is_empty();
-    let rows = qlen + 1;
-    let band_rows = ((d_end - d_begin + 2).max(1) as usize).min(rows);
-    scratch.prepare(band_rows, neg_inf);
-    let mut best_score = 0i32;
-    let mut best_i = 0usize;
-    let mut best_j = 0usize;
-    let mut prev_begin = usize::MAX;
-    let mut prev_end = 0usize;
-
-    for j in 1..=slen {
-        let target_pos = j as i32 - 1;
-        let lower = (d_begin + target_pos).max(0);
-        let upper = (d_end + target_pos - 1).min(qlen as i32 - 1);
-        if lower > upper {
-            prev_begin = usize::MAX;
-            prev_end = 0;
-            continue;
-        }
-        let lower_i = lower as usize + 1;
-        let upper_i = upper as usize + 1;
-        for i in lower_i..=upper_i {
-            let qpos = i - 1;
-            let spos = j - 1;
-            let ql = query[qpos];
-            let sl = subject[spos];
-            let match_score = if let Some(matrix) = target_matrix {
-                matrix.scores[(sl & LETTER_MASK) as usize * 32 + (ql & LETTER_MASK) as usize] as i32
-            } else {
-                score_matrix.score(ql & LETTER_MASK, sl & LETTER_MASK)
-            };
-            let current_offset = i - lower_i;
-            let cbs = if use_cbs { query_cbs[qpos] as i32 } else { 0 };
-            let diag_score = if i > prev_begin {
-                let diag_offset = i - 1 - prev_begin;
-                if i - 1 < prev_end {
-                    scratch.prev_h[diag_offset]
-                } else {
-                    0
-                }
-            } else {
-                0
-            } + match_score
-                + cbs;
-            let e_in = if i >= prev_begin {
-                let prev_offset = i - prev_begin;
-                if i < prev_end {
-                    scratch.prev_e[prev_offset]
-                } else {
-                    neg_inf
-                }
-            } else {
-                neg_inf
-            };
-            let f_in = if i > lower_i {
-                scratch.f[current_offset - 1]
-            } else {
-                neg_inf
-            };
-            let score = diag_score.max(e_in).max(f_in).max(0);
-            scratch.curr_h[current_offset] = score;
-            let e_extend = e_in - gap_extend;
-            let f_extend = f_in - gap_extend;
-            let open = score - gap_open;
-            scratch.curr_e[current_offset] = e_extend.max(open);
-            scratch.f[current_offset] = f_extend.max(open);
-            if score > best_score || (score == best_score && j == best_j) {
-                best_score = score;
-                best_i = i;
-                best_j = j;
-            }
-        }
-        std::mem::swap(&mut scratch.prev_h, &mut scratch.curr_h);
-        std::mem::swap(&mut scratch.prev_e, &mut scratch.curr_e);
-        prev_begin = lower_i;
-        prev_end = upper_i + 1;
+    let r = stat_full::stat_banded_sw(
+        query,
+        subject,
+        d_begin,
+        d_end,
+        score_matrix.matrix32(),
+        (score_matrix.gap_open() + score_matrix.gap_extend()) * matrix_scale,
+        score_matrix.gap_extend() * matrix_scale,
+        query_cbs,
+        target_matrix,
+        stat_full::StatKind::None,
+        &mut scratch.band,
+    );
+    if r.score <= 0 {
+        return SwResult::default();
     }
-
     SwResult {
-        score: best_score,
-        query_end: best_i as i32,
-        subject_end: best_j as i32,
+        score: r.score,
+        query_end: r.max_i + 1,
+        subject_end: r.max_j + 1,
         ..Default::default()
     }
 }
 
 #[derive(Default)]
 struct ScoreScratch {
+    band: stat_full::BandScratch,
     prev_h: Vec<i32>,
     curr_h: Vec<i32>,
     prev_e: Vec<i32>,
     curr_e: Vec<i32>,
+    /// Vertical gaps of `tests::banded_sw_cbs_endpoint_reference` only.
+    #[cfg_attr(not(test), allow(dead_code))]
     f: Vec<i32>,
 }
 
@@ -4035,6 +4326,7 @@ impl TracebackScratch {
 }
 
 impl ScoreScratch {
+    #[cfg(test)]
     fn prepare(&mut self, rows: usize, neg_inf: i32) {
         self.prev_h.clear();
         self.prev_h.resize(rows, 0);
@@ -4893,6 +5185,364 @@ mod tests {
     /// including which lanes they promote (masked letters with a negative
     /// query bias overflow the byte tier; long identities saturate it).
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    /// The row-offset banded endpoint loop that `banded_sw_cbs_endpoint` used
+    /// before round 25; reference of the diagonal-layout kernel.
+    /// C++ `SwipeConfig<false, VectorRowCounter, Sv, DummyIdMask>`: compute the
+    /// best score and its end coordinates without allocating a traceback matrix.
+    pub(super) fn banded_sw_cbs_endpoint_reference(
+        query: &[Letter],
+        subject: &[Letter],
+        d_begin: i32,
+        d_end: i32,
+        score_matrix: &ScoreMatrix,
+        query_cbs: &[i8],
+        target_matrix: Option<&TargetMatrix>,
+        matrix_scale: i32,
+        scratch: &mut ScoreScratch,
+    ) -> SwResult {
+        let qlen = query.len();
+        let slen = subject.len();
+        let gap_open = (score_matrix.gap_open() + score_matrix.gap_extend()) * matrix_scale;
+        let gap_extend = score_matrix.gap_extend() * matrix_scale;
+        let neg_inf = i32::MIN / 4;
+        let use_cbs = target_matrix.is_none() && !query_cbs.is_empty();
+        let rows = qlen + 1;
+        let band_rows = ((d_end - d_begin + 2).max(1) as usize).min(rows);
+        scratch.prepare(band_rows, neg_inf);
+        let mut best_score = 0i32;
+        let mut best_i = 0usize;
+        let mut best_j = 0usize;
+        let mut prev_begin = usize::MAX;
+        let mut prev_end = 0usize;
+
+        for j in 1..=slen {
+            let target_pos = j as i32 - 1;
+            let lower = (d_begin + target_pos).max(0);
+            let upper = (d_end + target_pos - 1).min(qlen as i32 - 1);
+            if lower > upper {
+                prev_begin = usize::MAX;
+                prev_end = 0;
+                continue;
+            }
+            let lower_i = lower as usize + 1;
+            let upper_i = upper as usize + 1;
+            for i in lower_i..=upper_i {
+                let qpos = i - 1;
+                let spos = j - 1;
+                let ql = query[qpos];
+                let sl = subject[spos];
+                let match_score = if let Some(matrix) = target_matrix {
+                    matrix.scores[(sl & LETTER_MASK) as usize * 32 + (ql & LETTER_MASK) as usize] as i32
+                } else {
+                    score_matrix.score(ql & LETTER_MASK, sl & LETTER_MASK)
+                };
+                let current_offset = i - lower_i;
+                let cbs = if use_cbs { query_cbs[qpos] as i32 } else { 0 };
+                let diag_score = if i > prev_begin {
+                    let diag_offset = i - 1 - prev_begin;
+                    if i - 1 < prev_end {
+                        scratch.prev_h[diag_offset]
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                } + match_score
+                    + cbs;
+                let e_in = if i >= prev_begin {
+                    let prev_offset = i - prev_begin;
+                    if i < prev_end {
+                        scratch.prev_e[prev_offset]
+                    } else {
+                        neg_inf
+                    }
+                } else {
+                    neg_inf
+                };
+                let f_in = if i > lower_i {
+                    scratch.f[current_offset - 1]
+                } else {
+                    neg_inf
+                };
+                let score = diag_score.max(e_in).max(f_in).max(0);
+                scratch.curr_h[current_offset] = score;
+                let e_extend = e_in - gap_extend;
+                let f_extend = f_in - gap_extend;
+                let open = score - gap_open;
+                scratch.curr_e[current_offset] = e_extend.max(open);
+                scratch.f[current_offset] = f_extend.max(open);
+                if score > best_score || (score == best_score && j == best_j) {
+                    best_score = score;
+                    best_i = i;
+                    best_j = j;
+                }
+            }
+            std::mem::swap(&mut scratch.prev_h, &mut scratch.curr_h);
+            std::mem::swap(&mut scratch.prev_e, &mut scratch.curr_e);
+            prev_begin = lower_i;
+            prev_end = upper_i + 1;
+        }
+
+        SwResult {
+            score: best_score,
+            query_end: best_i as i32,
+            subject_end: best_j as i32,
+            ..Default::default()
+        }
+    }
+
+
+    #[test]
+    fn banded_endpoint_matches_row_offset_reference() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let mut state = 0x1234_5678_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let tmatrix = TargetMatrix::new((0..1024).map(|_| (next() % 15) as i8 - 7).collect(), -7, 7);
+        let mut a = ScoreScratch::default();
+        let mut b = ScoreScratch::default();
+        for case in 0..800 {
+            let qlen = 1 + next() as usize % 100;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 21) as Letter).collect();
+            let slen = 1 + next() as usize % 100;
+            let subject: Vec<Letter> = if case % 3 == 0 {
+                query.iter().cycle().skip(next() as usize % qlen).take(slen).copied().collect()
+            } else {
+                (0..slen).map(|_| (next() % 21) as Letter).collect()
+            };
+            let cbs: Vec<i8> = if case % 2 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
+            };
+            let span = (qlen + slen + 6) as u32;
+            let d_begin = (next() % span) as i32 - slen as i32 - 3;
+            let d_end = d_begin + (next() % span) as i32 - 1;
+            let (tm, scale) = if case % 7 == 0 { (Some(&tmatrix), 3) } else { (None, 1) };
+            let got = banded_sw_cbs_endpoint(
+                &query, &subject, d_begin, d_end, &matrix, &cbs, tm, scale, &mut a,
+            );
+            let want = banded_sw_cbs_endpoint_reference(
+                &query, &subject, d_begin, d_end, &matrix, &cbs, tm, scale, &mut b,
+            );
+            assert_eq!(
+                (got.score, got.query_end, got.subject_end),
+                (want.score, want.query_end, want.subject_end),
+                "case {case} band {d_begin}..{d_end}"
+            );
+        }
+    }
+
+    /// Round 25 (PM-1): for the narrow tiers, `banded_stat_target` promotes
+    /// exactly the lanes the portable banded traceback kernels promote (gap
+    /// limits, byte bias overflow inside the band, saturation) and otherwise
+    /// gives their score and end cell, for batches of lanes with different
+    /// bands, adjusted matrices and composition bias.
+    #[test]
+    fn banded_stat_target_matches_narrow_traceback_tiers() {
+        if !portable_narrow_kernel_selected() {
+            return;
+        }
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let byte_table: [i32; 32 * 32] = std::array::from_fn(|k| i32::from(matrix.matrix8()[k]));
+        let mut state = 0xfeed_beef_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let tmatrix = TargetMatrix::new((0..1024).map(|_| (next() % 21) as i8 - 9).collect(), -9, 11);
+        let mut scratch = stat_full::BandScratch::default();
+        let mut seen = [[0usize; 2]; 2];
+        for case in 0..300 {
+            let score_bin = case % 2;
+            // Every tenth word-tier case: a 6,100 letter W run, whose
+            // self-alignment (score 67,100) saturates the word tier.
+            let long = score_bin == 1 && case % 10 == 1;
+            let qlen = if long { 6100 } else { 1 + next() as usize % [120, 400][score_bin] };
+            let query: Vec<Letter> = if long {
+                vec![17; qlen]
+            } else {
+                (0..qlen).map(|_| (next() % 20) as Letter).collect()
+            };
+            let cbs: Vec<i8> = match case % 3 {
+                0 => Vec::new(),
+                1 => (0..qlen).map(|_| (next() % 7) as i8 - 3).collect(),
+                _ => (0..qlen).map(|_| (next() % 241) as i8 - 120).collect(),
+            };
+            let lanes = 1 + next() as usize % [16, 8][score_bin];
+            let subjects: Vec<Vec<Letter>> = (0..lanes)
+                .map(|k| {
+                    if k % 3 == 0 {
+                        // A copy (with a shifted start): saturates the tier.
+                        let mut s: Vec<Letter> = query.clone();
+                        if !(long && k == 0) {
+                            s.drain(..next() as usize % s.len().min(5));
+                        }
+                        s
+                    } else {
+                        (0..1 + next() as usize % 150).map(|_| (next() % 20) as Letter).collect()
+                    }
+                })
+                .collect();
+            let targets: Vec<simd_trace::TraceTarget<'_>> = subjects
+                .iter()
+                .enumerate()
+                .map(|(k, subject)| {
+                    let slen = subject.len() as i32;
+                    let (d_begin, d_end) = if long && k == 0 {
+                        (-5, 6)
+                    } else {
+                        let d_begin = (next() % (qlen as u32 + 20)) as i32 - slen.min(40) - 10;
+                        (d_begin, d_begin + 1 + (next() % 60) as i32)
+                    };
+                    let (m, scale) = match (case + k) % 7 {
+                        0 => (Some(&tmatrix), 2),
+                        // Gap penalties beyond the byte (and, at 1,500, the
+                        // word) lane range.
+                        1 => (Some(&tmatrix), [6, 1500][score_bin]),
+                        _ => (None, 1),
+                    };
+                    simd_trace::TraceTarget {
+                        subject,
+                        d_begin,
+                        d_end,
+                        matrix: m,
+                        matrix_scale: scale,
+                    }
+                })
+                .collect();
+            let batch = if score_bin == 0 {
+                simd_trace_narrow_portable::trace_batch_i8(&query, &targets, &matrix, &cbs, false)
+            } else {
+                simd_trace_narrow_portable::trace_batch_i16(&query, &targets, &matrix, &cbs, false)
+            }
+            .unwrap();
+            for (lane, target) in targets.iter().enumerate() {
+                let got = banded_stat_target(
+                    &query,
+                    target,
+                    &matrix,
+                    &byte_table,
+                    &cbs,
+                    score_bin,
+                    stat_full::StatKind::Forward,
+                    &mut scratch,
+                );
+                let promoted = batch.overflow_mask & (1 << lane) != 0;
+                seen[score_bin][usize::from(promoted)] += 1;
+                assert_eq!(got.is_none(), promoted, "case {case} lane {lane}");
+                if let Some(got) = got {
+                    let want = &batch.results[lane];
+                    assert_eq!(got.score, want.score, "case {case} lane {lane}");
+                    if want.score > 0 {
+                        assert_eq!(
+                            (got.max_i + 1, got.max_j + 1),
+                            (want.query_end, want.subject_end),
+                            "case {case} lane {lane}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().flatten().all(|&n| n > 20), "{seen:?}");
+    }
+
+    /// Round 25 (PM-1): the banded statistics kernel computes the cells, the
+    /// score and the end coordinates of the banded i32 traceback recurrence
+    /// it replaces, for bands inside, overhanging and outside the matrix.
+    #[test]
+    fn banded_stat_kernel_matches_banded_traceback_scores_and_ends() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let go = matrix.gap_open() + matrix.gap_extend();
+        let ge = matrix.gap_extend();
+        let mut state = 0x0bad_5eed_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let tmatrix = Arc::new(TargetMatrix::new(
+            (0..1024).map(|_| (next() % 15) as i8 - 7).collect(),
+            -7,
+            7,
+        ));
+        let mut tb = TracebackScratch::default();
+        let mut sb = stat_full::BandScratch::default();
+        let mut nonzero = 0;
+        for case in 0..600 {
+            let qlen = 1 + next() as usize % 120;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let subject: Vec<Letter> = if case % 4 == 0 {
+                let mut s = query.clone();
+                let cut = next() as usize % s.len();
+                s.drain(cut..(cut + next() as usize % 9).min(s.len()));
+                s.extend((0..next() % 30).map(|_| (next() % 20) as Letter));
+                if s.is_empty() {
+                    s.push(1);
+                }
+                s
+            } else {
+                (0..1 + next() as usize % 120).map(|_| (next() % 20) as Letter).collect()
+            };
+            let slen = subject.len() as i32;
+            let cbs: Vec<i8> = if case % 3 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 7) as i8 - 3).collect()
+            };
+            let span = (qlen as i32 + slen + 6) as u32;
+            let d_begin = (next() % span) as i32 - slen - 3;
+            let d_end = d_begin + 1 + (next() % span) as i32;
+            let (tm, scale) = if case % 5 == 0 {
+                (Some(tmatrix.as_ref()), 2)
+            } else {
+                (None, 1)
+            };
+            let want = banded_sw_table_range(
+                &query,
+                &subject,
+                d_begin,
+                d_end,
+                matrix.matrix32(),
+                &matrix,
+                &cbs,
+                tm,
+                scale,
+                &mut tb,
+            );
+            for kind in [
+                stat_full::StatKind::None,
+                stat_full::StatKind::Forward,
+                stat_full::StatKind::Backward,
+            ] {
+                let got = stat_full::stat_banded_sw(
+                    &query,
+                    &subject,
+                    d_begin,
+                    d_end,
+                    matrix.matrix32(),
+                    go * scale,
+                    ge * scale,
+                    &cbs,
+                    tm,
+                    kind,
+                    &mut sb,
+                );
+                assert_eq!(got.score, want.score, "case {case}");
+                if want.score > 0 {
+                    assert_eq!(
+                        (got.max_i + 1, got.max_j + 1),
+                        (want.query_end, want.subject_end),
+                        "case {case}"
+                    );
+                }
+            }
+            nonzero += usize::from(want.score > 0);
+        }
+        assert!(nonzero > 300);
+    }
+
     #[test]
     fn scalar_single_target_matches_narrow_tiers() {
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -5238,6 +5888,243 @@ mod tests {
     /// Round 17 (BP-3): PARALLEL score-only full-matrix ranges dispatched
     /// with kernel results from the shared-counter streams give exactly the
     /// HSPs, overflow targets and their order of a direct dispatch.
+    /// Round 25 (PM-2): the saturation column a refilling full-matrix kernel
+    /// reports for a promoted target is the one the scalar model
+    /// (`full_matrix_saturation_column`) computes, for both tiers, forward
+    /// and reversed targets, composition bias and adjusted matrices.
+    #[test]
+    fn refilling_kernel_saturation_column_matches_model() {
+        let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x5a7c_0123_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let tm = Arc::new(TargetMatrix::new((0..1024).map(|_| (next() % 17) as i8 - 5).collect(), -5, 11));
+        for bin in [0usize, 1] {
+            let qlen = [150, 6200][bin];
+            let query: Vec<Letter> = (0..qlen)
+                .map(|i| if bin == 1 && i % 50 != 0 { 17 } else { (next() % 20) as Letter })
+                .collect();
+            let cbs: Vec<i8> = (0..qlen).map(|_| (next() % 5) as i8 - 2).collect();
+            let count = [300, 12][bin];
+            let targets: Vec<DpTarget> = (0..count)
+                .map(|i| {
+                    let mut seq: Vec<Letter> = if i % 3 == 0 {
+                        query.clone()
+                    } else if i % 3 == 1 {
+                        let mut s = query.clone();
+                        s.drain(..next() as usize % 40);
+                        s.extend((0..next() % 60).map(|_| (next() % 20) as Letter));
+                        s
+                    } else {
+                        (0..1 + next() as usize % 300).map(|_| (next() % 20) as Letter).collect()
+                    };
+                    if seq.is_empty() {
+                        seq.push(3);
+                    }
+                    let tlen = seq.len() as i32;
+                    let t = DpTarget::new(
+                        seq,
+                        tlen,
+                        -(tlen - 1),
+                        qlen as i32,
+                        i as i64,
+                        qlen as i32,
+                        CarryOver::default(),
+                        Anchor::default(),
+                    );
+                    if i % 5 == 4 {
+                        t.with_matrix(tm.clone(), 1)
+                    } else {
+                        t
+                    }
+                })
+                .collect();
+            let mut checked = 0;
+            for reverse in [false, true] {
+                for bias in [None, Some(&cbs[..])] {
+                    let mut p = Params::new(&query, &sm);
+                    p.v = HspValues::NONE;
+                    p.flags = Flags::FULL_MATRIX;
+                    p.swipe_bin = bin as i32;
+                    p.reverse_targets = reverse;
+                    p.composition_bias = bias;
+                    let mut scratch = DispatchScratch::default();
+                    let mut overflow = TargetVec::default();
+                    let _ = dispatch_swipe_with_scratch(&targets, &mut overflow, &p, &mut scratch, None);
+                    for &(id, column) in &scratch.saturation_columns {
+                        let target = targets.iter().find(|t| t.target_idx == id).unwrap();
+                        assert_eq!(
+                            column,
+                            full_matrix_saturation_column(target, &p, bin),
+                            "bin {bin} reverse {reverse} target {id}"
+                        );
+                        checked += 1;
+                    }
+                    assert!(scratch.saturation_columns.len() <= overflow.size() as usize);
+                }
+            }
+            // Hosts without a refilling kernel (AVX2) give no hints.
+            #[cfg(any(target_arch = "aarch64"))]
+            assert!(checked > [100, 8][bin], "bin {bin}: {checked}");
+            let _ = checked;
+        }
+    }
+
+    /// Round 25 (PM-3): the plain-arithmetic i32 full-matrix score pass gives
+    /// the score and subject end of the independent statistics kernel, with
+    /// and without bias, for standard and adjusted matrices, both directions.
+    #[test]
+    fn full_score_endpoint_i32_matches_stat_kernel() {
+        let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x77aa_1357_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let tm = Arc::new(TargetMatrix::new((0..1024).map(|_| (next() % 17) as i8 - 8).collect(), -8, 8));
+        let mut scratch = ScoreScratch::default();
+        for case in 0..200 {
+            let qlen = 1 + next() as usize % 150;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let cbs: Vec<i8> = (0..qlen).map(|_| (next() % 9) as i8 - 4).collect();
+            let seq: Vec<Letter> = if case % 3 == 0 {
+                query.iter().rev().copied().chain((0..next() % 20).map(|_| 1)).collect()
+            } else {
+                (0..1 + next() as usize % 150).map(|_| (next() % 20) as Letter).collect()
+            };
+            let tlen = seq.len() as i32;
+            let mut target = DpTarget::new(
+                seq.clone(),
+                tlen,
+                -(tlen - 1),
+                qlen as i32,
+                0,
+                qlen as i32,
+                CarryOver::default(),
+                Anchor::default(),
+            );
+            if case % 4 == 1 {
+                target = target.with_matrix(tm.clone(), 1);
+            }
+            for reverse in [false, true] {
+                for bias in [None, Some(&cbs[..])] {
+                    let mut p = Params::new(&query, &sm);
+                    p.flags = Flags::FULL_MATRIX;
+                    p.reverse_targets = reverse;
+                    p.composition_bias = bias;
+                    let got = full_score_endpoint_i32(&target, &p, &mut scratch);
+                    let oriented: Vec<Letter> =
+                        if reverse { seq.iter().rev().copied().collect() } else { seq.clone() };
+                    // The pass adds the bias to every lane, adjusted or not.
+                    let want = {
+                        let mut s = stat_full::StatScratch::default();
+                        let go = sm.gap_open() + sm.gap_extend();
+                        match target.matrix.as_deref() {
+                            None => stat_full::stat_full_sw(
+                                &query, &oriented, sm.matrix32(), go, sm.gap_extend(),
+                                bias.unwrap_or(&[]), None, stat_full::StatKind::None, &mut s,
+                            ),
+                            Some(m) => {
+                                let table: [i32; 1024] = std::array::from_fn(|k| {
+                                    i32::from(m.scores[(k % 32) * 32 + k / 32])
+                                });
+                                stat_full::stat_full_sw(
+                                    &query, &oriented, &table, go, sm.gap_extend(),
+                                    bias.unwrap_or(&[]), None, stat_full::StatKind::None, &mut s,
+                                )
+                            }
+                        }
+                    };
+                    assert_eq!(got.score, want.score, "case {case}");
+                    if want.score > 0 {
+                        assert_eq!(got.subject_end, want.max_j + 1, "case {case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Round 25 (PM-2): the saturation column the portable narrow traceback
+    /// kernels report for a promoted full-matrix target is the scalar
+    /// model's.
+    #[test]
+    fn narrow_trace_saturation_column_matches_model() {
+        if !simd_trace_narrow_portable::available() || !portable_narrow_kernel_selected() {
+            return;
+        }
+        let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x0dd5_eed5_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let tm = Arc::new(TargetMatrix::new((0..1024).map(|_| (next() % 17) as i8 - 5).collect(), -5, 11));
+        let mut checked = [0usize; 2];
+        for bin in [0usize, 1] {
+            let qlen = [120, 6400][bin];
+            let query: Vec<Letter> = (0..qlen)
+                .map(|i| if bin == 1 && i % 60 != 0 { 17 } else { (next() % 20) as Letter })
+                .collect();
+            let cbs: Vec<i8> = (0..qlen).map(|_| (next() % 5) as i8 - 2).collect();
+            let count = [64, 2][bin];
+            let targets: Vec<DpTarget> = (0..count)
+                .map(|i| {
+                    let mut seq: Vec<Letter> = if i % 2 == 0 {
+                        let mut s = query.clone();
+                        s.drain(..next() as usize % 30);
+                        s
+                    } else {
+                        (0..1 + next() as usize % 200).map(|_| (next() % 20) as Letter).collect()
+                    };
+                    if seq.is_empty() {
+                        seq.push(3);
+                    }
+                    let tlen = seq.len() as i32;
+                    let t = DpTarget::new(
+                        seq,
+                        tlen,
+                        -(tlen - 1),
+                        qlen as i32,
+                        i as i64,
+                        qlen as i32,
+                        CarryOver::default(),
+                        Anchor::default(),
+                    );
+                    if i % 5 == 4 {
+                        t.with_matrix(tm.clone(), 1)
+                    } else {
+                        t
+                    }
+                })
+                .collect();
+            for reverse in [false, true] {
+                for bias in [None, Some(&cbs[..])] {
+                    let mut p = Params::new(&query, &sm);
+                    p.v = HspValues::TRANSCRIPT;
+                    p.flags = Flags::FULL_MATRIX;
+                    p.swipe_bin = bin as i32;
+                    p.reverse_targets = reverse;
+                    p.composition_bias = bias;
+                    let mut scratch = DispatchScratch::default();
+                    let mut overflow = TargetVec::default();
+                    let _ = dispatch_swipe_with_scratch(&targets, &mut overflow, &p, &mut scratch, None);
+                    for &(id, column) in &scratch.saturation_columns {
+                        let target = targets.iter().find(|t| t.target_idx == id).unwrap();
+                        assert_eq!(
+                            column,
+                            full_matrix_saturation_column(target, &p, bin),
+                            "bin {bin} reverse {reverse} target {id}"
+                        );
+                        checked[bin] += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked[0] > 40 && checked[1] >= 2, "{checked:?}");
+    }
+
     #[test]
     fn precomputed_full_matrix_dispatch_matches_direct_dispatch() {
         let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();

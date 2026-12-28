@@ -30,6 +30,10 @@ type V16 = arch::int16x8_t;
 pub struct NarrowTraceBatch {
     pub results: Vec<SwResult>,
     pub overflow_mask: u32,
+    /// Local tiers: per lane, the 1-based subject column in which a cell
+    /// first reached the lane maximum (0: never). A lane saturates exactly
+    /// there, so this is the column `full_matrix_output_order` needs.
+    pub saturation_columns: [u32; 16],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,7 +328,7 @@ unsafe fn score_i8_core<const SEMI_GLOBAL: bool>(
         // (at most qlen per column, even for FULL_MATRIX bands of
         // qlen + tlen diagonals); see `live_rows`.
         let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
-        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
+        clear_live_boundary(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [0i8; LANES];
         let mut profile = [[0i8; LANES]; 32];
@@ -453,7 +457,7 @@ unsafe fn score_i16_core<const SEMI_GLOBAL: bool>(
         // (at most qlen per column, even for FULL_MATRIX bands of
         // qlen + tlen diagonals); see `live_rows`.
         let (r_lo, r_hi) = live_rows(i0, col, query.len(), band);
-        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
+        clear_live_boundary(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [0i16; LANES];
         let mut profile = [[0i16; LANES]; 32];
@@ -573,12 +577,14 @@ impl<const LANES: usize> LaneTrace<LANES> {
         }
     }
 
-    /// Writable bytes of the cell for band row `r` of `column`, plus the
-    /// spill-over room for one full-width vector store.
+    /// Writable bytes of all cells of `column` (band row `r` at
+    /// `(r - r_lo) * stride`), plus the spill-over room for one full-width
+    /// vector store after the last cell.
     #[inline(always)]
-    fn cell_mut(&mut self, column: usize, r: usize, r_lo: usize) -> &mut [u8] {
-        let at = (self.col_off[column] + r - r_lo) * self.stride;
-        &mut self.data[at..at + LANES]
+    fn column_mut(&mut self, column: usize) -> (&mut [u8], usize) {
+        let begin = self.col_off[column] * self.stride;
+        let end = self.col_off[column + 1] * self.stride + LANES;
+        (&mut self.data[begin..end], self.stride)
     }
 
     /// Flags of 1-based cell (i, j) of `lane`; zero for every cell the
@@ -734,6 +740,8 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
     let mut best_i = [0; LANES];
     let mut best_j = [0; LANES];
     let mut overflow = none;
+    let mut saturation = none;
+    let mut saturation_columns = [0u32; 16];
     let mut profile = [none; 32];
     let all_standard = targets.iter().all(|target| target.matrix.is_none());
 
@@ -742,7 +750,7 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
         // (at most qlen per column, even for FULL_MATRIX bands of
         // qlen + tlen diagonals); see `live_rows`.
         let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
-        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
+        clear_live_boundary(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [0i8; LANES];
         let mut subject_pos = [0; LANES];
@@ -786,11 +794,12 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
         // Lanes that improved their best score in this column; an equal
         // score later in the same column moves the end cell down.
         let mut improved = none;
+        let (trace_column, trace_stride) = trace.column_mut(column);
         for r in r_lo..r_hi {
             let q = i0 + column as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
-                v8_store_bytes(trace.cell_mut(column, r, r_lo), none);
+                v8_store_bytes(&mut trace_column[(r - r_lo) * trace_stride..], none);
                 continue;
             }
             let qpos = q as usize;
@@ -851,8 +860,8 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
                     v8_and(v8_cmpeq(next_h, open), open_h_bit),
                 ),
             );
-            v8_store_bytes(trace.cell_mut(column, r, r_lo), v8_and(flags, mask));
-            overflow = v8_or(overflow, v8_and(v8_cmpeq(score, saturated), mask));
+            v8_store_bytes(&mut trace_column[(r - r_lo) * trace_stride..], v8_and(flags, mask));
+            saturation = v8_or(saturation, v8_and(v8_cmpeq(score, saturated), mask));
             let better = v8_and(
                 v8_or(
                     v8_cmpgt(score, best),
@@ -873,10 +882,18 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
             }
             vertical = v8_select(mask, next_v, zero);
         }
+        if !SEMI_GLOBAL && v8_any(saturation) {
+            let saturated = v8_store(saturation);
+            for lane in 0..lanes {
+                if saturated[lane] != 0 && saturation_columns[lane] == 0 {
+                    saturation_columns[lane] = subject_pos[lane] as u32 + 1;
+                }
+            }
+        }
         std::mem::swap(&mut ph, &mut ch);
         std::mem::swap(&mut pe, &mut ce);
     }
-    let overflow = v8_store(overflow);
+    let overflow = v8_store(v8_or(overflow, saturation));
     for lane in 0..lanes {
         if overflow[lane] != 0 {
             overflow_mask |= 1 << lane;
@@ -901,6 +918,7 @@ unsafe fn trace_i8_core<const SEMI_GLOBAL: bool>(
     NarrowTraceBatch {
         results,
         overflow_mask: overflow_mask | promote,
+        saturation_columns,
     }
 }
 
@@ -949,6 +967,8 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
     let open_v_bit = v16_splat(i16::from(OPEN_V));
     let open_h_bit = v16_splat(i16::from(OPEN_H));
     let saturated = v16_splat(i16::MAX);
+    let row_counter = band < i16::MAX as usize;
+    let one_row = v16_splat(1);
     let mut ph = vec![zero; band];
     let mut ch = vec![zero; band];
     let mut pe = vec![zero; band + 1];
@@ -958,6 +978,8 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
     let mut best_i = [0; LANES];
     let mut best_j = [0; LANES];
     let mut overflow = none;
+    let mut saturation = none;
+    let mut saturation_columns = [0u32; 16];
     let mut profile = [none; 32];
     let all_standard = targets.iter().all(|target| target.matrix.is_none());
 
@@ -966,7 +988,7 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
         // (at most qlen per column, even for FULL_MATRIX bands of
         // qlen + tlen diagonals); see `live_rows`.
         let (r_lo, r_hi) = live_rows(i0, column, query.len(), band);
-        clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
+        clear_live_boundary(&mut ch, &mut ce, r_lo, r_hi, zero, zero);
         let mut vertical = zero;
         let mut live = [0i16; LANES];
         let mut subject_pos = [0; LANES];
@@ -1016,11 +1038,19 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
             }
         }
         let mut improved = none;
+        let (trace_column, trace_stride) = trace.column_mut(column);
+        // Column maximum and its last row (`VectorRowCounter`), merged into
+        // `best` once per column: the same end cell as the per-cell rule
+        // (strictly better, or tied in the column that improved), without
+        // a branch per cell (round 25, PM-4). Row indices must fit a lane.
+        let mut col_best = zero;
+        let mut col_row = none;
+        let mut row_v = v16_splat(r_lo as i16);
         for r in r_lo..r_hi {
             let q = i0 + column as i32 + r as i32;
             if q < 0 || q >= query.len() as i32 {
                 vertical = zero;
-                v16_store_bytes(trace.cell_mut(column, r, r_lo), none);
+                v16_store_bytes(&mut trace_column[(r - r_lo) * trace_stride..], none);
                 continue;
             }
             let qpos = q as usize;
@@ -1078,32 +1108,62 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
                     v16_and(v16_cmpeq(next_h, open), open_h_bit),
                 ),
             );
-            v16_store_bytes(trace.cell_mut(column, r, r_lo), v16_and(flags, mask));
-            overflow = v16_or(overflow, v16_and(v16_cmpeq(score, saturated), mask));
-            let better = v16_and(
-                v16_or(
-                    v16_cmpgt(score, best),
-                    v16_and(v16_cmpeq(score, best), improved),
-                ),
-                mask,
-            );
-            if v16_any(better) {
-                best = v16_select(better, score, best);
-                improved = v16_or(improved, better);
-                let better = v16_store(better);
-                for lane in 0..lanes {
-                    if better[lane] != 0 {
-                        best_i[lane] = qpos + 1;
-                        best_j[lane] = subject_pos[lane] + 1;
+            v16_store_bytes(&mut trace_column[(r - r_lo) * trace_stride..], v16_and(flags, mask));
+            saturation = v16_or(saturation, v16_and(v16_cmpeq(score, saturated), mask));
+            if row_counter {
+                // Cells outside `mask` hold `zero`, which never exceeds `best`.
+                col_best = v16_max(col_best, score);
+                col_row = v16_select(v16_cmpeq(col_best, score), row_v, col_row);
+                row_v = v16_adds(row_v, one_row);
+            } else {
+                let better = v16_and(
+                    v16_or(
+                        v16_cmpgt(score, best),
+                        v16_and(v16_cmpeq(score, best), improved),
+                    ),
+                    mask,
+                );
+                if v16_any(better) {
+                    best = v16_select(better, score, best);
+                    improved = v16_or(improved, better);
+                    let better = v16_store(better);
+                    for lane in 0..lanes {
+                        if better[lane] != 0 {
+                            best_i[lane] = qpos + 1;
+                            best_j[lane] = subject_pos[lane] + 1;
+                        }
                     }
                 }
             }
             vertical = v16_select(mask, next_v, zero);
         }
+        if row_counter {
+            let better = v16_cmpgt(col_best, best);
+            if v16_any(better) {
+                best = v16_select(better, col_best, best);
+                let better = v16_store(better);
+                let rows = v16_store(col_row);
+                for lane in 0..lanes {
+                    if better[lane] != 0 {
+                        let qpos = i0 + column as i32 + i32::from(rows[lane]);
+                        best_i[lane] = qpos as usize + 1;
+                        best_j[lane] = subject_pos[lane] + 1;
+                    }
+                }
+            }
+        }
+        if !SEMI_GLOBAL && v16_any(saturation) {
+            let saturated = v16_store(saturation);
+            for lane in 0..lanes {
+                if saturated[lane] != 0 && saturation_columns[lane] == 0 {
+                    saturation_columns[lane] = subject_pos[lane] as u32 + 1;
+                }
+            }
+        }
         std::mem::swap(&mut ph, &mut ch);
         std::mem::swap(&mut pe, &mut ce);
     }
-    let overflow = v16_store(overflow);
+    let overflow = v16_store(v16_or(overflow, saturation));
     for lane in 0..lanes {
         if overflow[lane] != 0 {
             overflow_mask |= 1 << lane;
@@ -1128,6 +1188,7 @@ unsafe fn trace_i16_core<const SEMI_GLOBAL: bool>(
     NarrowTraceBatch {
         results,
         overflow_mask: overflow_mask | promote,
+        saturation_columns,
     }
 }
 
@@ -1146,6 +1207,39 @@ pub(crate) fn live_rows(i0: i32, col: usize, query_len: usize, band: usize) -> (
     let lo = (-base).clamp(0, band as i64);
     let hi = (query_len as i64 - base).clamp(lo, band as i64);
     (lo as usize, hi as usize)
+}
+
+/// Clear what `clear_rows` clears that the next column can read, for a
+/// column that writes every H/E row of `[lo, hi)` with `[lo, hi) =
+/// live_rows(..)`: the next column's live rows lie in `[lo - 1, hi)`, so it
+/// reads H rows `[lo - 1, hi)` and E rows `[lo, hi]`; outside the written
+/// range those are H row `lo - 1` and E row `hi`. The boundary cells `lo - 1`
+/// and `hi` of both columns are cleared, as `clear_rows` leaves them; the
+/// rows in between are overwritten anyway (round 25, PM-4: the full fill was
+/// a sixth of recluster's time).
+#[inline(always)]
+pub(crate) fn clear_live_boundary<T: Copy>(
+    h: &mut [T],
+    e: &mut [T],
+    lo: usize,
+    hi: usize,
+    hz: T,
+    ez: T,
+) {
+    if lo > 0 {
+        if let Some(x) = h.get_mut(lo - 1) {
+            *x = hz;
+        }
+        if let Some(x) = e.get_mut(lo - 1) {
+            *x = ez;
+        }
+    }
+    if let Some(x) = h.get_mut(hi) {
+        *x = hz;
+    }
+    if let Some(x) = e.get_mut(hi) {
+        *x = ez;
+    }
 }
 
 /// Equivalent of clearing the whole H/E columns before computing rows
@@ -1589,7 +1683,7 @@ impl SemiGlobalI32<'_, '_> {
     ) {
         let qlen = self.query.len() as i32;
         let (r_lo, r_hi) = live_rows(self.i0, column, self.query.len(), self.band);
-        clear_rows(ch, ce, r_lo, r_hi, 0, 0);
+        clear_live_boundary(ch, ce, r_lo, r_hi, 0, 0);
         let pos = self.subject_start + column as i32;
         if pos < 0 || pos >= self.target.subject.len() as i32 {
             // Dead lane: every cell is held at zero and stores no flags.

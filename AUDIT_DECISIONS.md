@@ -3916,3 +3916,111 @@ Findings: `findings24/emulation-sweep.md` (ES-1..ES-5), `round23-review.md`
   (mm3) and `shared` now fail with the manifest errors (the matching job
   completes); `joinfail` recovers to the single-process output; `killrec`
   at 1/2/3 s is identical.
+
+### Round 25 performance
+Findings `findings25/perf-memory.md` (PM-1..PM-5). Output is byte-identical to
+the HEAD build (`work/fix39/diamond.ref`) on 59 cases at `-p 1` and 63 at
+`-p 2` (`work/fix39/cases.txt`, `cases2.txt`; blastp at every sensitivity,
+all fields, `--ext full/global`, `--swipe`, long and medium-long proteins
+(`work/fix39/gen/med.faa`: 60 families of 0.8-3.5 kaa with substitutions,
+indels and low-complexity runs), CBS 0-4, other matrices and gap penalties,
+`-f 0/100/101`, blastx default/sensitive/`-F 15`/`--long-reads`/
+`--range-culling`, cluster, deepclust, linclust, recluster, realign); the
+only difference is the SAM `@PG CL:` line, which echoes the output path.
+- **PM-1 (fixed): banded statistics without a traceback matrix.** Bins
+  `SCORE_BINS..BINS` of a banded local extension (DP above `max_swipe_dp`,
+  values within COORDS/IDENT/LENGTH/MISMATCHES/GAP_OPENINGS) now run
+  `stat_full::stat_banded_sw`, the banded counterpart of `stat_full_sw`
+  (upstream `banded_swipe.h` with `Matrix<Cell>` and `ForwardCell`/
+  `BackwardCell`): a diagonal-indexed band of score and gap cells, O(band)
+  memory. Round 0 carries identities/length, the reversed round 1
+  mismatches/gap openings, as the full-matrix path (R4-2); the HSPs are the
+  endpoint HSPs of that path (`endpoint_hsp` + statistics). It computes the
+  cells, boundary values and best-cell rule of the banded traceback
+  recurrence it replaces. The 32-bit tier always takes it; the narrow tiers
+  take it where the portable SSE4.1/NEON traceback kernel would run, with
+  that kernel's promotion rules (`banded_stat_target`: gap limits, byte bias
+  overflow inside the band, saturation at 255/65535). On AVX2 hosts the
+  narrow tiers keep the AVX2 traceback port (its promotion rules are not
+  modelled), so there the trace matrix remains for bins 3/4 only. The
+  score-only scalar endpoint kernel (`banded_sw_cbs_endpoint`, the i32
+  fallback of the score pass) uses the same kernel without statistics.
+- **PM-2 (fixed): no scalar re-run for the full-matrix output order.** The
+  byte/word refilling kernel (`full_many_with`) ends a saturated lane at its
+  saturation column and reports it as the lane's end; the portable narrow
+  traceback kernels now record it per lane (one vector test per column).
+  `full_matrix_output_order` takes these columns and runs
+  `full_matrix_saturation_column` only for the other promoted targets. A
+  column is used only where it is the model's: local, unscaled lanes whose
+  byte/word tables equal the 32-bit table (no score outside `i8`); for the
+  traceback kernels also not for adjusted-matrix lanes with a query bias
+  (those kernels add no bias to adjusted lanes, the model does; see the
+  residual below).
+- **PM-3 (fixed in part).** `full_score_endpoint_i32` uses plain (wrapping)
+  arithmetic where every value is provably far inside `i32` (gap penalties
+  below 2^20, `(qlen + 1) * (max |score| + 128) < 2^29`), else the
+  saturating recurrence, and has a no-bias instantiation. The statistics
+  lane kernel runs one or two subjects through all four lanes as query row
+  blocks (`wave_impl`, a wavefront: lane k computes block k of column t - k;
+  the bottom cell and vertical gap pass to the next block by a lane shift);
+  the column maxima are merged block by block with the `VectorRowCounter`
+  tie rule. SoA rows and the fused score/statistics pass were not done.
+- **PM-4 (fixed in part).** The narrow traceback/score kernels clear only
+  the boundary cells `lo - 1` and `hi` of the H/E columns
+  (`clear_live_boundary`; the rows in between are always written).
+  `trace_i16_core` tracks the column maximum and its last row in vectors
+  and merges into the best cell once per column (same end cell as the
+  per-cell rule), and writes the trace through a per-column slice. The byte
+  core keeps the per-cell rule (a row index does not fit an `i8` lane).
+- **PM-5 (not done):** deepclust/cluster single-thread stage 1/2 and joins
+  are unchanged (deferred; no correctness impact).
+- **Residual, not changed: full-matrix traceback order of adjusted lanes
+  with a query bias.** `full_matrix_saturation_column` adds the query bias
+  to adjusted-matrix targets, the narrow traceback kernels do not, so for
+  such a promoted target the replayed completion order can differ from the
+  kernels' (e.g. saturation at column 42 in the model, 46 in the kernel, in
+  `narrow_trace_saturation_column_matches_model` before it excluded those
+  lanes). Output order only; kept as before.
+- Tests: `stat_full::band_tests::banded_kernel_matches_2d_reference_and_full_kernel`
+  (diagonal kernel vs a 2-D reference and, for covering bands, vs
+  `stat_full_sw`; all kinds, bias, target matrices, masked letters, bands
+  outside the matrix), `stat_full::wave_tests::wavefront_kernel_matches_scalar_kernel`,
+  `swipe::tests::banded_stat_kernel_matches_banded_traceback_scores_and_ends`,
+  `banded_endpoint_matches_row_offset_reference`,
+  `banded_stat_target_matches_narrow_traceback_tiers` (promotion and end
+  cells vs `trace_batch_i8/i16` on mixed batches with saturation, bias
+  overflow and gap overflow), `refilling_kernel_saturation_column_matches_model`,
+  `narrow_trace_saturation_column_matches_model`,
+  `full_score_endpoint_i32_matches_stat_kernel`.
+- Measurements (user+sys CPU / max RSS, `-p 1` unless noted; before = HEAD
+  dca76a7 build, upstream = the 2.1.24 C++ build; outputs identical in all
+  three; load average about 4, so CPU varies by about 5-10 %;
+  `work/fix39/final.txt`, `diff_p1.txt`, `diff_p2.txt`, `diff2_p1.txt`):
+
+  | case | before | after | upstream |
+  |---|---|---|---|
+  | ind2 (PM-1 repro) `-f 6 qseqid sseqid pident` | 19.5 s / 293 MB | 13.4 s / 20 MB | 10.7 s / 20 MB |
+  | ind2 default | 23.3 s / 294 MB | 14.6 s / 18 MB | 12.4 s / 19 MB |
+  | ind2 default `-p 2` | 22.0 s / 297 MB | 14.3 s / 23 MB | 26.5 s / 25 MB |
+  | ind `--very-sensitive` | 2.68 s / 92 MB | 1.83 s / 20 MB | 1.80 s / 27 MB |
+  | long_q default | 0.76 s / 34 MB | 0.67 s / 20 MB | 0.63 s / 20 MB |
+  | long_q `--very-sensitive` | 1.59 s / 56 MB | 1.46 s / 25 MB | 1.20 s / 32 MB |
+  | long_q `--very-sensitive -p 2` | 1.61 s / 65 MB | 1.51 s / 26 MB | 1.85 s / 33 MB |
+  | long_q `--ext full` | 51.8 s / 25 MB | 32.7 s / 25 MB | 56.6 s / 22 MB |
+  | data4/long `--swipe`, score fields | 13.5 s / 15 MB | 10.4 s / 15 MB | 10.3 s / 12 MB |
+  | data4/long `--swipe` default | 24.9 s / 19 MB | 19.3 s / 18 MB | 32.5 s / 19 MB |
+  | data4/long `--ext full`, score fields | 17.4 s / 15 MB | 14.5 s / 15 MB | 14.7 s / 21 MB |
+  | data4/long `--ext full` default | 30.6 s / 17 MB | 13.5 s / 16 MB | 25.8 s / 13 MB |
+  | recluster fam2 | 1.11 s / 21 MB | 0.91 s / 21 MB | 0.58 s / 22 MB |
+  | med families `--very-sensitive` | 5.9 s / 42 MB | 5.7 s / 31 MB | - |
+  | med families `-k 1 --max-hsps 3` | 5.9 s / 30 MB | 3.7 s / 30 MB | - |
+
+  Short-protein blastp/blastx, cluster, deepclust and linclust are unchanged
+  (within noise).
+
+### Round 25 verification (performance)
+- `cargo test --release -j 4 --no-fail-fast`: 2182 passed, 0 failed.
+  `cargo build --all-targets --all-features -j 4` and `cargo check --target
+  x86_64-apple-darwin --all-targets -j 2` succeed with no new warnings.
+- Byte diffs against the HEAD build as listed above: identical apart from
+  the SAM `@PG` line (and the `-f 100` DAA files are identical).
