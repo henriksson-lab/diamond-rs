@@ -3308,3 +3308,67 @@ Findings in `findings21/option-fuzz2.md` (OF2-1..OF2-4) and
   `db2.faa` (OF2-2, row order only, sorted equal) differ.
 - Tests: `tests/native_round21_cli.rs` (one per finding) with fixtures in
   `tests/data/round21`.
+
+## Round 22 (2026-12-28)
+
+Findings in `findings22/cluster-fuzz.md` (CF-1..CF-3) and
+`findings22/blastx-fuzz.md` (BXF-1). Scripts in `work/fix32`
+(`buildinst*.sh` and `buildmask.sh`, instrumented upstream objects relinked
+against the upstream build; `broad.sh` and `fzre.py` for verification).
+
+### Round 22
+- **CF-1 (High): `--lin-stage1` extended the other copy of a repeated seed.**
+  Root cause: the `--faster` sketch (`SketchIterator`, sketch size 21)
+  sorts kmers by hash with `std::sort`. Equal kmers have equal hashes, so
+  their order is libc++'s tie order, and `stage1_query_lin` extends only
+  `q[0]` of a seed bucket. An instrumented upstream showed the bucket as
+  `[pos 96, pos 31]` (enumeration order 352, 287). The port replayed
+  libstdc++'s introsort there and got `[31, 96]`, so it reported the
+  first copy (107 bits, q10-70) where upstream reports the second (86.3,
+  q88-135). That changed `cluster/linclust --linclust-banded-ext`
+  membership. Fix: `cpp_sort_sketch_kmers` now uses
+  `util::algo::libcxx_sort`, which is the round-10 policy ("libc++ tie order
+  is replayed": the reference binaries on arm64 and x86 are both libc++).
+  The bottom-N fast path now applies only when the retained kmers have
+  distinct hashes. Otherwise the exact full sort decides, because retained
+  ties are ordered too, not only ties at the cutoff. Not an upstream bug:
+  the order of equivalent elements is unspecified.
+  Pinned by `lin_stage1_sketch_tie_order_picks_upstream_repeat_copy`
+  (blastp and cluster at `-p 1/2`) and the libc++ permutation unit tests in
+  `basic::seed_iterator`, whose expected values were printed by Apple
+  clang/libc++.
+  Remaining libstdc++ replays (`source_sort`: global ranking
+  `SeedHit::cmp`/`Hit::cmp_oid_score`, MCL source order) were not part of
+  this finding and are unchanged.
+- **CF-2 (Medium): clustering `--masking seg` keeps its hard mask in the
+  port.** The cause is verified upstream-side, but it is not the suspected
+  OF-3 read: SEG sees clean letters. The soft-mask table built by the
+  query histogram before "Masking reference" restores pre-SEG letters into
+  tantan spans of the shared self-search block. The port keeps the SEG mask,
+  as both programs do outside self-searches. This is a deliberate
+  divergence, documented in UPSTREAM_BUGS.md (round 22) and pinned by
+  `cluster_masking_seg_keeps_hard_mask_in_self_search`.
+- **CF-3 / BXF-1 (documentation): OF-3 corrected.** The flagged letters
+  that SEG reads come from `Search::mask_seeds` (the low-complexity seed
+  cut) of the previous index chunk or shape. SEG reruns on every enumeration
+  while the block's soft-mask table is blank, so motif masking is not
+  needed. Verified: `--sensitive --motif-masking 0` blastp and cluster
+  (SIGBUS 3/3 arm64, SIGSEGV x86), blastx `--mid-sensitive --motif-masking
+  0` (SIGBUS 8/8), and the hang variant (rc 124 in 3/8 runs). An
+  instrumented upstream counts flagged letters at SEG entry from index
+  chunk 2 on, at every sensitivity. The port is unaffected. No code change.
+
+### Verification
+- `broad.sh`: 2460 runs (80 cluster-fuzz sets x blastp
+  faster/fast/default/`--lin-stage1` x2/`--linsearch`/`--lin-combo`/
+  `--sketch-size 20`, cluster default/`faster_lin`/`faster_lin
+  --linclust-banded-ext`/`faster_lin fast`, linclust with and without
+  banded ext, deepclust, plus blastx default/faster/sensitive on 10 fuzz
+  queries; `-p 1` and `-p 2`). The new binary was compared with the round-21
+  binary. 44 runs differ (28 `--lin-stage1`, 6 `--sketch-size 20`, 4
+  `--faster`, 6 `faster_lin --linclust-banded-ext`), and all 44 are
+  byte-identical to upstream arm64.
+- `fzre.py`: all 653 cluster-fuzz cases (runs 1-3) where both programs
+  exit 0. Only `run2/c0366` (CF-1) changed, and it now equals upstream. The
+  31 cases that still differ are the triaged classes (ARM-ONLY OF2-4,
+  PAM250, reassign, CF-2).

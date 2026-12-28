@@ -157,23 +157,28 @@ impl PartialOrd for SketchKmer {
     }
 }
 
-// libstdc++ `std::sort` as used by C++ SketchIterator. Its comparator observes
-// only `hash`, so the unstable permutation of equal-hash occurrences is part
-// of the selected bottom-N sketch whenever a repeated seed straddles the
-// cutoff. Rust's stable `slice::sort` kept the earliest positions instead.
+// `std::sort` as used by C++ SketchIterator (basic/seed_iterator.h). Its
+// comparator observes only `hash`, so the unstable permutation of equal-hash
+// occurrences decides both which occurrences of a repeated seed survive the
+// bottom-N cut and the order in which they are enumerated. That order reaches
+// the output: `--lin-stage1` keeps only the first query location of a seed
+// bucket (`stage1_query_lin`), so the tie order picks the repeat copy that is
+// extended (CF-1). The reference binaries use LLVM libc++ (arm64 and x86_64
+// macOS), whose introsort is replayed here; for two equal kmers libc++ keeps
+// the later position first.
 fn cpp_sort_sketch_kmers(v: &mut [SketchKmer]) {
-    crate::util::algo::source_sort::sort_by(v, |a, b| a.hash.cmp(&b.hash));
+    crate::util::algo::libcxx_sort::sort_by(v, |a, b| a.hash < b.hash);
 }
 
-/// Retain the same bottom-hash sketch as C++ `std::sort` followed by resize.
+/// Retain the same bottom-hash sketch, in the same order, as C++ `std::sort`
+/// followed by resize.
 ///
-/// Most sequence sketches have a unique hash at the cutoff. In that case the
-/// selected set is completely determined by the cutoff hash, so avoid sorting
-/// hundreds of 24-byte records only to discard all but (normally) 21 of them.
-/// If an equal-hash group straddles the cutoff, the particular occurrences
-/// retained depend on libstdc++'s unstable permutation; use the exact sort
-/// above for that case. The retained fast-path records are sorted with the
-/// same routine so iterator order remains hash ordered.
+/// Most sequence sketches have no repeated hash among the retained kmers. In
+/// that case the selected set is determined by the cutoff hash and the order
+/// by the hashes alone, so avoid sorting hundreds of 24-byte records only to
+/// discard all but (normally) 21 of them. Whenever equal hashes are involved
+/// (straddling the cutoff or both retained), the permutation depends on how
+/// libc++ moves ties through the whole input, so the exact full sort is used.
 fn select_cpp_bottom_kmers(v: &mut Vec<SketchKmer>, n: usize) {
     if n == 0 {
         v.clear();
@@ -188,30 +193,16 @@ fn select_cpp_bottom_kmers(v: &mut Vec<SketchKmer>, n: usize) {
     hashes.extend(v.iter().map(|kmer| kmer.hash));
     let (_, cutoff, _) = hashes.select_nth_unstable(n - 1);
     let cutoff = *cutoff;
-    let mut below = 0usize;
-    let mut equal = 0usize;
-    for kmer in v.iter() {
-        if kmer.hash < cutoff {
-            below += 1;
-        } else if kmer.hash == cutoff {
-            equal += 1;
+    let mut kept: Vec<SketchKmer> = v.iter().copied().filter(|kmer| kmer.hash <= cutoff).collect();
+    if kept.len() == n {
+        kept.sort_unstable_by_key(|kmer| kmer.hash);
+        if kept.windows(2).all(|w| w[0].hash != w[1].hash) {
+            *v = kept;
+            return;
         }
     }
-
-    if below < n && n < below + equal {
-        cpp_sort_sketch_kmers(v);
-        v.truncate(n);
-        return;
-    }
-
-    v.retain(|kmer| kmer.hash <= cutoff);
-    debug_assert_eq!(v.len(), n);
     cpp_sort_sketch_kmers(v);
-}
-
-#[cfg(test)]
-fn cpp_sort_sketch_kmers_with_depth(v: &mut [SketchKmer], depth: usize) {
-    crate::util::algo::source_sort::sort_by_with_depth(v, depth, |a, b| a.hash.cmp(&b.hash));
+    v.truncate(n);
 }
 
 pub struct SketchIterator {
@@ -432,7 +423,9 @@ mod tests {
     }
 
     #[test]
-    fn sketch_equal_hash_order_matches_libstdcxx_std_sort() {
+    fn sketch_equal_hash_order_matches_libcxx_std_sort() {
+        // Expected permutations printed by Apple clang/libc++ `std::sort` on the
+        // same records (comparator on `hash` only).
         let mut kmers = (0..32)
             .map(|pos| SketchKmer {
                 seed: 1,
@@ -443,30 +436,43 @@ mod tests {
         cpp_sort_sketch_kmers(&mut kmers);
         assert_eq!(
             kmers.iter().map(|k| k.pos).collect::<Vec<_>>(),
+            (0..32).collect::<Vec<_>>()
+        );
+        let mut kmers = (0..64)
+            .map(|pos| SketchKmer {
+                seed: pos as u64,
+                hash: (pos as u64 * 37) % 23,
+                pos,
+            })
+            .collect::<Vec<_>>();
+        cpp_sort_sketch_kmers(&mut kmers);
+        assert_eq!(
+            kmers.iter().map(|k| k.pos).collect::<Vec<_>>(),
             vec![
-                16, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 0, 15, 14, 13, 12,
-                11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+                23, 46, 0, 5, 51, 28, 56, 10, 33, 61, 38, 15, 43, 20, 2, 48, 25, 53, 7, 30, 58, 12,
+                35, 63, 40, 17, 22, 45, 27, 4, 50, 55, 9, 32, 60, 37, 14, 19, 42, 24, 1, 47, 52,
+                29, 6, 57, 34, 11, 39, 16, 62, 21, 44, 49, 3, 26, 31, 8, 54, 13, 36, 59, 18, 41,
             ]
         );
     }
 
     #[test]
-    fn sketch_depth_limit_matches_libstdcxx_partial_sort() {
-        let mut kmers = (0..32)
+    fn bottom_sketch_retained_tie_uses_exact_cpp_permutation() {
+        // Two equal-hash kmers both below the cutoff: the fast path must not
+        // decide their order (CF-1).
+        let input = (0..64)
             .map(|pos| SketchKmer {
-                seed: 1,
-                hash: 7,
+                seed: pos as u64,
+                hash: if pos == 5 || pos == 40 { 1 } else { 100 + pos as u64 },
                 pos,
             })
             .collect::<Vec<_>>();
-        cpp_sort_sketch_kmers_with_depth(&mut kmers, 0);
-        assert_eq!(
-            kmers.iter().map(|k| k.pos).collect::<Vec<_>>(),
-            vec![
-                18, 22, 10, 16, 26, 8, 20, 4, 24, 12, 31, 28, 7, 17, 3, 19, 9, 21, 1, 23, 11, 25,
-                5, 27, 13, 15, 29, 0, 2, 6, 14, 30,
-            ]
-        );
+        let mut expected = input.clone();
+        cpp_sort_sketch_kmers(&mut expected);
+        expected.truncate(21);
+        let mut actual = input;
+        select_cpp_bottom_kmers(&mut actual, 21);
+        assert_eq!(actual, expected);
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Pinned GNU libstdc++ `std::sort` comparison and tie movement.
 //!
-//! Extracted from the verified SketchIterator translation. C++ does not
-//! standardize comparator-equivalent order. We use the pinned GNU reference
-//! algorithm on every Rust target, including Apple; this does not claim the
-//! permutation of an independently built Apple libc++ Source executable.
+//! Originally extracted for the SketchIterator translation, which now replays
+//! libc++ instead (`libcxx_sort`, round 22 CF-1: the reference binaries use
+//! libc++ and the sketch tie order reaches `--lin-stage1` output). C++ does
+//! not standardize comparator-equivalent order; the remaining callers keep
+//! the pinned GNU algorithm on every Rust target, which does not claim the
+//! permutation of an Apple libc++ upstream executable.
 
 use std::cmp::Ordering;
 
