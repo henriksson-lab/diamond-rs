@@ -61,7 +61,7 @@ impl DenseMatrix {
         assert_eq!(self.n, rhs.n);
         let lhs = DMatrix::from_column_slice(self.n, self.n, &self.values);
         let rhs = DMatrix::from_column_slice(rhs.n, rhs.n, &rhs.values);
-        let product = eigen_complex::source_real_product(&lhs, &rhs);
+        let product = eigen_complex::real_product(&lhs, &rhs);
         Self {
             n: self.n,
             values: product.as_slice().to_vec(),
@@ -407,14 +407,14 @@ impl Mcl {
         let (values, vectors) = source_eigen::eigen(&matrix);
         let mut diagonal = DMatrix::zeros(input.n, input.n);
         for i in 0..input.n {
-            diagonal[(i, i)] = eigen_complex::source_complex_pow(values[i], r).re;
+            diagonal[(i, i)] = eigen_complex::complex_pow(values[i], r).re;
         }
-        let determinant = eigen_complex::source_complex_determinant(&vectors);
+        let determinant = eigen_complex::complex_determinant(&vectors);
         let threshold = 0.5f64 * determinant.re.hypot(determinant.im) as f64;
         if threshold > f32::EPSILON as f64 {
-            let inverse = eigen_complex::source_complex_inverse(&vectors);
-            let left = eigen_complex::source_complex_real_product(&vectors, &diagonal);
-            let powered = eigen_complex::source_complex_product(&left, &inverse);
+            let inverse = eigen_complex::complex_inverse(&vectors);
+            let left = eigen_complex::complex_real_product(&vectors, &diagonal);
+            let powered = eigen_complex::complex_product(&left, &inverse);
             for i in 0..input.n * input.n {
                 output.values[i] = powered.as_slice()[i].re;
             }

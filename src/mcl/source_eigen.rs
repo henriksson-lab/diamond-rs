@@ -6,7 +6,6 @@
 //
 // Preserve the real Hessenberg/Francis-Schur path used by Source EigenSolver,
 // rather than substituting a complex Schur decomposition with different roots.
-use super::eigen_complex::{source_complex_div, source_complex_packet_div};
 use nalgebra::{Complex, DMatrix};
 
 type Mat = DMatrix<f32>;
@@ -286,10 +285,7 @@ pub(super) fn eigen(a: &Mat) -> (Vec<C>, DMatrix<C>) {
                     t[(k - 1, k - 1)] = q / t[(k, k - 1)];
                     t[(k - 1, k)] = -(t[(k, k)] - p) / t[(k, k - 1)];
                 } else {
-                    let z = source_complex_div(
-                        C::new(0., -t[(k - 1, k)]),
-                        C::new(t[(k - 1, k - 1)] - p, q),
-                    );
+                    let z = C::new(0., -t[(k - 1, k)]) / C::new(t[(k - 1, k - 1)] - p, q);
                     t[(k - 1, k - 1)] = z.re;
                     t[(k - 1, k)] = z.im;
                 }
@@ -309,7 +305,7 @@ pub(super) fn eigen(a: &Mat) -> (Vec<C>, DMatrix<C>) {
                     } else {
                         l = i;
                         if vals[i].im == 0. {
-                            let z = source_complex_div(C::new(-ra, -sa), C::new(w, q));
+                            let z = C::new(-ra, -sa) / C::new(w, q);
                             t[(i, k - 1)] = z.re;
                             t[(i, k)] = z.im;
                         } else {
@@ -323,23 +319,19 @@ pub(super) fn eigen(a: &Mat) -> (Vec<C>, DMatrix<C>) {
                                 vr = (f32::EPSILON * norm)
                                     * (w.abs() + q.abs() + x.abs() + y.abs() + lastw.abs());
                             }
-                            let z = source_complex_div(
-                                C::new(
-                                    x * lastra - lastw * ra + q * sa,
-                                    x * lastsa - lastw * sa - q * ra,
-                                ),
-                                C::new(vr, vi),
-                            );
+                            let z = C::new(
+                                x * lastra - lastw * ra + q * sa,
+                                x * lastsa - lastw * sa - q * ra,
+                            ) / C::new(vr, vi);
                             t[(i, k - 1)] = z.re;
                             t[(i, k)] = z.im;
                             if x.abs() > lastw.abs() + q.abs() {
                                 t[(i + 1, k - 1)] = (-ra - w * t[(i, k - 1)] + q * t[(i, k)]) / x;
                                 t[(i + 1, k)] = (-sa - w * t[(i, k)] - q * t[(i, k - 1)]) / x;
                             } else {
-                                let z = source_complex_div(
-                                    C::new(-lastra - y * t[(i, k - 1)], -lastsa - y * t[(i, k)]),
-                                    C::new(lastw, q),
-                                );
+                                let z =
+                                    C::new(-lastra - y * t[(i, k - 1)], -lastsa - y * t[(i, k)])
+                                        / C::new(lastw, q);
                                 t[(i + 1, k - 1)] = z.re;
                                 t[(i + 1, k)] = z.im;
                             }
@@ -386,26 +378,13 @@ pub(super) fn eigen(a: &Mat) -> (Vec<C>, DMatrix<C>) {
     }
     (vals, vectors)
 }
+/// Scale an eigenvector column to unit Euclidean norm.
 fn normalize(v: &mut DMatrix<C>, col: usize) {
-    // complex abs2 has no packet implementation in Eigen3.3.8; sum scalar.
-    let n = v.nrows();
-    let mut sum = 0.;
-    for i in 0..n {
-        let z = v[(i, col)];
-        sum += z.re * z.re + z.im * z.im;
-    }
+    let sum: f32 = v.column(col).iter().map(|z| z.re * z.re + z.im * z.im).sum();
     if sum > 0. {
-        let norm = C::new(sum.sqrt(), 0.);
-        let start = ((2 - (col * n) % 2) % 2).min(n);
-        let end = start + (n - start) / 2 * 2;
-        for i in 0..start {
-            v[(i, col)] = source_complex_div(v[(i, col)], norm);
-        }
-        for i in start..end {
-            v[(i, col)] = source_complex_packet_div(v[(i, col)], norm);
-        }
-        for i in end..n {
-            v[(i, col)] = source_complex_div(v[(i, col)], norm);
+        let norm = sum.sqrt();
+        for z in v.column_mut(col).iter_mut() {
+            *z /= norm;
         }
     }
 }

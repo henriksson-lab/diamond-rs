@@ -3509,13 +3509,63 @@ libc++/libstdc++ sort, heap or hashtable behavior any more.
   `KmerHasher` identity hash in `masking/motifs.rs` (membership only, never
   iterated). The masking `Mt19937_64` (the engine is specified) and its
   `x / 2^64` uniform draw (the straightforward formula). Hardware
-  concurrency in `util/system`. The Eigen packet arithmetic in `mcl/`.
-  *Open for the owner:* `mcl/eigen_complex.rs` still models GCC's
-  `__divsc3` complex division, libstdc++'s `complex<float>` pow overload
-  and glibc's `clogf` reduction. These are numeric library behavior, not
-  tie order. They are deterministic in the port, and the reference binary
-  has no MCL to compare against. Replacing them would change MCL numerics,
-  so they were not touched.
+  concurrency in `util/system`. The Eigen packet arithmetic in
+  `mcl/eigen_hessenberg.rs` (eigensolver reductions; out of scope of the
+  pass below).
+- **MCL dense numerics (`mcl/eigen_complex.rs`, `mcl/source_eigen.rs`).**
+  This was left open above and is now done. The module modelled GCC's
+  `__divsc3` complex division (f64 intermediates), libstdc++'s
+  `complex<float>` pow overload, glibc's `clogf` reduction, Eigen's SSE
+  complex packet quotient, the packet/scalar split of Eigen's GEBP
+  products (by row parity and memory alignment), and Eigen's
+  cache-blocked depth split, with the L1 size read through CPUID. That
+  last one made the results depend on the host CPU. It is now about 145
+  lines of plain f32 code (plus unit tests). Products are sequential left-to-right sums over k, with
+  no blocking. nalgebra's `*` is not used, because its f32 GEMM picks SIMD
+  kernels at run time. Complex `/` is num-complex's textbook quotient.
+  `complex_pow` is the polar form `|z|^r e^(i r arg z)` (`hypot`, `atan2`,
+  `powf`, `cos`, `sin`). Eigenvector normalisation divides by the real
+  norm. The LU is unblocked with partial pivoting, choosing the first row
+  of largest modulus. The determinant is the product of the pivots, and
+  the inverse comes from forward and back substitution. DIAMOND's own
+  algorithm is unchanged. That covers `get_exp` (integer power by repeated
+  product; fractional power as `V * real(D^r) * V^-1` behind the
+  `0.5*|det V| > eps` gate), inflation, sparse expansion and the real
+  Schur eigensolver. *Effect:* the dense expansion now differs from the
+  GCC/glibc-captured fixture (`tests/data/mcl_numeric`) in the last bits.
+  13 of 54 cases have differing cells: 455 cells in total, at most
+  1.8e-6 relative, most of them in the 17x17 fractional case. Builder,
+  gamma, sparse and Markov fixture cases are unchanged. In real runs, a
+  value near the `f32::EPSILON` convergence or attractor thresholds, or a
+  near-tie, can therefore change iteration counts or clusters relative to
+  a GCC-built upstream. No upstream MCL binary is available to compare
+  against (the reference build has no WITH_MCL). Note that the CLI parses
+  `--mcl-expansion` as an integer, so the eigen and complex path is
+  reachable only through the library API. CLI runs use only the real
+  product. `tests/native_mcl_numeric.rs` still checks those stages bit for
+  bit, compares the dense exp/markov stages against the fixture with a
+  `1e-5*(1+|x|)` bound, and adds `dense_expansion_is_deterministic`. Unit
+  tests in `eigen_complex.rs` check pow against the polar formula, LU
+  inverse (`M*M^-1 = I`) and cofactor determinant, singular
+  determinants, and products against explicit sequential sums.
+  *Verification (`work/fix35`, `cmp.sh`, `canon.py`):* `cluster
+  --cluster-algo mcl` on 12 cluster-fuzz sets and 5 `tests/data`
+  references. Configs: default, `--mcl-sparsity-switch 1` (dense) with
+  expansion 2/3/4 and inflation 1.2/1.5/2/3, and `--mcl-sparsity-switch 0`
+  (sparse). Each ran at `-p 1/2`, 238 runs, with mcl binaries built before
+  and after the change. All `-p 1` outputs are byte-identical. All 238
+  have identical partitions and node labels. 33 `-p 2` outputs differ in
+  cluster numbering only. That is pre-existing scheduling nondeterminism
+  (workers take strided cluster-ID lanes): two runs of the *before*
+  binary differ in 44 of the 119 `-p 2` outputs, including sparse-only
+  runs. `cargo test --release --features mcl --no-fail-fast` passes except
+  `native_round16_cli::empty_sequence_records_keep_numbering`. That test
+  also fails with the before binary: under `extra`, which `mcl` implies,
+  getseq takes `run_extra_os`, which drops the first 4 residues of `b`.
+  This is unrelated to MCL and is not addressed here. `cargo test
+  --release --no-fail-fast`, `cargo build --all-targets --all-features`
+  and `cargo check --target x86_64-apple-darwin --all-targets --features
+  mcl` pass.
 
 #### Verification
 - `cargo test --release --no-fail-fast`, `cargo build --all-targets

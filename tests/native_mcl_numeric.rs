@@ -1,7 +1,11 @@
 //! Frozen GNU11/Linux x86_64 Eigen vectors; no C++ runtime dependency.
+//! Builders, gamma and all sparse stages are compared bit for bit. Dense
+//! expansion (matrix products, eigenvectors, complex LU and power) is plain
+//! sequential f32 arithmetic in the port, not Eigen's packet order or GCC's
+//! complex division, so those stages are compared with a tolerance
+//! (AUDIT_DECISIONS.md, "Round 23 policy: no C++ library emulation").
 //! Three libm/NaN-sensitive cases additionally have independent mathematical
-//! checks. Their captured bits are asserted on the captured target profile;
-//! the other 51 cases retain exact comparisons on every target.
+//! checks.
 use diamond::mcl::mcl::{DenseMatrix, Mcl, SparseMatrix, Triplet};
 
 #[test]
@@ -123,8 +127,15 @@ fn source_mcl_numerical_stages() {
                         target_env = "gnu",
                         target_arch = "x86_64"
                     ));
+                    let dense_expansion =
+                        mode == "dense" && matches!(op, "exp" | "exp-retain" | "markov");
                     for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
-                        if got != want && (captured_profile || !portable_case) {
+                        let differs = if dense_expansion {
+                            !close_to_source(got, want)
+                        } else {
+                            got != want
+                        };
+                        if differs && (captured_profile || !portable_case) {
                             mismatches.push(format!(
                                 "{name} row={} col={}: {got:08x} != Source {want:08x}",
                                 i % n,
@@ -147,10 +158,52 @@ fn source_mcl_numerical_stages() {
     }
     assert!(
         mismatches.is_empty(),
-        "{} exact Source mismatches:\n{}",
+        "{} Source mismatches:\n{}",
         mismatches.len(),
         mismatches.join("\n")
     );
+}
+
+/// Absolute-plus-relative f32 tolerance for the dense expansion stages.
+/// NaN must match NaN; infinities must match exactly.
+fn close_to_source(got: u32, want: u32) -> bool {
+    let (got, want) = (f32::from_bits(got), f32::from_bits(want));
+    if got.is_nan() || want.is_nan() {
+        return got.is_nan() && want.is_nan();
+    }
+    if got.is_infinite() || want.is_infinite() {
+        return got == want;
+    }
+    (got - want).abs() <= DENSE_TOLERANCE * (1.0 + want.abs())
+}
+const DENSE_TOLERANCE: f32 = 1e-5;
+
+#[test]
+fn dense_expansion_is_deterministic() {
+    // Fractional (eigendecomposition) and integer (product) expansion of the
+    // blocked 17x17 fixture input give identical bits on every call.
+    let line = include_str!("data/mcl_numeric/source.tsv")
+        .lines()
+        .find(|l| l.starts_with("dense-exp-.7-blocked17\t"))
+        .unwrap();
+    let f: Vec<_> = line.split('\t').collect();
+    let n: usize = f[7].parse().unwrap();
+    let triplets: Vec<_> = f[8]
+        .split(',')
+        .enumerate()
+        .map(|(i, v)| Triplet::new(i % n, i / n, v.parse().unwrap()))
+        .collect();
+    let matrix = DenseMatrix::from_triplets(n, &triplets, false);
+    for r in [0.7f32, 1.5, 2.0, 3.0] {
+        let bits = |m: &DenseMatrix| {
+            (0..n * n)
+                .map(|i| m[(i % n, i / n)].to_bits())
+                .collect::<Vec<_>>()
+        };
+        let first = bits(&Mcl::get_exp_dense(&matrix, r));
+        let second = bits(&Mcl::get_exp_dense(&matrix.clone(), r));
+        assert_eq!(first, second, "r={r}");
+    }
 }
 
 fn check_libm_sensitive_case(name: &str, bits: &[u32], power: f32, n: usize) {
