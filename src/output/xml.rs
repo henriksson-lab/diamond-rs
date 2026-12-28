@@ -581,11 +581,7 @@ fn seq_to_string(seq: &[Letter]) -> String {
 }
 
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    crate::util::escape_sequences::XML.escape_string(s)
 }
 
 #[cfg(test)]

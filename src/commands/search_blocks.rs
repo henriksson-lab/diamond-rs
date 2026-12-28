@@ -173,40 +173,74 @@ impl ReferenceDictionary {
         output_format: &OutputFormat,
         writer: &mut impl std::io::Write,
     ) -> io::Result<()> {
-        let target_oids = &capture.target_oids;
-        let self_aln_scores = &capture.target_self_aln_scores;
-        for (query_id, matches) in capture.matches.iter_mut().enumerate() {
-            // The actual block writer uses the translated Source generator.
-            // Its callbacks retain the real dictionary and source OID mapping;
-            // dictionary insertion still occurs once per matched target, before
-            // that target's HSPs are serialized.
-            let local_id = |block_id: u32| {
-                target_oids
-                    .get(block_id as usize)
-                    .copied()
-                    .unwrap_or(block_id as u64) as usize
-            };
-            let bytes = crate::align::output::generate_intermediate_output(
-                matches,
-                query_id as u32,
-                0,
-                output_format,
-                |_, block_id, format| {
-                    let local = local_id(block_id);
-                    Ok(self.insert(
-                        oids[local],
-                        references.record_id(local),
-                        references.record_sequence(local),
-                        self_aln_scores.get(block_id as usize).copied(),
-                        format.code == crate::output::format::FormatCode::Sam,
-                    ) as i64)
-                },
-                |block_id| oids[local_id(block_id)],
-            )?;
-            writer.write_all(&bytes)?;
-            matches.clear();
-        }
-        IntermediateRecord::finish_file(writer)
+        let target_oids = std::mem::take(&mut capture.target_oids);
+        let self_aln_scores = std::mem::take(&mut capture.target_self_aln_scores);
+        let result = (|| {
+            for (query_id, matches) in capture.matches.iter_mut().enumerate() {
+                self.write_query_block(
+                    query_id,
+                    matches,
+                    &target_oids,
+                    &self_aln_scores,
+                    references,
+                    oids,
+                    output_format,
+                    writer,
+                )?;
+            }
+            IntermediateRecord::finish_file(writer)
+        })();
+        capture.target_oids = target_oids;
+        capture.target_self_aln_scores = self_aln_scores;
+        result
+    }
+
+    /// One query's part of [`Self::write_block`]: the bytes `write_block`
+    /// writes for that query, so a stream that calls this per query in query
+    /// order and then `IntermediateRecord::finish_file` writes the same file
+    /// (round 16 R16-RV-1: the block's matches need not stay in memory).
+    #[allow(clippy::too_many_arguments)]
+    fn write_query_block<R: ByteRecords + ?Sized>(
+        &mut self,
+        query_id: usize,
+        matches: &mut Vec<Match>,
+        target_oids: &[u64],
+        self_aln_scores: &[f64],
+        references: &R,
+        oids: &[u64],
+        output_format: &OutputFormat,
+        writer: &mut impl std::io::Write,
+    ) -> io::Result<()> {
+        // The actual block writer uses the translated Source generator.
+        // Its callbacks retain the real dictionary and source OID mapping;
+        // dictionary insertion still occurs once per matched target, before
+        // that target's HSPs are serialized.
+        let local_id = |block_id: u32| {
+            target_oids
+                .get(block_id as usize)
+                .copied()
+                .unwrap_or(block_id as u64) as usize
+        };
+        let bytes = crate::align::output::generate_intermediate_output(
+            matches,
+            query_id as u32,
+            0,
+            output_format,
+            |_, block_id, format| {
+                let local = local_id(block_id);
+                Ok(self.insert(
+                    oids[local],
+                    references.record_id(local),
+                    references.record_sequence(local),
+                    self_aln_scores.get(block_id as usize).copied(),
+                    format.code == crate::output::format::FormatCode::Sam,
+                ) as i64)
+            },
+            |block_id| oids[local_id(block_id)],
+        )?;
+        writer.write_all(&bytes)?;
+        matches.clear();
+        Ok(())
     }
 }
 impl SearchSubjects for ReferenceDictionary {
@@ -1094,9 +1128,19 @@ impl ReferenceSource {
                 }
                 taxid = match self {
                     Self::Blast { file, .. } => file.get_parent(taxid),
-                    Self::Database { file, .. } => {
-                        file.get_parent(taxid).map_err(|e| e.to_string())?
-                    }
+                    // A taxid missing from nodes.dmp gets species 0, as in
+                    // the join (`TaxonomyTree::rank_taxid`) and the non-`-F`
+                    // paths (P2-6 tolerance; round 16 R16-RV-3). Upstream
+                    // fails the run here.
+                    Self::Database { file, .. } => match file.get_parent(taxid) {
+                        Ok(parent) => parent,
+                        Err(e) if e.starts_with("No taxonomy node found") => {
+                            species.insert(0);
+                            resolved = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    },
                     Self::Fasta(_) | Self::Memory { .. } => unreachable!(),
                 };
             }

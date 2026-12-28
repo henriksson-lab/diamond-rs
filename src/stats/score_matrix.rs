@@ -202,8 +202,22 @@ pub fn custom_scores_from_bytes(
                 scores[positions[row] * AMINO_ACID_COUNT + column] = score as i8;
                 min_score = min_score.min(score);
             }
+            // A bad last cell of a row was never reported by the check at
+            // the next column (upstream bug, see UPSTREAM_BUGS.md).
+            if failed {
+                return Err(std::io::Error::other(
+                    "Invalid custom scoring matrix file format.",
+                ));
+            }
             row += 1;
         }
+    }
+    // Missing trailing rows (file without final newline) kept the fill
+    // value silently in upstream (see UPSTREAM_BUGS.md).
+    if positions.is_empty() || row < positions.len() {
+        return Err(std::io::Error::other(
+            "Invalid custom scoring matrix file format.",
+        ));
     }
     let hard_mask = crate::basic::value::SUPER_HARD_MASK as usize;
     for i in 0..AMINO_ACID_COUNT {
@@ -1356,13 +1370,15 @@ mod tests {
         assert_eq!(aliases[mask], -2);
         assert_eq!(aliases[mask * AMINO_ACID_COUNT], -3);
         assert_eq!(aliases[mask * AMINO_ACID_COUNT + mask], 7);
-        // The FIRST formatted extraction failure assigns 0; no following
-        // extraction observes failbit in this one-column, one-row matrix.
-        assert_eq!(custom_scores_from_bytes(b"A\nA X", -1).unwrap()[0], 0);
-        assert_eq!(
-            custom_scores_from_bytes(b"A\nA 2147483648", -1).unwrap()[0],
-            -1
-        );
+        // Upstream stores 0 (or the saturated value) for a failed extraction
+        // in a row's last column and never notices; the port refuses it
+        // (round 16 F3-1), as it refuses missing trailing rows.
+        for bad in [&b"A\nA X"[..], b"A\nA 2147483648", b"AR\nA5 -2", b"AR\nA5 -2\nR-3 x\n", b"# x\n"] {
+            assert_eq!(
+                custom_scores_from_bytes(bad, -1).unwrap_err().to_string(),
+                "Invalid custom scoring matrix file format."
+            );
+        }
     }
 
     #[test]

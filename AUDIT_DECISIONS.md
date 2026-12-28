@@ -2433,3 +2433,139 @@ Findings in `findings15/round14-review.md` (R15-RV-1),
   upstream in order. The fixture's "unmapped" target is kept by TX-3, and
   the test checks that its rows are rows of the same search without
   `--taxon-k`. The frozen files are unchanged.
+
+## Round 16 (2026-12-28)
+
+Findings in `findings16/frameshift-deep.md` (FD-1; FD-2 is handled
+separately), `findings16/round15-review.md` (R16-RV-1, RV-2, RV-3) and
+`findings16/fuzz3.md` (F3-1 to F3-5).
+
+### Fixed
+- **FD-1 (High, upstream bug): `view` of a `-F`/`--long-reads` DAA printed
+  the wrong `qseq_translated` and could abort.** Root cause:
+  `FieldId::QSeqTranslated` walked the transcript only when the config had
+  `frame_shift` set, as upstream (`blast_tab_format.cpp:575-585`); `view`
+  never sets it, so it printed the single-frame query range. That is the
+  wrong sequence for every frameshifted HSP, and a frameshift that moves the
+  HSP end past the frame made the range end beyond the frame ("Source
+  query-character output dereferences..."). Now the transcript is walked
+  whenever it holds a frameshift op (`format.rs`); without one, the walk
+  yields exactly the range, so blastx without `-F` is unchanged. Verified
+  (`work/fix24/fd1.sh`): `chim3.fna` view == direct search for all 28
+  fields (25 rows, previously 0 rows + error); 520-read `-F 15` DAA: 3360
+  rows (previously 2672 + error), and `--long-reads`: every row common to
+  view and search agrees except `qseq_translated` positions where the
+  search prints masked `X` (44 rows each, the same class of difference as
+  blastx without `-F`); blastx and `--sensitive` blastx view output
+  byte-identical to the 72dc284 binary. Documented in UPSTREAM_BUGS.md.
+- **R16-RV-1 (High): single-block `--taxon-k` kept every hit of the query
+  block in memory.** Root cause: TX-2 sends the block through the
+  intermediate-file join with an unlimited target limit, and the join path
+  kept the whole block's `NativeSearchCapture` until the block ended before
+  `write_block` serialised it (blocked `-k 0` had the same shape). Now every
+  block that goes to the join (several reference blocks, `--iterate`,
+  single-block `--taxon-k`; not global ranking) streams: the ordered sink
+  hands each query's matches to a consumer that marks aligned queries and
+  targets and appends the query's intermediate records to the join file
+  (`ReferenceDictionary::write_query_block`, the per-query part of
+  `write_block`, so the file is byte-identical). `search_block` streaming
+  now also supports translated (blastx) query blocks (`StreamedQuery::record`
+  is `None` for them). Verified (`work/fix24/mem.sh`, mem1500, -p 2, max
+  RSS): `--taxon-k 1` 709 -> 71 MB; blocked `-k 0` (`-b 0.0005`) 209 ->
+  53 MB; blocked `--taxon-k 1` 61 -> 30 MB; blocked default 61 -> 30 MB;
+  every output byte-identical to the 72dc284 binary.
+- **R16-RV-3 (Medium): a stale taxid on a hit target was fatal with `-F`.**
+  `ReferenceSource::species_of_taxids` (the frameshift mapper's species
+  table) now gives species 0 to a taxid missing from nodes.dmp, as the join
+  (`TaxonomyTree::rank_taxid`) and the non-`-F` paths do; only "Path in
+  taxonomy too long" remains an error. Verified (`work/fix24/stale.sh`,
+  round15-review `stale` db): blastp, blastx, `blastx -F 15` with
+  `--taxon-k 1`, and `blastx -F 15`, single and one-sequence blocks, all
+  exit 0 with single == blocked.
+- **F3-1 (Medium, upstream bug): incomplete custom matrices were accepted.**
+  `custom_scores_from_bytes` now refuses a file that ends before every
+  header letter has a row (also an empty header), and a row whose last
+  cell fails to parse ("Invalid custom scoring matrix file format.").
+  Verified (`work/fix24/mat.sh`): `r5nonl`, `r1nonl`, `fuzzcase`,
+  `lastdash`, `lastx` refused; the full matrix with and without final
+  newline gives byte-identical output to the 72dc284 binary. Documented in
+  UPSTREAM_BUGS.md.
+- **F3-2 (Medium): CRLF record with a blank sequence line.** See the
+  decision below. The FASTA tokenizers (`for_each_source_fasta`,
+  `RecordReader::read`) treat a sequence field that is only the CR of a
+  CRLF blank line as missing, so `>a\r\n\r\n` is "Missing fields in input
+  line" like `>a\n\n`. makedb now skips records whose sequence is empty
+  (upstream's `load_seqs` does; the port failed "sequence of length 0").
+  Verified (`work/fix24/empty.sh`, `empty2.sh`, `empty3.sh`): LF blank,
+  CRLF blank, LF/CR mixed and trailing variants give the same result in
+  makedb, FASTA database (single and blocked), query input and cluster;
+  records with only blank lines (`>a\n\n\n`, its CRLF form, `>a\n\r\r\n`):
+  makedb stores 2 sequences (as upstream), the FASTA database and queries
+  report the same hits as upstream, `cluster` prints `b b / a a / c c`.
+- **F3-5 (Medium, upstream bug): XML not well-formed with control
+  characters in titles.** The XML escape table (`EscapeSequences::xml`,
+  also used by `xml::escape_xml`) maps bytes 0x00-0x08, 0x0B, 0x0C and
+  0x0E-0x1F to U+FFFD. Verified (`work/fix24/xml.sh`): search and `view`
+  `-f 5` output with such titles parse with `xml.dom.minidom`; removing the
+  control bytes and U+FFFD from both gives identical files; `-f 5` without
+  such titles is byte-identical to the 72dc284 binary. Documented in
+  UPSTREAM_BUGS.md.
+- **F3-3, F3-4 (upstream only).** Documented in UPSTREAM_BUGS.md (verified
+  on upstream: `MKVLLXXXXAAW` / `MKVLLAAAAW` stored for 0xFF / 0xE9 bytes and
+  SIGSEGV in `cluster`; cluster `c a` and `--unaligned-targets` `c` for the
+  empty record `a`). The port was already correct.
+
+### Decisions (revisitable)
+- **R16-RV-2 (supersedes round 15 TX-3): targets without species are one
+  group capped at k.** An unmapped target (empty taxid list) counts as
+  species 0, the bucket of mapped targets that have no species ancestor
+  (`GlobalCulling::species_or_zero` in `target_culling.rs`, used by both
+  the join and the frameshift mapper). Round 15 left them uncapped, which
+  made `--taxon-k` nearly a no-op on partially mapped databases (7462 of
+  7500 rows on `sp5`) and brought back the `-b` dependence (5041 rows with
+  `-b 0.0005`). Now `sp5` gives 1800 rows with every `-b` (single,
+  `-b 0.0005`, `-b 0.0001`), `sp5q30` 180 rows also with
+  `-b 0.000001 -c 1`, and the fully mapped `sp5m` stays byte-identical to
+  upstream (1500 rows). Upstream drops every unmapped target but a query's
+  first (1525 rows on `sp5`); documented in UPSTREAM_BUGS.md (TX-3 entry).
+  To revert to round 15, skip the species check for an empty set.
+- **R16-RV-3: missing taxonomy node -> species 0 also with `-F`** (P2-6
+  tolerance); upstream fails "No taxonomy node found for taxon id N".
+- **F3-2: CRLF is identical to LF in every FASTA path.** Upstream (checked
+  on 2.1.24 for makedb, FASTA database, query input and cluster) refuses
+  `>a\n\n` ("Missing fields in input line"), but accepts `>a\r\n\r\n`
+  (whose lone CR forms a field) and then drops the empty record with the
+  F3-4 numbering bug. The port refuses both. Records whose sequence lines
+  are all blank (`>a\n\n\n`) are dropped by upstream in every path; the
+  port drops them in makedb and query input, and keeps them in a FASTA
+  database and clustering input with their own OID (they cannot align, and
+  the database count includes them as upstream's does), so every later
+  record keeps its name (F3-4 is not replicated).
+- **F3-5: U+FFFD for XML-forbidden control bytes**, not dropping them:
+  dropping would join words (`desc\x1fone` -> `descone`) and hide that the
+  title had a byte there; U+FFFD is the standard replacement character, is
+  valid XML 1.0 in UTF-8, and cannot be mistaken for a title letter.
+  Character references (`&#x1F;`) are not allowed in XML 1.0 either.
+- **R16-RV-1: streaming covers all join blocks**, not only single-block
+  `--taxon-k`, since the per-query records are identical and it also bounds
+  blocked `-k 0`/`--iterate` memory.
+
+### Verification
+- See the per-item checks above.
+- Against the 72dc284 binary (`work/fix24/bench_all.sh` + `extra.sh`: the
+  round-15 list of blastp/blastx modes, `-F 15`, range culling, long
+  reads, `--iterate`, `-g`, `--linsearch`, blocked blastp/blastx/`-F`,
+  cluster/linclust/deepclust and the cluster-parity case lists at `-p 1/4`,
+  plus makedb of normal input, blocked `-k 0` blastp/blastx, blocked
+  `--iterate`, blocked DAA + `view`, `--un`/`--unaligned-targets`, XML and
+  SAM): 360 outputs compared, all byte-identical except the SAM `@PG`
+  command line. Max RSS within 15% everywhere; single-block `--iterate`
+  52 -> 59 MB (the join file's write buffer is now allocated before the
+  search instead of after it).
+- `tests/native_round16_cli.rs` (fixture `tests/data/round16/`): FD-1 view
+  vs search (frameshift and plain blastx), RV-1 join output unchanged for
+  blastp/blastx `--taxon-k`/`-k 0`, RV-2 unmapped cap and `-b`
+  independence, RV-3 stale taxid with `-F`, F3-1 matrices, F3-2 CRLF/LF
+  equivalence, F3-4 numbering, F3-5 XML.
+- `tests/native_round15_cli.rs::taxon_k_keeps_unmapped_targets` updated for
+  RV-2.

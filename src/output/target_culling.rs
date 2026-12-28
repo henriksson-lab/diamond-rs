@@ -60,6 +60,29 @@ impl GlobalCulling {
         }
     }
 
+    /// The species set used for `--taxon-k`. A target without species (no
+    /// taxonomy mapping) counts as species 0, the bucket of mapped targets
+    /// that have no species ancestor, so unmapped targets are capped at k as
+    /// one group. Upstream's `taxons_exceeded == size()` is vacuously true
+    /// for an empty set, so it dropped every unmapped target but a query's
+    /// first (UPSTREAM_BUGS.md; round 16 R16-RV-2 supersedes TX-3).
+    fn species_or_zero(taxons: impl Iterator<Item = u32>) -> impl Iterator<Item = u32> {
+        let mut taxons = taxons.peekable();
+        let empty = taxons.peek().is_none();
+        taxons.chain(empty.then_some(0))
+    }
+
+    fn taxons_exceeded(&self, taxons: impl Iterator<Item = u32>, taxon_k: u32) -> bool {
+        Self::species_or_zero(taxons)
+            .all(|taxon| self.taxon_count.get(&taxon).copied().unwrap_or(0) >= taxon_k)
+    }
+
+    fn count_taxons(&mut self, taxons: impl Iterator<Item = u32>) {
+        for taxon in Self::species_or_zero(taxons) {
+            *self.taxon_count.entry(taxon).or_insert(0) += 1;
+        }
+    }
+
     /// Matches C++ `GlobalCulling::cull(const Target&)`.
     pub fn cull_target<F>(
         &self,
@@ -75,20 +98,8 @@ impl GlobalCulling {
         if self.top_score == 0.0 {
             return (CullingResult::Include, 0.0);
         }
-        if taxon_k != 0 {
-            let mut taxons_exceeded = 0;
-            for &taxon in taxon_rank_ids {
-                if self.taxon_count.get(&taxon).copied().unwrap_or(0) >= taxon_k {
-                    taxons_exceeded += 1;
-                }
-            }
-            // A target without species (no taxonomy mapping) is never
-            // capped: upstream's `taxons_exceeded == size()` is vacuously
-            // true for it and dropped every unmapped target but the first
-            // (TX-3, upstream bug).
-            if !taxon_rank_ids.is_empty() && taxons_exceeded == taxon_rank_ids.len() {
-                return (CullingResult::Next, 0.0);
-            }
+        if taxon_k != 0 && self.taxons_exceeded(taxon_rank_ids.iter().copied(), taxon_k) {
+            return (CullingResult::Next, 0.0);
         }
         if let Some(toppercent) = toppercent {
             (
@@ -127,17 +138,8 @@ impl GlobalCulling {
         if self.top_score == 0.0 {
             return CullingResult::Include;
         }
-        if taxon_k != 0 {
-            let mut taxons_exceeded = 0;
-            for &taxon in taxon_ids {
-                if self.taxon_count.get(&taxon).copied().unwrap_or(0) >= taxon_k {
-                    taxons_exceeded += 1;
-                }
-            }
-            // Unmapped targets are not capped (see `cull_target`, TX-3).
-            if !taxon_ids.is_empty() && taxons_exceeded == taxon_ids.len() {
-                return CullingResult::Next;
-            }
+        if taxon_k != 0 && self.taxons_exceeded(taxon_ids.iter().copied(), taxon_k) {
+            return CullingResult::Next;
         }
         if global_ranking_targets != 0 {
             if self.n < global_ranking_targets {
@@ -173,9 +175,7 @@ impl GlobalCulling {
         }
         self.n += 1;
         if taxon_k != 0 {
-            for &taxon in taxon_rank_ids {
-                *self.taxon_count.entry(taxon).or_insert(0) += 1;
-            }
+            self.count_taxons(taxon_rank_ids.iter().copied());
         }
     }
 
@@ -194,9 +194,7 @@ impl GlobalCulling {
         }
         self.n += 1;
         if taxon_k != 0 {
-            for &taxon in taxon_ids {
-                *self.taxon_count.entry(taxon).or_insert(0) += 1;
-            }
+            self.count_taxons(taxon_ids.iter().copied());
         }
     }
 }

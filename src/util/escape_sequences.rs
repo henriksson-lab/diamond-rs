@@ -27,7 +27,22 @@ impl EscapeSequences {
         out
     }
 
+    /// XML escapes. C0 control bytes other than TAB/LF/CR cannot appear in
+    /// an XML 1.0 document at all (not even as character references), so
+    /// they are replaced with U+FFFD REPLACEMENT CHARACTER: the output stays
+    /// well-formed, keeps one visible character per byte (no words run
+    /// together) and cannot be confused with a real title letter. Upstream
+    /// wrote the raw byte (UPSTREAM_BUGS.md).
     pub fn xml() -> Self {
+        let mut out = Self::xml_markup();
+        for c in (0u8..0x20).filter(|c| !matches!(c, b'\t' | b'\n' | b'\r')) {
+            out.seq[c as usize] = "\u{FFFD}".to_string();
+            out.bytes[c as usize] = "\u{FFFD}".as_bytes().to_vec();
+        }
+        out
+    }
+
+    fn xml_markup() -> Self {
         Self::new(&[
             EscapeSequence {
                 c: b'<',

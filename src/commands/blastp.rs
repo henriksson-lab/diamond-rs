@@ -1871,7 +1871,8 @@ pub(crate) struct NativeSearchCapture {
 pub(crate) struct StreamedQuery<'a> {
     /// Local query index (the `NativeSearchCapture::matches` index).
     pub query_idx: usize,
-    pub record: &'a fasta::ByteFastaRecord,
+    /// The protein query record (`None` for a translated query group).
+    pub record: Option<&'a fasta::ByteFastaRecord>,
     pub matches: Vec<Match>,
     pub seeded: bool,
     /// The values `NativeSearchCapture` would carry after the block.
@@ -6158,7 +6159,7 @@ fn run_impl(
         }
     }
 
-    if stream.is_some() && (capture.is_none() || translated_groups.is_some()) {
+    if stream.is_some() && capture.is_none() {
         return Err(io::Error::other(
             "query streaming requires a protein capture search",
         ));
@@ -6803,6 +6804,14 @@ fn run_impl(
                 }
                 matches
             };
+            if streaming {
+                let rows = matches.iter().map(|target| target.hsps.len() as u64).sum();
+                return Ok(QueryOutput::Stream {
+                    matches,
+                    seeded: config.frame_shift != 0 || config.swipe_all || any_hits,
+                    rows,
+                });
+            }
             if let Some(capture) = capture {
                 let mut output = capture
                     .lock()
@@ -6913,10 +6922,25 @@ fn run_impl(
         let emit = |query: usize, output: QueryOutput| -> io::Result<()> {
             match output {
                 QueryOutput::Skip => (),
-                QueryOutput::Stream { .. } => {
-                    return Err(io::Error::other(
-                        "query streaming requires a protein capture search",
-                    ));
+                QueryOutput::Stream {
+                    matches,
+                    seeded,
+                    rows,
+                } => {
+                    total_alignments += rows;
+                    let stream = stream
+                        .as_mut()
+                        .ok_or_else(|| io::Error::other("query stream missing"))?;
+                    stream(StreamedQuery {
+                        query_idx: query,
+                        record: None,
+                        matches,
+                        seeded,
+                        query_oids: edge_query_oids.as_deref().unwrap_or(&[]),
+                        query_self_aln_scores: &query_self_aln_scores,
+                        target_oids: edge_target_oids.as_deref().unwrap_or(&[]),
+                        target_self_aln_scores: &target_self_aln_scores,
+                    })?;
                 }
                 QueryOutput::Tabular { bytes, rows } => {
                     total_alignments += rows;
@@ -6985,7 +7009,7 @@ fn run_impl(
                         .ok_or_else(|| io::Error::other("query stream missing"))?;
                     stream(StreamedQuery {
                         query_idx: query,
-                        record,
+                        record: Some(record),
                         matches,
                         seeded,
                         query_oids: edge_query_oids.as_deref().unwrap_or(&[]),

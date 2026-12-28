@@ -447,6 +447,8 @@ impl<'a> DoubleIndexedBackend for Backend<'a> {
                     target_self_aln_scores,
                     ..
                 } = item;
+                let record = record
+                    .ok_or_else(|| io::Error::other("query streaming requires a protein query"))?;
                 if let (Some(tracker), Some(oids)) = (unaligned_targets, tracker_oids.as_ref()) {
                     tracker.mark_matches(&matches, local_target_oids, oids)?;
                 }

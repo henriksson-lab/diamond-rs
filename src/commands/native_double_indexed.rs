@@ -407,9 +407,70 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
             && records.len() as u64 == selected_sequence_count
             && !q.prepared
             && q.chunk.translated.is_none();
+        // Blocks that go through the intermediate-file join (several
+        // reference blocks, `--iterate`, single-block `--taxon-k`) write each
+        // query's records to the join file as soon as the ordered sink
+        // releases it, instead of keeping the whole query block's matches in
+        // memory until the block ends (round 16 R16-RV-1: single-block
+        // `--taxon-k` extends without a target limit, and blocked `-k 0`
+        // too). The file has the bytes `write_block` writes after the block.
+        let direct_block =
+            !iterated && !taxon_join && records.len() as u64 == selected_sequence_count;
+        let mut spill = (!direct_block && config.global_ranking_targets == 0)
+            .then(|| IntermediateFile::new(config))
+            .transpose()?;
         let matrix = &self.matrix;
         let mut stream_error = None;
-        let mut capture = if stream_direct {
+        let mut capture = if let Some((_, output)) = spill.as_mut() {
+            let dictionary = &mut q.dictionary;
+            let aligned = &mut q.aligned;
+            let mark_aligned = iterated || config.auxiliary_output.enabled();
+            let records = &records;
+            let oids = &oids;
+            let stream_error = &mut stream_error;
+            let mut consume = |item: super::super::blastp::StreamedQuery<'_>| -> io::Result<()> {
+                let super::super::blastp::StreamedQuery {
+                    query_idx,
+                    mut matches,
+                    target_oids,
+                    target_self_aln_scores,
+                    ..
+                } = item;
+                let result = (|| -> io::Result<()> {
+                    if let Some(tracker) = unaligned_targets {
+                        tracker.mark_matches(&matches, target_oids, oids)?;
+                    }
+                    if mark_aligned && matches.iter().any(|target| !target.hsps.is_empty()) {
+                        aligned[query_idx] = true;
+                    }
+                    dictionary.write_query_block(
+                        query_idx,
+                        &mut matches,
+                        target_oids,
+                        target_self_aln_scores,
+                        records,
+                        oids,
+                        &format,
+                        output,
+                    )
+                })();
+                if let Err(error) = &result {
+                    *stream_error = Some(io::Error::new(error.kind(), error.to_string()));
+                }
+                result
+            };
+            super::super::blastp::search_block(
+                &search_config,
+                records.to_records(),
+                std::mem::take(&mut q.chunk.records),
+                q.chunk.translated.take(),
+                letters,
+                q.query_prepared,
+                masker.as_deref(),
+                round.ranking.take(),
+                Some(&mut consume),
+            )
+        } else if stream_direct {
             let query_records = std::mem::take(&mut q.chunk.records);
             let protein_oids = &q.chunk.protein_oids;
             let prepared_self_aln_scores = &q.chunk.self_aln_scores;
@@ -436,6 +497,9 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
                     target_self_aln_scores,
                 } = item;
                 let result = (|| -> io::Result<()> {
+                    let record = record.ok_or_else(|| {
+                        io::Error::other("query streaming requires a protein query")
+                    })?;
                     if let Some(tracker) = unaligned_targets {
                         tracker.mark_matches(&matches, target_oids, oids)?;
                     }
@@ -578,9 +642,10 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
                 .ok_or_else(|| io::Error::other("Reference block index exceeds uint32"))?;
             return Ok(ReferenceFlow::FinishRound);
         }
-        let (file, mut output) = IntermediateFile::new(config)?;
-        q.dictionary
-            .write_block(&mut capture, &records, &oids, &format, &mut output)?;
+        let (file, mut output) = spill
+            .take()
+            .ok_or_else(|| io::Error::other("Intermediate join file is not open"))?;
+        IntermediateRecord::finish_file(&mut output)?;
         references.load_matched_taxonomy(&mut q.dictionary)?;
         for subject in &q.dictionary.entries {
             writer.reserve_archive_subject_bytes(subject.oid, &subject.title, subject.len);

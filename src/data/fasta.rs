@@ -529,7 +529,11 @@ fn for_each_source_fasta<R: BufRead, F: FnMut(ByteFastaRecord) -> io::Result<()>
             .iter()
             .position(|&byte| byte == b'\n')
             .ok_or_else(|| io::Error::other("Missing fields in input line"))?;
-        if separator + 1 == raw.len() {
+        // A header followed by one blank line has no sequence field
+        // ("Missing fields"). A CRLF blank line (`>a\r\n\r\n`) is the same
+        // record as the LF one; upstream kept its lone CR as a field and
+        // dropped the empty record instead (round 16 F3-2).
+        if matches!(&raw[separator + 1..], [] | [b'\r']) {
             return Err(io::Error::other("Missing fields in input line"));
         }
         let mut id = raw[1..separator].to_vec();

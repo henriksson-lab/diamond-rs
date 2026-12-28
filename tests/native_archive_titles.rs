@@ -82,6 +82,18 @@ fn expected_metadata(bytes: Vec<u8>, format: &str, invocation: &str, database: &
         let start = text.find(marker).unwrap() + marker.len();
         let end = start + text[start..].find("</BlastOutput_db>").unwrap();
         text.replace_range(start..end, database);
+        // Round 16 F3-5 (upstream bug): XML 1.0 cannot contain C0 control
+        // characters other than TAB/LF/CR; the port writes U+FFFD for them.
+        text = text
+            .chars()
+            .map(|c| {
+                if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') {
+                    '\u{FFFD}'
+                } else {
+                    c
+                }
+            })
+            .collect();
     }
     text.into_bytes()
 }

@@ -150,6 +150,12 @@ fn build_db_with_block_limit_runtime_paths(
                 // DMND stores no quality column. Source's database block does
                 // not retain FASTQ qualities, so release them before batching.
                 record.quality = None;
+                // Upstream's SequenceFile::load_seqs skips a record whose
+                // sequence is empty (sequence_file.cpp:301-303), so the
+                // "sequence of length 0" check below never fires for makedb.
+                if record.sequence.is_empty() {
+                    return Ok(());
+                }
                 if output.sequences == 0 {
                     output.probe_streamed = true;
                     output

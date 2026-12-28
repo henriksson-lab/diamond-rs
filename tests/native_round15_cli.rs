@@ -181,9 +181,9 @@ fn taxon_k_applies_to_single_block_runs() {
     }
 }
 
-/// TX-3 (upstream bug, fixed): a target without taxonomy mapping has no
-/// species and is never capped by `--taxon-k`; upstream dropped every such
-/// target except a query's first.
+/// TX-3 (upstream bug, fixed; revised in round 16, R16-RV-2): targets
+/// without taxonomy mapping form one group (species 0) capped at k. Upstream
+/// dropped every such target except a query's first.
 #[test]
 fn taxon_k_keeps_unmapped_targets() {
     let dir = WorkDir::new("tx3");
@@ -194,17 +194,23 @@ fn taxon_k_keeps_unmapped_targets() {
     let unculled = search(&dir, "unculled.tsv", &base);
     let q13 = "q13\tACC033.1\t\t1.86e-26\t84.0\n";
     assert!(unculled.contains(q13));
+    let mut results = Vec::new();
     for blocked in [false, true] {
         let mut args = base.clone();
         if blocked {
             args.extend_from_slice(&BLOCKED);
         }
         args.extend_from_slice(&["--taxon-k", "1"]);
-        assert!(search(&dir, "tk1.tsv", &args).contains(q13), "blocked={blocked}");
+        let tk1 = search(&dir, "tk1.tsv", &args);
+        for line in tk1.lines() {
+            assert!(unculled.lines().any(|l| l == line), "blocked={blocked}: {line}");
+        }
+        results.push(tk1);
         let n = args.len();
         args[n - 1] = "18446744073709551615";
         assert_eq!(search(&dir, "tkmax.tsv", &args), unculled, "blocked={blocked}");
     }
+    assert_eq!(results[0], results[1]);
 }
 
 /// TX-1: species are resolved only for targets that are used, so a taxid

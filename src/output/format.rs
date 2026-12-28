@@ -2642,7 +2642,28 @@ pub fn write_tabular_context_row_bytes<W: Write, T: AsRef<[u8]>>(
             }
             FieldId::Cigar => write!(writer, "{}", crate::output::sam::print_cigar(r))?,
             FieldId::QSeqTranslated => {
-                if frame_shift {
+                // Upstream decides from `config.frame_shift`, which `view`
+                // never sets (`-F` is refused there), so a frameshift DAA
+                // printed the single-frame range (wrong letters, read past
+                // the frame). Walk the transcript whenever it holds a
+                // frameshift op; without one, the walk equals the range.
+                // See UPSTREAM_BUGS.md.
+                let has_frameshift = frame_shift || {
+                    let mut it = r.begin();
+                    let mut found = false;
+                    while it.good() {
+                        if matches!(
+                            it.op(),
+                            EditOperation::FrameshiftForward | EditOperation::FrameshiftReverse
+                        ) {
+                            found = true;
+                            break;
+                        }
+                        it.advance();
+                    }
+                    found
+                };
+                if has_frameshift {
                     let mut it = r.begin();
                     while it.good() {
                         if it.op() != EditOperation::Deletion
