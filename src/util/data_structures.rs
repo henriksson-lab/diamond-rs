@@ -885,10 +885,171 @@ impl<T> MemBuffer<T> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Join output: `[count: u32][count locations]` groups (upstream
+/// `DoubleArray`). The bytes are either owned or a disjoint region of a
+/// buffer shared with the other partitions' arrays ([`SharedBytes`]), as
+/// upstream's `hash_join` writes each partition's output into the seed
+/// array's own storage.
 pub struct DoubleArray {
-    data: Vec<u8>,
+    data: DoubleArrayData,
     size: usize,
+}
+
+enum DoubleArrayData {
+    Owned(Vec<u8>),
+    /// Bytes `start..start + len` of `buf`. No other `DoubleArray` refers to
+    /// any byte of this range ([`SharedBytes::region`] is the only
+    /// constructor and hands out disjoint ranges), so `&mut self` gives
+    /// exclusive access to it.
+    Shared {
+        buf: std::sync::Arc<SharedBytes>,
+        start: usize,
+        len: usize,
+    },
+}
+
+/// A byte buffer split into disjoint [`DoubleArray`] regions. `owner` keeps
+/// the allocation alive (e.g. the seed array's entry vector); `ptr`/`len`
+/// address its bytes.
+pub struct SharedBytes {
+    ptr: *mut u8,
+    len: usize,
+    _owner: Box<dyn std::any::Any + Send + Sync>,
+}
+
+// SAFETY: the bytes are only reached through `DoubleArray` regions, which
+// are disjoint; shared references read them, exclusive references write
+// them, so the usual borrow rules hold per region across threads.
+unsafe impl Send for SharedBytes {}
+unsafe impl Sync for SharedBytes {}
+
+impl SharedBytes {
+    /// Take ownership of a vector of plain-old-data values and address its
+    /// bytes. `T` must have no padding and no invalid bit patterns, since the
+    /// regions overwrite its bytes freely.
+    ///
+    /// # Safety
+    /// `T` must be a plain-old-data type (any byte pattern valid, no
+    /// padding, no drop glue that reads its contents).
+    pub unsafe fn from_pod_vec<T: Send + Sync + 'static>(mut data: Vec<T>) -> Self {
+        let ptr = data.as_mut_ptr().cast::<u8>();
+        let len = data.len() * std::mem::size_of::<T>();
+        Self {
+            ptr,
+            len,
+            _owner: Box::new(data),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Mutable view of bytes `start..start + len`.
+    ///
+    /// # Safety
+    /// The range must be in bounds and not be accessed through any other
+    /// live reference or region for the lifetime of the returned slice.
+    pub unsafe fn bytes_mut(&self, start: usize, len: usize) -> &mut [u8] {
+        assert!(start <= self.len && len <= self.len - start);
+        std::slice::from_raw_parts_mut(self.ptr.add(start), len)
+    }
+
+    /// Move `array` into the bytes `start..` of this buffer when it fits
+    /// (the bytes must hold nothing still needed); otherwise return it
+    /// unchanged. The result reads the same bytes and size as `array`.
+    ///
+    /// # Safety
+    /// `start..start + capacity` must be in bounds, and no other region,
+    /// slice or array may refer to any of those bytes from now on.
+    pub unsafe fn place(
+        self: &std::sync::Arc<Self>,
+        start: usize,
+        capacity: usize,
+        array: DoubleArray,
+    ) -> DoubleArray {
+        let bytes = array.data.bytes();
+        let len = bytes.len();
+        if len > capacity {
+            return array;
+        }
+        self.bytes_mut(start, len).copy_from_slice(bytes);
+        DoubleArray {
+            data: DoubleArrayData::Shared {
+                buf: self.clone(),
+                start,
+                len,
+            },
+            size: array.size,
+        }
+    }
+
+    /// Whether `array` is a region of some shared buffer.
+    pub fn is_region(array: &DoubleArray) -> bool {
+        matches!(array.data, DoubleArrayData::Shared { .. })
+    }
+}
+
+impl DoubleArrayData {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            // SAFETY: see `DoubleArrayData::Shared`.
+            Self::Shared { buf, start, len } => unsafe {
+                std::slice::from_raw_parts(buf.ptr.add(*start), *len)
+            },
+        }
+    }
+
+    #[inline]
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Owned(data) => data,
+            // SAFETY: see `DoubleArrayData::Shared`; `&mut self` is exclusive.
+            Self::Shared { buf, start, len } => unsafe {
+                std::slice::from_raw_parts_mut(buf.ptr.add(*start), *len)
+            },
+        }
+    }
+
+    /// The owned vector, copying a shared region first.
+    fn make_owned(&mut self) -> &mut Vec<u8> {
+        if let Self::Shared { .. } = self {
+            *self = Self::Owned(self.bytes().to_vec());
+        }
+        match self {
+            Self::Owned(data) => data,
+            Self::Shared { .. } => unreachable!(),
+        }
+    }
+}
+
+impl Clone for DoubleArray {
+    fn clone(&self) -> Self {
+        // A clone never aliases a shared region.
+        Self {
+            data: DoubleArrayData::Owned(self.data.bytes().to_vec()),
+            size: self.size,
+        }
+    }
+}
+
+impl PartialEq for DoubleArray {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && self.data.bytes() == other.data.bytes()
+    }
+}
+
+impl Eq for DoubleArray {}
+
+impl std::fmt::Debug for DoubleArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoubleArray")
+            .field("data", &self.data.bytes())
+            .field("size", &self.size)
+            .finish()
+    }
 }
 
 impl Default for DoubleArray {
@@ -900,13 +1061,16 @@ impl Default for DoubleArray {
 impl DoubleArray {
     pub fn new() -> Self {
         Self {
-            data: Vec::new(),
+            data: DoubleArrayData::Owned(Vec::new()),
             size: 0,
         }
     }
 
     pub fn from_bytes(data: Vec<u8>, size: usize) -> Self {
-        Self { data, size }
+        Self {
+            data: DoubleArrayData::Owned(data),
+            size,
+        }
     }
 
     pub fn begin(&self) -> DoubleArrayIterator<'_> {
@@ -914,7 +1078,7 @@ impl DoubleArray {
     }
 
     pub fn begin_with_elem_size(&self, elem_size: usize) -> DoubleArrayIterator<'_> {
-        DoubleArrayIterator::new(&self.data, 0, self.size, elem_size)
+        DoubleArrayIterator::new(self.data.bytes(), 0, self.size, elem_size)
     }
 
     pub fn begin_mut(&mut self) -> DoubleArrayIteratorMut<'_> {
@@ -922,7 +1086,7 @@ impl DoubleArray {
     }
 
     pub fn begin_mut_with_elem_size(&mut self, elem_size: usize) -> DoubleArrayIteratorMut<'_> {
-        DoubleArrayIteratorMut::new(&mut self.data, 0, self.size, elem_size)
+        DoubleArrayIteratorMut::new(self.data.bytes_mut(), 0, self.size, elem_size)
     }
 
     pub fn set_end(&mut self, it: &DoubleArrayIterator<'_>) {
@@ -930,10 +1094,12 @@ impl DoubleArray {
     }
 
     pub fn append(&mut self, d: &DoubleArray) {
-        if self.data.len() < self.size + d.size {
-            self.data.resize(self.size + d.size, 0);
+        let size = self.size;
+        let data = self.data.make_owned();
+        if data.len() < size + d.size {
+            data.resize(size + d.size, 0);
         }
-        self.data[self.size..self.size + d.size].copy_from_slice(&d.data[..d.size]);
+        data[size..size + d.size].copy_from_slice(&d.data.bytes()[..d.size]);
         self.size += d.size;
     }
 
@@ -943,11 +1109,11 @@ impl DoubleArray {
 
     pub fn get_u32_at(&self, i: u32) -> u32 {
         let i = i as usize;
-        u32::from_ne_bytes(self.data[i..i + 4].try_into().unwrap())
+        u32::from_ne_bytes(self.data.bytes()[i..i + 4].try_into().unwrap())
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data[..self.size]
+        &self.data.bytes()[..self.size]
     }
 }
 
@@ -1879,6 +2045,32 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn double_array_regions_are_disjoint_views() {
+        use std::sync::Arc;
+        let buf = Arc::new(unsafe { SharedBytes::from_pod_vec(vec![0u8; 32]) });
+        let a = DoubleArray::from_bytes([1u32.to_ne_bytes(), 7u32.to_ne_bytes()].concat(), 8);
+        let b = DoubleArray::from_bytes(vec![9; 20], 20);
+        // SAFETY: the two regions do not overlap.
+        let mut ra = unsafe { buf.place(0, 16, a.clone()) };
+        let rb = unsafe { buf.place(16, 16, b.clone()) };
+        assert!(SharedBytes::is_region(&ra));
+        // Does not fit: stays owned.
+        assert!(!SharedBytes::is_region(&rb));
+        assert_eq!(ra, a);
+        assert_eq!(rb, b);
+        assert_eq!(ra.get_u32_at(4), 7);
+        ra.begin_mut().erase(4);
+        assert_eq!(ra.get_u32_at(0), 0);
+        let copy = ra.clone();
+        assert!(!SharedBytes::is_region(&copy));
+        assert_eq!(copy, ra);
+        ra.append(&b);
+        assert!(!SharedBytes::is_region(&ra));
+        assert_eq!(ra.data().len(), 28);
+        assert_eq!(&ra.data()[8..], &b.data()[..]);
+    }
+
     use super::*;
 
     #[test]

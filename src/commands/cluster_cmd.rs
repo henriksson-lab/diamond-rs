@@ -672,18 +672,25 @@ impl CascadedBackend for NativeBlock {
         callback: &mut dyn crate::cluster::cascaded::helpers::EdgeCallback,
     ) -> Result<(), String> {
         self.ensure_loaded()?;
-        let active = self
-            .records
-            .iter()
-            .enumerate()
-            .filter(|(oid, _)| filter.is_none_or(|set| set.get(*oid as OId)))
-            .map(|(oid, record)| (oid as OId, record.clone()))
-            .collect::<Vec<_>>();
-        let local_to_block = active.iter().map(|(oid, _)| *oid).collect::<Vec<_>>();
-        let records = active
-            .into_iter()
-            .map(|(_, record)| record)
-            .collect::<Vec<_>>();
+        // Without a filter the round searches the whole block: borrow its
+        // records instead of copying every sequence and ID (CP-1).
+        let (local_to_block, records): (Vec<OId>, std::borrow::Cow<'_, [FastaRecord]>) =
+            match filter {
+                None => (
+                    (0..self.records.len() as OId).collect(),
+                    std::borrow::Cow::Borrowed(self.records.as_slice()),
+                ),
+                Some(set) => {
+                    let (oids, records) = self
+                        .records
+                        .iter()
+                        .enumerate()
+                        .filter(|(oid, _)| set.get(*oid as OId))
+                        .map(|(oid, record)| (oid as OId, record.clone()))
+                        .unzip::<_, _, Vec<_>, Vec<_>>();
+                    (oids, std::borrow::Cow::Owned(records))
+                }
+            };
         let extension_mode = if config.extension_mode.is_empty() {
             None
         } else {
@@ -863,7 +870,7 @@ impl CascadedBackend for NativeBlock {
         let mut edges = super::search_blocks::run_cluster_edges_with_owner(
             &search,
             &records,
-            (!config.self_search).then_some(records.as_slice()),
+            (!config.self_search).then_some(&records[..]),
             config.chunk_size,
             database_letters,
             blastp::ClusterSearchOptions {

@@ -316,6 +316,42 @@ impl<SeedLoc: SeedLocation> SeedArray<SeedLoc> {
         &self.stats
     }
 
+    /// Give up the entry storage: per relative partition, the shared buffer
+    /// that holds it and its byte range. The join then overwrites each
+    /// partition with its own output, as upstream's `hash_join` does.
+    pub fn into_shared_partitions(
+        self,
+    ) -> Vec<(
+        std::sync::Arc<crate::util::data_structures::SharedBytes>,
+        usize,
+        usize,
+    )>
+    where
+        SeedLoc: 'static,
+    {
+        use crate::util::data_structures::SharedBytes;
+        use std::sync::Arc;
+        let entry = std::mem::size_of::<SeedArrayEntry<SeedLoc>>();
+        if let Some(data) = self.data {
+            // SAFETY: `SeedArrayEntry` is `repr(C, packed)` over packed
+            // integer fields: no padding and every byte pattern is valid.
+            let buf = Arc::new(unsafe { SharedBytes::from_pod_vec(data) });
+            self.begin
+                .windows(2)
+                .map(|w| (buf.clone(), w[0] as usize * entry, (w[1] - w[0]) as usize * entry))
+                .collect()
+        } else {
+            self.entries
+                .into_iter()
+                .map(|part| {
+                    let len = part.len() * entry;
+                    // SAFETY: as above.
+                    (Arc::new(unsafe { SharedBytes::from_pod_vec(part) }), 0, len)
+                })
+                .collect()
+        }
+    }
+
     pub fn key_bits(&self) -> i32 {
         self.key_bits
     }

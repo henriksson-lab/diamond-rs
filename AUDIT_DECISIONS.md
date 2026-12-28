@@ -1527,3 +1527,98 @@ the two upstream builds agree on all of them.
   port's single `--max-hsps 1` band is [-45, 76), which does not contain
   upstream's diagonal (-245), so upstream builds or picks a different band
   for this target. Not investigated further in this round.
+
+### Round 10 performance
+Findings `findings10/blastx-parity.md` BP-3 and `findings10/cluster-parity.md`
+CP-1. CPU = user+sys (`/usr/bin/time -l`), arm64, `-p 1` unless noted; RSS =
+peak resident. Format: before -> after (upstream). Every bench output was
+compared with the 71b78db binary (`work/fix17/bench.sh`, 345 files: blastp
+default/`--very-sensitive`/`--ext full`/`--ext global`/self, `--swipe` cbs
+0/1, blastx with and without `-F 15` (10.5k and 60k databases, range
+culling, long reads, `--long-reads`, frameshift reads, the BP-3 inputs),
+cluster/linclust/deepclust on db.faa and big.faa at `-p 1` and `-p 4`, and
+the `cluster-parity` case lists 1, 2 and 4 (cluster options, linclust,
+deepclust, realign, recluster, reassign, greedy-vertex-cover) at `-p 1` and
+`-p 4`). All are byte-identical. The x86_64 build (Rosetta, SSE4.1, no AVX2)
+gives the same output as arm64 for the BP-3 inputs, blastx `-F 15`
+`-p 1`/`-p 4`, cluster/deepclust big.faa `-p 1`/`-p 4` and linclust, and
+passes the 3-frame, stage-0 and `DoubleArray` unit tests.
+- **BP-3: 3-frame SIMD kernels scanned the union of the lanes' diagonals.**
+  `banded_3frame_simd::score_batch_{neon,sse2,avx2}_impl` now use
+  upstream's per-lane offset layout (`banded_3frame_swipe.cpp`
+  `d_begin[c] = d_end - band`, `TargetIterator::pos`): lane `l` enters the
+  batch at step `d_end_l - min_d` and scores subject position
+  `t - offset_l`, so all lanes share one window of `band` query rows and a
+  step costs O(band) whatever the spread of the diagonals. The batch, the
+  shared band and therefore the scores are unchanged (3-frame score-only
+  scores stay batch dependent, as upstream). Each lane visits its own cells
+  in the same order as before (subject position, row, frame), so end points
+  and ties are unchanged; the per-lane row-range masks (`klo`/`khi`, the
+  scalar wide-band validity) are gone, since every window row is in every
+  lane's band. Steps at which no lane has a subject letter (or the window
+  is empty) are skipped: such a step leaves every row the next step reads
+  at H = 0, E = NEG, so the previous column is reset instead (upstream
+  iterates them). Tests: the randomized scalar comparison has a new
+  long-query shape (3000 aa query, subjects up to 40 aa, diagonals spread
+  over +-2900, so most batches skip steps); `wide_band_uses_scalar_row_validity`
+  is now `wide_band_matches_scalar`.
+  Results: L300 vs c250 `-F 15` 1.07 -> 0.08 s (0.23); L300 vs r.dmnd 1.80
+  -> 0.15 (0.28); L300 `--long-reads` 1.10 -> 0.09 (0.18); mb_300000 `-F 15`
+  / `--long-reads` 1.51 / 1.75 -> 0.13 / 0.17 (0.25 / 0.27); mb_1000000
+  `-F 15` / `--long-reads` 7.05 / 7.46 -> 0.31 / 0.61 (0.88 / 1.00), RSS 123
+  -> 61 MB (53); mb_1000000 vs four.faa `--long-reads -p 4` 3.91 -> 0.20
+  (1.31); many_30000_30 2.13 -> 0.65 (0.63); many_10000_100 `-p 4` 1.54 ->
+  1.14 (1.67); cds_1000000 `-F 15 --range-culling -p 4` 0.77 -> 0.38
+  (0.95). (The finding's 5.3 s for L300/c250 was measured before the round 10
+  batch grouping change; this tree started at 1.07 s.) The 10.5k-read
+  `-F 15` runs are unchanged (0.81/1.01 -> 0.79/1.02 s at `-p 1`/`-p 4`).
+- **CP-1: cluster/deepclust peak memory.** The heap profile of this tree
+  differs from the finding's: clustering does not use the prepared seed join
+  (`PreparedSeedJoin`, the compact blastp path) but the stage-0 path
+  (`search_shape_with_seed_loc`), and the peak (in the first, Fast round,
+  and again in the Linclust40 round) was the stage-0 hash-join output:
+  `seed_join_worker_with_config` gave every partition of the chunk two new
+  `DoubleArray`s, 2 x 18 MB at 2.7M seeds, next to the 2 x 16 MB seed
+  arrays. Upstream's `hash_join` writes each partition's output over that
+  partition's own seed entries (`DoubleArray out_r((void*)R.data)`). Now:
+  - `stage0::seed_join_in_place` consumes the two seed arrays
+    (`SeedArray::into_shared_partitions`), joins each partition as before
+    and copies its output over the partition's entries; a group of `n`
+    entries of `4 + w` bytes becomes `4 + n * w` bytes, so it always fits
+    (if not, the array stays owned).
+  - `DoubleArray` can be a region of a shared buffer
+    (`util::data_structures::SharedBytes`, which owns the seed-array
+    vector). Regions are disjoint and only created by `SharedBytes::place`;
+    `clone` and `append` copy a region into an owned array. The bytes, sizes
+    and iterators are the same as the owned arrays', so masking, frequent
+    seeds, k-mer ranking and stage 1 are unchanged.
+  - `NativeBlock::run_search` borrows the block's records when the round has
+    no filter instead of cloning every record (`Cow`).
+  Test `seed_join_in_place_matches_worker` (contiguous and one-pass seed
+  arrays, `PackedLoc` and `PackedLocId`) compares the bytes with the worker's;
+  `double_array_regions_are_disjoint_views` covers the region semantics.
+  Results (big.faa, 10.5k sequences): cluster `-p 1` 8.69 s / 126 MB -> 8.53
+  s / 76 MB (6.94 s / 67 MB); `-p 4` 9.51 / 133 -> 9.48 / 84 (13.19 / 87);
+  deepclust `-p 1` 15.16 / 123 -> 14.84 / 74 (11.48 / 67); `-p 4` 16.39 /
+  132 -> 16.74 / 75 (20.18 / 94); linclust `-p 1` 0.53 / 51 -> 0.51 / 41
+  (0.67 / 34). CPU is unchanged within noise. (The finding measured
+  upstream at 73/75 MB with `-p 2`.)
+- *Deferred / revisit:*
+  - CP-1 (a), not storing the prepared join's `MatchBlock`s
+    (`PreparedSeedJoin`, blastp's compact path): implemented with a
+    per-partition masked-ordinal bitset and a merge-join iterator in the
+    consumer (patches `work/fix17/parallel_maskedblocks.patch` and the
+    `JoinBlocks` part of `work/fix17/seed_array_joinblocks.patch`). It cut
+    blastp self-search RSS 69 -> 52 MB (upstream 53) and `--very-sensitive`
+    66 -> 60, but the second join pass cost 2.5% CPU on `--very-sensitive
+    -p 1` (2.43 -> 2.49 s, three runs each), so it was not kept. Exact-size
+    block vectors (CP-1 (b), per partition) did not lower RSS. Revisit
+    together with a cheaper consumer walk.
+  - CP-1 (c), contiguous cluster records: the block's `Vec<FastaRecord>`
+    (5 + 1.3 MB with `push` slack), the filtered round copy and the copies
+    in `DoubleIndexedBackend::load_query`/`run_reference` (about 2.9 MB each
+    at 9k sequences) remain. They no longer set the peak.
+  - Cluster single-thread CPU (8.5 vs 6.9 s, 14.8 vs 11.5 s for deepclust)
+    is the open single-thread efficiency item.
+  - The AVX2 3-frame kernel shares the new layout and compiles, but Rosetta
+    has no AVX2, so only the NEON and SSE2 kernels have run.

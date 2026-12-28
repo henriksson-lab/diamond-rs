@@ -122,7 +122,7 @@ pub struct SearchShapePartition<'a> {
 }
 
 pub trait Stage0SeedLocation:
-    SeedLocation + SeedLocBytes + crate::util::algo::HashJoinValue + Send + Sync
+    SeedLocation + SeedLocBytes + crate::util::algo::HashJoinValue + Send + Sync + 'static
 {
     fn build_ranking(
         enabled: bool,
@@ -226,6 +226,71 @@ where
             *ref_out = join.1;
             Ok(())
         })
+}
+
+/// [`seed_join_worker_with_config`] over every partition of a chunk that
+/// consumes the seed arrays: each partition's join output is written over
+/// that partition's own seed entries (upstream `hash_join`:
+/// `DoubleArray out_r((void*)R.data)`), so the chunk's hits take no memory
+/// beyond the seed arrays. A partition whose output does not fit (it always
+/// does: a group of `n` entries of `4 + w` bytes becomes `4 + n * w` bytes)
+/// keeps an owned array. The hits are the same bytes as the worker's.
+pub fn seed_join_in_place<SeedLoc>(
+    query_seeds: SeedArray<SeedLoc>,
+    ref_seeds: SeedArray<SeedLoc>,
+    config: &HashJoinConfig,
+) -> Result<(Vec<DoubleArray>, Vec<DoubleArray>), String>
+where
+    SeedLoc: SeedLocation + crate::util::algo::HashJoinValue + 'static,
+{
+    use crate::data::seed_array::SeedArrayEntry;
+    use rayon::prelude::*;
+    let bits = query_seeds.key_bits();
+    if bits != ref_seeds.key_bits() {
+        return Err("Joining seed arrays with different key lengths.".to_string());
+    }
+    let query_parts = query_seeds.into_shared_partitions();
+    let ref_parts = ref_seeds.into_shared_partitions();
+    let entry = std::mem::size_of::<SeedArrayEntry<SeedLoc>>();
+    let joined: Vec<(DoubleArray, DoubleArray)> = query_parts
+        .par_iter()
+        .zip(ref_parts.par_iter())
+        .map(|((query_buf, query_start, query_len), (ref_buf, ref_start, ref_len))| {
+            let (query_out, ref_out) = {
+                // SAFETY: each partition's byte range is touched by this
+                // closure only; `SeedArrayEntry` is packed (alignment 1).
+                let query = unsafe {
+                    let bytes = query_buf.bytes_mut(*query_start, *query_len);
+                    std::slice::from_raw_parts(
+                        bytes.as_ptr().cast::<SeedArrayEntry<SeedLoc>>(),
+                        query_len / entry,
+                    )
+                };
+                let reference = unsafe {
+                    let bytes = ref_buf.bytes_mut(*ref_start, *ref_len);
+                    std::slice::from_raw_parts(
+                        bytes.as_ptr().cast::<SeedArrayEntry<SeedLoc>>(),
+                        ref_len / entry,
+                    )
+                };
+                try_hash_join_with_config(
+                    Relation::new(query, query.len()),
+                    Relation::new(reference, reference.len()),
+                    bits as u32,
+                    config,
+                )?
+            };
+            // SAFETY: the partition's entries are no longer read; from here
+            // on only the returned array refers to its bytes.
+            unsafe {
+                Ok((
+                    query_buf.place(*query_start, *query_len, query_out),
+                    ref_buf.place(*ref_start, *ref_len, ref_out),
+                ))
+            }
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(joined.into_iter().unzip())
 }
 
 /// Runs `process` for every index in `0..count` on the current Rayon pool and
@@ -501,17 +566,11 @@ where
         };
 
         let relative_count = range.size() as usize;
-        let mut query_hits = vec![DoubleArray::new(); relative_count];
-        let mut reference_hits = vec![DoubleArray::new(); relative_count];
-        seed_join_worker_with_config(
-            &query_seeds,
-            &reference_seeds,
-            0,
-            relative_count,
-            &mut query_hits,
-            &mut reference_hits,
-            &config.hash_join,
-        )?;
+        let query_seed_count = query_seeds.size();
+        let reference_seed_count = reference_seeds.size();
+        let (mut query_hits, mut reference_hits) =
+            seed_join_in_place(query_seeds, reference_seeds, &config.hash_join)?;
+        debug_assert_eq!(query_hits.len(), relative_count);
 
         let mut mask_stats = MaskSeedsStats::default();
         let mut frequent_seed_stats = None;
@@ -577,8 +636,8 @@ where
         report.chunks.push(SearchShapeChunkReport {
             chunk,
             range,
-            query_seed_count: query_seeds.size(),
-            reference_seed_count: reference_seeds.size(),
+            query_seed_count,
+            reference_seed_count,
             mask_stats,
             frequent_seed_stats,
             searched_partitions,
@@ -827,6 +886,93 @@ mod tests {
         let total_ref_bytes: u32 = ref_hits.iter().map(|x| x.data().len() as u32).sum();
         assert!(total_query_bytes > 0);
         assert!(total_ref_bytes > 0);
+    }
+
+    /// The in-place join gives the worker's bytes, for contiguous
+    /// (`from_histogram`) and per-partition (`one_pass`) seed arrays, and
+    /// stores them in the seed arrays' own buffers.
+    #[test]
+    fn seed_join_in_place_matches_worker() {
+        fn check<SeedLoc: Stage0SeedLocation>(contiguous: bool) {
+            let reduction = Reduction::default_reduction();
+            let shapes = ShapeConfig::from_codes(&["1101".to_string()], 0, &reduction).unwrap();
+            let ctx = EnumSeedsContext {
+                shapes: &shapes,
+                reduction: &reduction,
+                min_query_len: 0,
+                query_contexts: 1,
+            };
+            let seedp_bits = 3;
+            let range = SeedPartitionRange::with_bounds(0, 8);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut make = |n: usize| {
+                let mut block = Block::new();
+                for i in 0..n {
+                    let len = 20 + (i * 7) % 40;
+                    let seq: Vec<i8> = (0..len)
+                        .map(|_| {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            (seed % 6) as i8
+                        })
+                        .collect();
+                    block
+                        .push_back(&seq, Some("s"), None, 0, SequenceType::AminoAcid, 0, false)
+                        .unwrap();
+                }
+                block
+            };
+            let mut query = make(12);
+            let mut reference = make(17);
+            let build = |block: &mut Block| {
+                if contiguous {
+                    initialize_histogram(block, &shapes, &reduction, seedp_bits);
+                    let histogram = block.hst().get(0).clone();
+                    let partition = block.hst().partition().clone();
+                    let cfg = enum_cfg(Some(&partition));
+                    SeedArray::<SeedLoc>::from_histogram(
+                        block, &histogram, &range, seedp_bits, &NO_FILTER, &cfg, &ctx,
+                    )
+                    .unwrap()
+                } else {
+                    let partition = vec![0, block.seqs().len() as u32];
+                    let cfg = enum_cfg(Some(&partition));
+                    SeedArray::<SeedLoc>::one_pass(
+                        block, &range, seedp_bits, &NO_FILTER, &cfg, &ctx, 1,
+                    )
+                    .unwrap()
+                }
+            };
+            let query_seeds = build(&mut query);
+            let ref_seeds = build(&mut reference);
+            let config = HashJoinConfig::default();
+            let n = range.size() as usize;
+            let mut query_hits = vec![DoubleArray::new(); n];
+            let mut ref_hits = vec![DoubleArray::new(); n];
+            seed_join_worker_with_config(
+                &query_seeds,
+                &ref_seeds,
+                0,
+                n,
+                &mut query_hits,
+                &mut ref_hits,
+                &config,
+            )
+            .unwrap();
+            let (query_in_place, ref_in_place) =
+                seed_join_in_place(query_seeds, ref_seeds, &config).unwrap();
+            assert_eq!(query_in_place, query_hits);
+            assert_eq!(ref_in_place, ref_hits);
+            assert!(query_hits.iter().any(|hits| !hits.data().is_empty()));
+            for hits in query_in_place.iter().chain(&ref_in_place) {
+                assert!(crate::util::data_structures::SharedBytes::is_region(hits));
+            }
+        }
+        check::<PackedLoc>(true);
+        check::<PackedLoc>(false);
+        check::<PackedLocId>(true);
+        check::<PackedLocId>(false);
     }
 
     #[test]
