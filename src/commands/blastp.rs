@@ -1822,6 +1822,11 @@ pub struct BlastpConfig {
     /// Internal blastx layout. When present, every source query contributes
     /// six consecutive protein records (one per translated context).
     pub translated_query_layout: Option<TranslatedQueryLayout>,
+    /// Internal (round 18, D18-1): the query stream of a protein search also
+    /// receives, in query order, every query without seed hits (no matches,
+    /// `seeded == false`), so that a single-block writer can print their
+    /// unaligned records as the blocked join does.
+    pub stream_unseeded_queries: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -6179,7 +6184,10 @@ fn run_impl(
 
     // `align_worker` skips a source query whose retained-hit iterator is
     // null before invoking the ordinary (non-frameshift) extension pipeline.
-    // Only queries with seed hits can emit an unaligned output record.
+    // Such queries are not extended here either; their unaligned records
+    // are written by the single-block writers (`seeded == false`, and
+    // `stream_unseeded_queries` for the direct stream) or the blocked join
+    // (D18-1, UPSTREAM_BUGS.md).
     // Process each query in input order. Native blastp keeps lazy target
     // masking disabled, so the C++-style extension path can read the shared
     // target block without serializing all queries.
@@ -6995,8 +7003,37 @@ fn run_impl(
         let process = |query: usize, hits: &mut [Vec<CompactHit>], _: &mut ()| {
             process_query((query, &query_records[query], &mut hits[0]))
         };
+        // D18-1: with `stream_unseeded_queries`, the stream also receives the
+        // queries without seed hits (skipped, or in no hit batch at all), in
+        // query order; `next_streamed` is the first query not yet streamed.
+        let next_streamed = std::sync::atomic::AtomicUsize::new(0);
+        let stream_unseeded = |stream: &mut QueryStream<'_>, queries: std::ops::Range<usize>| {
+            for query in queries {
+                stream(StreamedQuery {
+                    query_idx: query,
+                    record: Some(&query_records[query]),
+                    matches: Vec::new(),
+                    seeded: false,
+                    query_oids: edge_query_oids.as_deref().unwrap_or(&[]),
+                    query_self_aln_scores: &query_self_aln_scores,
+                    target_oids: edge_target_oids.as_deref().unwrap_or(&[]),
+                    target_self_aln_scores: &target_self_aln_scores,
+                })?;
+            }
+            io::Result::Ok(())
+        };
         let emit = |query: usize, output: QueryOutput| -> io::Result<()> {
             let record = &query_records[query];
+            if config.stream_unseeded_queries {
+                use std::sync::atomic::Ordering::Relaxed;
+                let first = next_streamed.load(Relaxed);
+                let stream = stream
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("query stream missing"))?;
+                let end = if matches!(output, QueryOutput::Skip) { query + 1 } else { query };
+                stream_unseeded(&mut **stream, first..end.max(first))?;
+                next_streamed.store(first.max(query + 1), Relaxed);
+            }
             match output {
                 QueryOutput::Skip => (),
                 QueryOutput::Stream {
@@ -7066,6 +7103,14 @@ fn run_impl(
         );
         crate::align::align::align_queries(&alignment_config, &mut backend, &mut alignment_state)
             .map_err(io::Error::other)?;
+        drop(backend);
+        if config.stream_unseeded_queries {
+            let stream = stream
+                .as_mut()
+                .ok_or_else(|| io::Error::other("query stream missing"))?;
+            let first = next_streamed.load(std::sync::atomic::Ordering::Relaxed);
+            stream_unseeded(&mut **stream, first..query_records.len().max(first))?;
+        }
     }
     // Source disk usage is a maximum across reference blocks, not a sum.
     crate::basic::statistics::max_statistics(
@@ -7910,6 +7955,7 @@ mod tests {
             tmpdir: tmpdir.clone(),
             target_indexed: false,
             translated_query_layout: None,
+            stream_unseeded_queries: false,
         })
         .unwrap();
 

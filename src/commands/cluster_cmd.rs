@@ -795,6 +795,7 @@ impl CascadedBackend for NativeBlock {
                 tmpdir: self.options.tmpdir.clone(),
                 target_indexed: false,
                 translated_query_layout: None,
+                stream_unseeded_queries: false,
             });
         search.query_files.clear();
         search.database.clear();
@@ -1236,6 +1237,7 @@ impl CascadedWrapperBackend for NativeBackend {
                 tmpdir: self.options.tmpdir.clone(),
                 target_indexed: false,
                 translated_query_layout: None,
+                stream_unseeded_queries: false,
             });
         search.query_files.clear();
         search.database.clear();

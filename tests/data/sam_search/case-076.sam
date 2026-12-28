@@ -8,3 +8,4 @@ domain_query	0	gapped_ref indel <subject>& title<>alternate second title	1	255	2
 domain_query	0	reordered three disjoint domains	302	255	78M	*	0	0	MKTAYIAKQRQISFVKSHFSRQDILDLWIYHTQGYFPDWQNYTPGPGIRYPLTFGWCFKELDYVYDGQFKKDELEKTR	*	AS:i:166	NM:i:0	ZL:i:379	ZR:i:421	ZE:f:2.63e-52	ZI:i:100	ZF:i:1	ZS:i:1	MD:Z:78	ZQ:i:379
 domain_query	0	reordered three disjoint domains	1	255	71M	*	0	0	SWLWSNWPRYMFQAHHGTMDHWGMNQMYDSETVKTFGMKKGINYKPNDPQSLSLWPNHFTTGCGMMCRNWT	*	AS:i:157	NM:i:0	ZL:i:379	ZR:i:396	ZE:f:1.14e-48	ZI:i:100	ZF:i:1	ZS:i:309	MD:Z:71	ZQ:i:379
 domain_query	0	reordered three disjoint domains	152	255	70M	*	0	0	MRHWITDLQPNFVKYCEGSIKTLHVPQWYDAFNRCGIMNQEWKYPFHSVDLTCKIWQFNDYHPMGVERLS	*	AS:i:156	NM:i:0	ZL:i:379	ZR:i:394	ZE:f:2.23e-48	ZI:i:100	ZF:i:1	ZS:i:159	MD:Z:70	ZQ:i:379
+unaligned	4	*	0	255	*	*	0	0	*	*

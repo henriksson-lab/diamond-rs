@@ -600,6 +600,7 @@ fn blastp_config(options: &Options, invocation: &[u8]) -> io::Result<BlastpConfi
         tmpdir: options.path("tmpdir").unwrap_or_default(),
         target_indexed,
         translated_query_layout: None,
+        stream_unseeded_queries: false,
     })
 }
 

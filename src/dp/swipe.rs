@@ -21,6 +21,7 @@ use crate::util::geo;
 use crate::util::interval::Interval;
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 #[path = "swipe/banded_3frame_swipe.rs"]
@@ -1178,6 +1179,9 @@ thread_local! {
     /// property here: consecutive queries reuse capacity without making the
     /// result objects allocator-parametric or extending any borrowed data.
     static DISPATCH_SCRATCH: RefCell<DispatchScratch> = RefCell::new(DispatchScratch::default());
+    /// Per-target results of the PARALLEL shared-counter streams
+    /// (`full_many_stream`), reused across calls.
+    static STREAM_RESULTS: RefCell<Vec<AtomicU64>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn dispatch_swipe(
@@ -1203,7 +1207,7 @@ fn dispatch_swipe_precomputed(
     subject_begin: &[DpTarget],
     overflow: &mut TargetVec,
     p: &Params<'_>,
-    precomputed: &[(simd_endpoint::Endpoint, bool)],
+    precomputed: &[AtomicU64],
 ) -> Vec<Hsp> {
     debug_assert_eq!(subject_begin.len(), precomputed.len());
     DISPATCH_SCRATCH.with(|scratch| {
@@ -1240,32 +1244,30 @@ fn full_many_stream(
     targets: &[DpTarget],
     p: &Params<'_>,
     workers: usize,
-) -> Option<Vec<(simd_endpoint::Endpoint, bool)>> {
-    use std::sync::atomic::AtomicUsize;
+    results: &[AtomicU64],
+) -> bool {
+    debug_assert!(results.len() >= targets.len());
     let bias = p.composition_bias.unwrap_or(&[]);
-    let score_targets: Vec<simd_trace::TraceTarget<'_>> = targets
-        .iter()
-        .map(|target| {
-            let subject: &[Letter] = if target.blank() { &[] } else { target.seq.as_ref() };
-            simd_trace::TraceTarget {
-                subject,
-                d_begin: -(subject.len() as i32 - 1),
-                d_end: p.query.len() as i32,
-                matrix: target.matrix.as_deref(),
-                matrix_scale: target.matrix_scale(),
-            }
-        })
-        .collect();
-    let next = AtomicUsize::new(0);
+    // Round 18 (R18-RV-1): the streams read the targets in place and store
+    // each claimed result into the shared `results` slot of its index (each
+    // index is claimed exactly once), so per-stream state is O(lanes), not
+    // O(targets).
+    let target = |index: usize| {
+        let target = &targets[index];
+        let subject: &[Letter] = if target.blank() { &[] } else { target.seq.as_ref() };
+        (subject, target.matrix.as_deref())
+    };
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
     let run = || {
         DISPATCH_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            let mut out = Vec::new();
-            let mut done = Vec::new();
             simd_endpoint::endpoint_full_many_stream(
                 p.query,
-                &score_targets,
+                targets.len(),
+                &target,
+                standard,
                 p.score_matrix,
                 bias,
                 p.flags.any(Flags::SEMI_GLOBAL),
@@ -1273,25 +1275,42 @@ fn full_many_stream(
                 score_bin,
                 &next,
                 &mut scratch.endpoint,
-                &mut out,
-                &mut done,
+                &mut |index, (endpoint, saturated)| {
+                    results[index].store(
+                        pack_stream_result(endpoint, saturated),
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                },
             )
-            .then(|| (out, done))
         })
     };
-    let parts: Vec<_> = if workers <= 1 {
-        vec![run()]
+    // Every stream makes the same (deterministic) applicability decision.
+    if workers <= 1 {
+        run()
     } else {
-        (0..workers).into_par_iter().map(|_| run()).collect()
-    };
-    let mut results = vec![(simd_endpoint::Endpoint::default(), false); targets.len()];
-    for part in parts {
-        let (out, done) = part?;
-        for index in done {
-            results[index] = out[index];
-        }
+        (0..workers).into_par_iter().map(|_| run()).collect::<Vec<_>>().into_iter().all(|ok| ok)
     }
-    Some(results)
+}
+
+/// A score-only stream result `(endpoint, saturated)` in one word: score in
+/// bits 0..32, subject end in bits 32..63, saturation in bit 63. Score-only
+/// endpoints have `query_end == 1` (no row tracking).
+fn pack_stream_result(endpoint: simd_endpoint::Endpoint, saturated: bool) -> u64 {
+    debug_assert!(endpoint.query_end == 1 && endpoint.score >= 0 && endpoint.subject_end >= 0);
+    endpoint.score as u32 as u64
+        | (endpoint.subject_end as u32 as u64 & 0x7fff_ffff) << 32
+        | (saturated as u64) << 63
+}
+
+fn unpack_stream_result(word: u64) -> (simd_endpoint::Endpoint, bool) {
+    (
+        simd_endpoint::Endpoint {
+            score: word as u32 as i32,
+            query_end: 1,
+            subject_end: ((word >> 32) & 0x7fff_ffff) as i32,
+        },
+        word >> 63 != 0,
+    )
 }
 
 /// `AsyncTargetBuffer` refills a lane as soon as its subject ends or its score
@@ -1592,7 +1611,7 @@ fn dispatch_swipe_with_scratch(
     overflow: &mut TargetVec,
     p: &Params<'_>,
     scratch: &mut DispatchScratch,
-    precomputed: Option<&[(simd_endpoint::Endpoint, bool)]>,
+    precomputed: Option<&[AtomicU64]>,
 ) -> Vec<Hsp> {
     if subject_begin.is_empty() {
         return Vec::new();
@@ -2141,7 +2160,9 @@ fn dispatch_swipe_with_scratch(
                         .iter()
                         .zip(precomputed)
                         .filter(|(target, _)| !target.blank() && !target.seq.is_empty())
-                        .map(|(_, result)| *result),
+                        .map(|(_, result)| {
+                            unpack_stream_result(result.load(std::sync::atomic::Ordering::Relaxed))
+                        }),
                 );
                 true
             } else {
@@ -2719,13 +2740,22 @@ pub fn swipe_threads_with_config(
         // results as one stream per worker first (see `full_many_stream`),
         // then post-process the same ranges as before.
         let stream = fetch != channels && full_many_streamable(p);
-        let work = || {
+        let work = || STREAM_RESULTS.with(|cell| {
+            // The stream results are reused across calls (one slot per
+            // target); a nested call on this thread (work stealing) gets its
+            // own buffer.
+            let mut guard = cell.try_borrow_mut().ok();
+            let mut owned = Vec::new();
+            let buffer: &mut Vec<AtomicU64> = guard.as_deref_mut().unwrap_or(&mut owned);
             let precomputed = if stream {
-                full_many_stream(begin, p, workers)
+                if buffer.len() < begin.len() {
+                    buffer.resize_with(begin.len(), || AtomicU64::new(0));
+                }
+                let results = &buffer[..begin.len()];
+                full_many_stream(begin, p, workers, results).then_some(results)
             } else {
                 None
             };
-            let precomputed = precomputed.as_deref();
             (0..workers)
                 .into_par_iter()
                 .map(|_| {
@@ -2751,7 +2781,7 @@ pub fn swipe_threads_with_config(
                     (output, local_overflow)
                 })
                 .collect::<Vec<_>>()
-        };
+        });
         let results = if workers == rayon::current_num_threads() {
             work()
         } else {
@@ -5239,9 +5269,10 @@ mod tests {
             p.swipe_bin = bin;
             p.composition_bias = Some(&cbs);
             assert!(full_many_streamable(&p));
-            let Some(pre) = full_many_stream(&targets, &p, 3) else {
+            let pre: Vec<AtomicU64> = (0..targets.len() + 5).map(|_| AtomicU64::new(0)).collect();
+            if !full_many_stream(&targets, &p, 3, &pre) {
                 return;
-            };
+            }
             let mut compared = 0;
             for range in (0..targets.len()).step_by(64).map(|i| i..(i + 64).min(targets.len())) {
                 let (mut o1, mut o2) = (TargetVec::default(), TargetVec::default());
@@ -5257,6 +5288,23 @@ mod tests {
                 compared += direct.len() + o1.size() as usize;
             }
             assert!(compared > 50, "bin {bin}: {compared}");
+        }
+    }
+
+    /// Round 18 (R18-RV-1): the shared stream result slots hold every
+    /// score-only kernel result exactly.
+    #[test]
+    fn stream_result_packing_round_trips() {
+        for score in [0, 1, 127, 255, 32_767, 65_535] {
+            for subject_end in [0, 1, 5_000, i32::MAX] {
+                for saturated in [false, true] {
+                    let endpoint = simd_endpoint::Endpoint { score, query_end: 1, subject_end };
+                    assert_eq!(
+                        unpack_stream_result(pack_stream_result(endpoint, saturated)),
+                        (endpoint, saturated)
+                    );
+                }
+            }
         }
     }
 

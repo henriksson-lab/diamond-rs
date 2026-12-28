@@ -101,6 +101,17 @@ pub(super) fn run(
     })
 }
 
+/// Round 18 (D18-1, UPSTREAM_BUGS.md "Single-block runs drop the unaligned
+/// records of queries without seed hits"): upstream's `align_worker` pushes
+/// a null output for a query with no seed hit (align/align.cpp:186-189), so a
+/// single-block run never prints its unaligned record, while the blocked join
+/// (output/join_blocks.cpp) prints one for every query without hits. The
+/// direct (single-block) writers print the record for these queries too,
+/// under exactly the join's condition, so the output does not depend on `-b`.
+fn report_unseeded_queries(config: &BlastpConfig, format: OutputFormat) -> bool {
+    config.report_unaligned != 0 && format.code != crate::output::format::FormatCode::Daa
+}
+
 impl DoubleIndexedBackend for NativeBackend<'_> {
     type Query = QueryOwner;
     type Round = RoundOwner;
@@ -394,6 +405,15 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
             && config.frame_shift == 0
             && !iterated
             && records.len() as u64 == selected_sequence_count;
+        let report_unseeded = report_unseeded_queries(config, format);
+        let stream_direct = !iterated
+            && !taxon_join
+            && config.global_ranking_targets == 0
+            && records.len() as u64 == selected_sequence_count
+            && !q.prepared
+            && q.chunk.translated.is_none();
+        // D18-1: the direct stream also gets the queries without seed hits.
+        q.block_config.stream_unseeded_queries = stream_direct && report_unseeded;
         let search_config = if taxon_join {
             let mut unlimited = q.block_config.clone();
             unlimited.max_target_seqs = i64::MAX;
@@ -401,12 +421,6 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
         } else {
             std::borrow::Cow::Borrowed(&q.block_config)
         };
-        let stream_direct = !iterated
-            && !taxon_join
-            && config.global_ranking_targets == 0
-            && records.len() as u64 == selected_sequence_count
-            && !q.prepared
-            && q.chunk.translated.is_none();
         // Blocks that go through the intermediate-file join (several
         // reference blocks, `--iterate`, single-block `--taxon-k`) write each
         // query's records to the join file as soon as the ordered sink
@@ -514,7 +528,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
                         oids,
                     );
                     references.load_matched_taxonomy(dictionary)?;
-                    if !seeded {
+                    if !seeded && !report_unseeded {
                         return Ok(());
                     }
                     // `finish_query`'s view of this query after the capture
@@ -627,6 +641,7 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
             }
         }
         drop(search_config);
+        q.block_config.stream_unseeded_queries = false;
         if !iterated && !taxon_join && records.len() as u64 == selected_sequence_count {
             q.dictionary.remap_direct(&mut capture, &records, &oids);
             references.load_matched_taxonomy(&mut q.dictionary)?;
@@ -760,8 +775,9 @@ impl DoubleIndexedBackend for NativeBackend<'_> {
                 )?;
             }
         } else if let Some((matches, seeded)) = q.direct.take() {
+            let report_unseeded = report_unseeded_queries(config, format);
             for (query_id, matches) in matches.into_iter().enumerate() {
-                if !seeded[query_id] {
+                if !seeded[query_id] && !report_unseeded {
                     continue;
                 }
                 let query = q.chunk.query(query_id)?;

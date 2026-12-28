@@ -281,6 +281,7 @@ fn config(dir: &Path, db: &Path, c: &[&str], threads: i32) -> BlastpConfig {
         tmpdir: dir.to_path_buf(),
         target_indexed: false,
         translated_query_layout: None,
+        stream_unseeded_queries: false,
     }
 }
 #[test]

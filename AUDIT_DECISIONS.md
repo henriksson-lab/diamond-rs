@@ -2933,3 +2933,105 @@ peak resident. Format: before (245d7dd) -> after (upstream). Inputs in
     AVX2 hosts the batched 256-bit kernels take 32 targets per call with
     no refill, so lanes idle behind the longest target of each batch,
     where upstream refills them. Not measured (no AVX2 host here).
+
+## Round 18 (2026-12-28)
+
+Findings in `findings18/round17-review.md` (R18-RV-1) and
+`findings18/determinism2.md` (D18-1). Scripts in `work/fix28`.
+
+### Round 18
+- **R18-RV-1 (Medium): the round-17 `--swipe` shared-counter streams
+  allocated and zeroed per-target arrays per worker per call.** Every
+  stream sized an `out` vector to all targets of the call (plus a `done`
+  list and an N x 40 B `score_targets` copy), for every query, context and
+  score bin of `full_db_align`: (workers + 2) x N x 16-24 B extra peak.
+  Now:
+  - `pair::full_many_impl` takes a target accessor (`StreamTarget`:
+    subject and CBS matrix, cached per lane on refill) and an `emit`
+    callback in place of the `targets` slice and `out` array. `full_many`
+    keeps writing `out[index]`.
+  - `swipe::full_many_stream` reads the `DpTarget`s in place (no
+    `score_targets`) and its streams store each claimed result into one
+    shared slot array (`AtomicU64` per target: score, subject end and the
+    saturation bit, `pack_stream_result`; score-only results have
+    `query_end` 1). Each index is claimed once by `fetch_add`, so the
+    writes are disjoint; the merge pass is gone. The slot array lives in a
+    thread-local (`STREAM_RESULTS`, `try_borrow_mut` with a local fallback)
+    and is reused across calls.
+  - Per-stream state is O(lanes); the only per-target memory is the one
+    8 B slot per target.
+  Measured (`mem.sh`, 300k targets of 6-10 aa, `/usr/bin/time -l`), RSS
+  245d7dd / 0c1d132 / now: 20 queries `-p 1` 108.6 / 133.6 / 113.0 MB,
+  `-p 2` 109.0 / 137.9 / 111.1 MB; 400 short queries `-p 1` 108.8 / 132.9
+  / 111.2 MB (user+sys 21.24 / 21.60 / 19.90 s), `-p 2` 109.2 / 144.9 /
+  111.4 MB. The remaining ~2.4 MB is the slot array (8 B x 300k). The
+  round-17 speedup is kept (`bench.sh`, `--swipe` `qt.faa`, real s,
+  245d7dd / 0c1d132 / now): d3 `-p 1` 11.68 / 3.65 / 3.63, `-p 2` 5.90 /
+  2.27 / 2.25; d2 `-p 1` 9.04 / 3.36 / 3.33, `-p 2` 4.59 / 2.19 / 2.17.
+  Outputs byte-identical. Tests: `shared_counter_streams_match_single_refilling_call`
+  (now through `emit`), `precomputed_full_matrix_dispatch_matches_direct_dispatch`
+  (slot array longer than the target list) and
+  `stream_result_packing_round_trips`.
+- **D18-1 (Medium, upstream bug): single-block runs dropped the unaligned
+  records of queries without any seed hit** (`--unal 1`, and the default
+  of `-f 0/5/101/102/103`); blocked runs print them. See UPSTREAM_BUGS.md.
+  The single-block writers now print them under the blocked join's
+  condition (`report_unaligned != 0` and not DAA,
+  `native_double_indexed::report_unseeded_queries`):
+  - captured blocks (blastx, `-F`, prepared queries): `finish_query` no
+    longer skips `seeded == false` queries;
+  - the direct protein stream: with `BlastpConfig::stream_unseeded_queries`
+    (internal, set only for `stream_direct`), `search_block`'s emit streams
+    every query without a hit batch output, in query order (before the next
+    emitted query, for `Skip`s, and after `align_queries` for the tail),
+    and the consumer writes them with no matches.
+  Aligned records, `--unal 0`, `-f 6` default, DAA (and `view`), `--un/--al`
+  and blocked runs are unchanged.
+  Verified (`unal.sh`, single-block `-p 1/2` vs `-b 0.00002 -c 1`, ignoring
+  the SAM `@PG` line): the repro set (`unal2`) and the full 687-query /
+  400-read set (`-b 0.0002 -c 1`) are equal in all 58 cases: blastp, blastx
+  and blastx `-F 15` x `-f 0/5/6/101/103` x `--unal 0/1`, the format
+  defaults, `-f 102` (taxonomy db) with `--unal 0/1`, `-f 6` with
+  `full_qseq`/`qseq_translated`, `--swipe`, `--un`, and DAA (`view`
+  output equal). Full set `-f 6 --unal 1 -k 1` 687 rows, `-f 102` 687
+  lines (659 before). Spot checks against upstream blocked runs (`-b
+  0.0000001 -c 1`): the `search_output` bins and compact fixtures (blastp
+  and blastx, `-f 0/xml/paf`, cbs 0/1) are byte-identical to the new
+  single-block output.
+- **Fixtures:** 209 upstream single-block snapshots under `tests/data/`
+  (archive_titles 6, output_options 60 incl. gzip `.wire` and their
+  `.decoded` copies, sam_search 34, search_blocks 2, search_output 25 incl.
+  `small-evalue.xml`, tabular_context 2, taxon_search 80) gained the
+  unaligned records of their no-seed-hit queries. They were regenerated
+  mechanically (`work/fix28/instr.py`, `upd2.py`, `gz.py`: the comparison
+  sites were temporarily instrumented to dump actual/expected and the
+  fixture paths read): each differing output was checked to be the old
+  fixture plus inserted lines only (gzip files decompressed first), and only
+  those insertions were applied; no text fixture lost a line. Upstream's own blocked output gives the same
+  records (spot checks above); the `weak.*.b0.0000001` taxon fixtures are
+  single-block too (that `-b` still loads one reference block).
+
+### Decisions (revisitable)
+- **D18-1 field errors:** upstream's unaligned record rejects some fields
+  ("Invalid output field: hspnum", `print_query_intro`). A single-block
+  `--unal 1` run with such a field and a query without seed hits now exits
+  1 with that error, like upstream's blocked run (`hn.sh`: upstream and
+  port, blocked: error; port single-block: error, was 5095 rows). Before,
+  only a query whose hits all failed extension triggered it in
+  single-block runs.
+
+### Verification
+- `ident.sh`, current binary vs the 0c1d132 binary, 120 cases at `-p 1/2`:
+  `--swipe` (cbs 0/1, `-k 5 --max-hsps 0`, long targets, gap penalties,
+  BLOSUM45, the 300k-target db with and without `--unal 1`), all six
+  sensitivities (plain, `--max-hsps 0`, cbs 0, the 687-query set), blastx
+  `--swipe`, `--fast/--sensitive/--very/--ultra-sensitive` with and
+  without `-F 15`, `-F 1`, the 400 reads with `-f 0/6/101/100` and `--unal
+  1`, blastp `-f 0/5/6/101/102/100`, `--un/--al`, blocked, `--taxon-k`.
+  100 identical; the 20 differing outputs are only the D18-1 additions
+  (inserted unaligned records, plus the SAM `@PG` path) and the
+  `hspnum` error above. DAA files are byte-identical.
+- `tests/native_round18_cli.rs` (fixtures `tests/data/round18/`): blastp
+  and blastx (with and without `-F 15`) single-block at `-p 1/2` equal
+  blocked output in 8 formats, with no-hit queries first, in the middle and
+  last; DAA holds no records for them.

@@ -67,6 +67,7 @@ fn config(directory: &Path, format: &str, threads: i32) -> BlastpConfig {
         tmpdir: directory.to_path_buf(),
         target_indexed: false,
         translated_query_layout: None,
+        stream_unseeded_queries: false,
     }
 }
 fn directory(name: &str) -> PathBuf {

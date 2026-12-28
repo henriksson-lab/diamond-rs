@@ -18,7 +18,12 @@
 
 use super::{geometry, EndpointBatch, EndpointScratch, Endpoint, TraceTarget};
 use crate::basic::value::{Letter, AMINO_ACID_COUNT, LETTER_MASK, SUPER_HARD_MASK};
+use crate::stats::cbs::TargetMatrix;
 use crate::stats::score_matrix::ScoreMatrix;
+
+/// A target of the refilling kernels: its subject and optional
+/// target-specific (CBS) matrix.
+pub(super) type StreamTarget<'t> = (&'t [Letter], Option<&'t TargetMatrix>);
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64 as arch;
 #[cfg(target_arch = "x86")]
@@ -1023,6 +1028,7 @@ fn banded_impl<
 /// `full_matrix_output_order` replays the upstream completion order.
 #[inline(always)]
 fn full_many_impl<
+    't,
     V: Vector,
     const SEMI_GLOBAL: bool,
     const HAS_CBS: bool,
@@ -1030,12 +1036,12 @@ fn full_many_impl<
     const TRACK: bool,
 >(
     query: &[Letter],
-    targets: &[TraceTarget<'_>],
+    target: &dyn Fn(usize) -> StreamTarget<'t>,
     matrix: &ScoreMatrix,
     cbs: &[i8],
     scratch: &mut EndpointScratch,
-    out: &mut [(Endpoint, bool)],
     fetch: &mut dyn FnMut() -> usize,
+    emit: &mut dyn FnMut(usize, (Endpoint, bool)),
 ) {
     let lanes = V::LANES;
     let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
@@ -1053,6 +1059,8 @@ fn full_many_impl<
     let one = V::splat(V::L::wrap(1));
 
     let mut lane_target = [IDLE; 32];
+    let mut lane_subject: [&'t [Letter]; 32] = [&[]; 32];
+    let mut lane_matrix: [Option<&'t TargetMatrix>; 32] = [None; 32];
     let mut pos = [0usize; 32];
     let mut best = [delta; 32];
     let mut best_query_end = [0i32; 32];
@@ -1060,29 +1068,38 @@ fn full_many_impl<
     let mut active = 0usize;
     // Returns the next target with a non-empty subject; empty ones finish
     // immediately with score zero.
-    let mut take = |out: &mut [(Endpoint, bool)]| -> usize {
+    let take = |fetch: &mut dyn FnMut() -> usize,
+                    emit: &mut dyn FnMut(usize, (Endpoint, bool))|
+     -> (usize, StreamTarget<'t>) {
         loop {
             let index = fetch();
             if index == IDLE {
-                return IDLE;
+                return (IDLE, (&[], None));
             }
-            if targets[index].subject.is_empty() {
-                out[index] = (
-                    Endpoint {
-                        score: 0,
-                        query_end: if TRACK { 0 } else { 1 },
-                        subject_end: 0,
-                    },
-                    false,
+            let claimed = target(index);
+            if claimed.0.is_empty() {
+                emit(
+                    index,
+                    (
+                        Endpoint {
+                            score: 0,
+                            query_end: if TRACK { 0 } else { 1 },
+                            subject_end: 0,
+                        },
+                        false,
+                    ),
                 );
                 continue;
             }
-            return index;
+            return (index, claimed);
         }
     };
     for lane in 0..lanes {
-        lane_target[lane] = take(out);
-        if lane_target[lane] != IDLE {
+        let (index, (subject, target_matrix)) = take(fetch, emit);
+        lane_target[lane] = index;
+        lane_subject[lane] = subject;
+        lane_matrix[lane] = target_matrix;
+        if index != IDLE {
             active += 1;
         }
     }
@@ -1092,7 +1109,7 @@ fn full_many_impl<
         for lane in 0..lanes {
             let index = lane_target[lane];
             if index != IDLE {
-                subject[lane] = (targets[index].subject[pos[lane]] & LETTER_MASK) as u8;
+                subject[lane] = (lane_subject[lane][pos[lane]] & LETTER_MASK) as u8;
                 live[lane] = true;
             }
         }
@@ -1107,7 +1124,7 @@ fn full_many_impl<
                         continue;
                     }
                     let sl = subject[lane] as usize;
-                    scores[lane] = if let Some(adjusted) = targets[lane_target[lane]].matrix {
+                    scores[lane] = if let Some(adjusted) = lane_matrix[lane] {
                         V::from_i8(adjusted.scores[sl * 32 + ql])
                     } else {
                         V::standard_entry(matrix, ql, sl)
@@ -1162,19 +1179,24 @@ fn full_many_impl<
             }
             pos[lane] += 1;
             let saturated = best[lane] == V::L::MAX;
-            if !saturated && pos[lane] < targets[index].subject.len() {
+            if !saturated && pos[lane] < lane_subject[lane].len() {
                 continue;
             }
-            out[index] = (
-                Endpoint {
-                    score: best[lane].widen() - delta.widen(),
-                    query_end: if TRACK { best_query_end[lane] } else { 1 },
-                    subject_end: best_subject_end[lane],
-                },
-                saturated,
+            emit(
+                index,
+                (
+                    Endpoint {
+                        score: best[lane].widen() - delta.widen(),
+                        query_end: if TRACK { best_query_end[lane] } else { 1 },
+                        subject_end: best_subject_end[lane],
+                    },
+                    saturated,
+                ),
             );
-            let refill = take(out);
+            let (refill, (refill_subject, refill_matrix)) = take(fetch, emit);
             lane_target[lane] = refill;
+            lane_subject[lane] = refill_subject;
+            lane_matrix[lane] = refill_matrix;
             if refill == IDLE {
                 active -= 1;
                 continue;
@@ -1245,66 +1267,76 @@ pub(super) unsafe fn full_many(
             IDLE
         }
     };
+    let standard = targets.iter().all(|target| target.matrix.is_none());
+    let target = |index: usize| (targets[index].subject, targets[index].matrix);
+    let out = out.as_mut_slice();
     full_many_with(
-        query, targets, matrix, cbs, semi_global, track_query, wide, scratch, out, &mut fetch,
+        query,
+        &target,
+        standard,
+        matrix,
+        cbs,
+        semi_global,
+        track_query,
+        wide,
+        scratch,
+        &mut fetch,
+        &mut |index, result| out[index] = result,
     )
 }
 
-/// [`full_many`] as one stream of a set of workers sharing `next`: the
-/// lanes are refilled with the targets this call claims from the counter
-/// (their indices are appended to `done`), so that a worker's lanes only
-/// idle once the counter is exhausted (upstream PARALLEL `swipe` workers).
-/// `out` is indexed by target; entries of other workers' targets are left
-/// as they are.
+/// Score-only [`full_many`] as one stream of a set of workers sharing
+/// `next`: the lanes are refilled with the targets `0..len` this call claims
+/// from the counter, so that a worker's lanes only idle once the counter is
+/// exhausted (upstream PARALLEL `swipe` workers). `target(index)` gives a
+/// claimed target's subject and matrix (`standard`: no target has one), and
+/// each claimed target's result is passed to `emit` exactly once, so the
+/// stream itself keeps O(lanes) state (round 18, R18-RV-1).
 /// # Safety
 /// [`available`] must have returned `true`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn full_many_stream(
+pub(super) unsafe fn full_many_stream<'t>(
     query: &[Letter],
-    targets: &[TraceTarget<'_>],
+    len: usize,
+    target: &dyn Fn(usize) -> StreamTarget<'t>,
+    standard: bool,
     matrix: &ScoreMatrix,
     cbs: &[i8],
     semi_global: bool,
     wide: bool,
     next: &std::sync::atomic::AtomicUsize,
     scratch: &mut EndpointScratch,
-    out: &mut Vec<(Endpoint, bool)>,
-    done: &mut Vec<usize>,
+    emit: &mut dyn FnMut(usize, (Endpoint, bool)),
 ) {
-    out.clear();
-    out.resize(targets.len(), (Endpoint::default(), false));
-    done.clear();
-    let len = targets.len();
     let mut fetch = || {
         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if index < len {
-            done.push(index);
             index
         } else {
             IDLE
         }
     };
     full_many_with(
-        query, targets, matrix, cbs, semi_global, false, wide, scratch, out, &mut fetch,
+        query, target, standard, matrix, cbs, semi_global, false, wide, scratch, &mut fetch, emit,
     )
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-unsafe fn full_many_with(
+unsafe fn full_many_with<'t>(
     query: &[Letter],
-    targets: &[TraceTarget<'_>],
+    target: &dyn Fn(usize) -> StreamTarget<'t>,
+    standard: bool,
     matrix: &ScoreMatrix,
     cbs: &[i8],
     semi_global: bool,
     track_query: bool,
     wide: bool,
     scratch: &mut EndpointScratch,
-    out: &mut [(Endpoint, bool)],
     fetch: &mut dyn FnMut() -> usize,
+    emit: &mut dyn FnMut(usize, (Endpoint, bool)),
 ) {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
     let has_cbs = !cbs.is_empty();
     if wide {
         dispatch16!(
@@ -1313,7 +1345,7 @@ unsafe fn full_many_with(
             has_cbs,
             standard,
             track_query,
-            (query, targets, matrix, cbs, scratch, out, fetch)
+            (query, target, matrix, cbs, scratch, fetch, emit)
         )
     } else {
         dispatch16!(
@@ -1322,7 +1354,7 @@ unsafe fn full_many_with(
             has_cbs,
             standard,
             track_query,
-            (query, targets, matrix, cbs, scratch, out, fetch)
+            (query, target, matrix, cbs, scratch, fetch, emit)
         )
     }
 }
@@ -1610,31 +1642,41 @@ mod stream_tests {
                     };
                     let counter = AtomicUsize::new(0);
                     let streams = 1 + case % 4;
-                    let parts: Vec<(Vec<(Endpoint, bool)>, Vec<usize>)> = std::thread::scope(|s| {
+                    let target = |index: usize| (targets[index].subject, targets[index].matrix);
+                    let parts: Vec<Vec<(usize, (Endpoint, bool))>> = std::thread::scope(|s| {
                         let handles: Vec<_> = (0..streams)
                             .map(|_| {
                                 s.spawn(|| {
                                     let mut scratch = EndpointScratch::default();
-                                    let (mut out, mut done) = (Vec::new(), Vec::new());
+                                    let mut done = Vec::new();
                                     // SAFETY: `available()` was checked above.
                                     unsafe {
                                         full_many_stream(
-                                            &query, &targets, &matrix, &cbs, semi_global, wide,
-                                            &counter, &mut scratch, &mut out, &mut done,
+                                            &query,
+                                            targets.len(),
+                                            &target,
+                                            true,
+                                            &matrix,
+                                            &cbs,
+                                            semi_global,
+                                            wide,
+                                            &counter,
+                                            &mut scratch,
+                                            &mut |index, result| done.push((index, result)),
                                         )
                                     };
-                                    (out, done)
+                                    done
                                 })
                             })
                             .collect();
                         handles.into_iter().map(|h| h.join().unwrap()).collect()
                     });
                     let mut seen = vec![false; count];
-                    for (out, done) in &parts {
-                        for &index in done {
-                            assert!(!seen[index], "case {case}: target {index} claimed twice");
+                    for done in &parts {
+                        for &(index, a) in done {
+                            assert!(!seen[index], "case {case}: target {index} emitted twice");
                             seen[index] = true;
-                            let (a, b) = (out[index], single[index]);
+                            let b = single[index];
                             assert_eq!(
                                 (a.0.score, a.0.subject_end, a.1),
                                 (b.0.score, b.0.subject_end, b.1),

@@ -275,6 +275,7 @@ pub(crate) fn blastp_config(
         tmpdir: config.tmpdir.clone(),
         target_indexed: config.target_indexed,
         translated_query_layout: Some(TranslatedQueryLayout { mate_indices }),
+        stream_unseeded_queries: false,
     }
 }
 

@@ -704,15 +704,19 @@ pub(super) fn endpoint_full_many(
     }
 }
 
-/// Score-only [`endpoint_full_many`] (no row tracking) as one of several
-/// streams sharing the target counter `next` (`pair::full_many_stream`).
+/// Score-only [`endpoint_full_many`] (no row tracking) over the targets
+/// `0..len` (`target(index)`; `standard`: none has its own matrix) as one of
+/// several streams sharing the target counter `next`
+/// (`pair::full_many_stream`); each claimed target's result goes to `emit`.
 /// Returns `false`, having claimed no target, wherever
 /// [`endpoint_full_many`] would not run its refilling kernel or would
 /// promote every target (penalties that do not fit the tier); the caller
 /// then dispatches as before.
-pub(super) fn endpoint_full_many_stream(
+pub(super) fn endpoint_full_many_stream<'t>(
     query: &[Letter],
-    targets: &[TraceTarget<'_>],
+    len: usize,
+    target: &dyn Fn(usize) -> (&'t [Letter], Option<&'t crate::stats::cbs::TargetMatrix>),
+    standard: bool,
     matrix: &ScoreMatrix,
     cbs: &[i8],
     semi_global: bool,
@@ -720,8 +724,7 @@ pub(super) fn endpoint_full_many_stream(
     score_bin: usize,
     next: &std::sync::atomic::AtomicUsize,
     scratch: &mut EndpointScratch,
-    out: &mut Vec<(Endpoint, bool)>,
-    done: &mut Vec<usize>,
+    emit: &mut dyn FnMut(usize, (Endpoint, bool)),
 ) -> bool {
     if score_bin > 1
         || (!cbs.is_empty() && cbs.len() < query.len())
@@ -743,22 +746,23 @@ pub(super) fn endpoint_full_many_stream(
         unsafe {
             pair::full_many_stream(
                 query,
-                targets,
+                len,
+                target,
+                standard,
                 matrix,
                 cbs,
                 semi_global,
                 score_bin == 1,
                 next,
                 scratch,
-                out,
-                done,
+                emit,
             )
         };
         true
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (targets, semi_global, next, scratch, out, done);
+        let _ = (len, target, standard, semi_global, next, scratch, emit);
         false
     }
 }
