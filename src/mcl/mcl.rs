@@ -373,13 +373,18 @@ impl Mcl {
         Ok(output)
     }
 
-    pub fn sparse_matrix_get_norm(input: &SparseMatrix, threads: usize) -> f32 {
-        let threads = threads.max(1);
-        let mut sums = vec![0.0f32; threads];
+    /// Frobenius norm, summed sequentially in column-major order. Upstream
+    /// adds per-thread partial sums (columns strided over the threads), so
+    /// its f32 result depends on the thread count, and with the adaptive
+    /// per-component thread count also on scheduling. That can flip the
+    /// `> f32::EPSILON` convergence test. The sum here does not depend on
+    /// `threads` and equals upstream's single-thread sum.
+    pub fn sparse_matrix_get_norm(input: &SparseMatrix, _threads: usize) -> f32 {
+        let mut sum = 0.0f32;
         for entry in input.triplets() {
-            sums[entry.col % threads] += entry.value * entry.value;
+            sum += entry.value * entry.value;
         }
-        sums.into_iter().sum::<f32>().sqrt()
+        sum.sqrt()
     }
 
     pub fn get_exp_dense(input: &DenseMatrix, r: f32) -> DenseMatrix {

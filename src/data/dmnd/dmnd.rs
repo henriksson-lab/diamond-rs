@@ -157,22 +157,20 @@ pub struct ReferenceHeader2 {
     pub db_type: i32,
 }
 
-// Source prefixes sizeof(ReferenceHeader2), including C ABI tail alignment,
-// while serializing only the actual fields (no padding bytes).
-#[repr(C)]
-struct Header2ExtraLayout {
-    hash: [u8; 16],
-    offsets: [u64; 4],
-    db_type: i32,
-}
-
 impl ReferenceHeader2 {
+    /// Serialized bytes after the size prefix: hash, four offsets and, in
+    /// EXTRA builds, the int32 sequence type.
     pub const PAYLOAD_SIZE: usize = if cfg!(feature = "extra") { 52 } else { 48 };
-    pub const RECORD_SIZE: usize = if cfg!(feature = "extra") {
-        std::mem::size_of::<Header2ExtraLayout>()
-    } else {
-        48
-    };
+    /// The size prefix written before the record. Upstream writes
+    /// `sizeof(ReferenceHeader2)`, which in EXTRA builds is 56 (C struct tail
+    /// padding) although only 52 bytes follow. Its own reader then skips 4
+    /// bytes of the first sequence record (UPSTREAM_BUGS.md, round 24). The
+    /// port advertises the bytes it writes.
+    pub const RECORD_SIZE: usize = Self::PAYLOAD_SIZE;
+    /// Upstream EXTRA's padded `sizeof(ReferenceHeader2)`, followed by only
+    /// [`Self::UPSTREAM_EXTRA_PAYLOAD`] bytes.
+    const UPSTREAM_EXTRA_RECORD: u64 = 56;
+    const UPSTREAM_EXTRA_PAYLOAD: u64 = 52;
     pub fn new() -> Self {
         Self::default()
     }
@@ -226,6 +224,12 @@ impl ReferenceHeader2 {
         let mut bytes = [0; 8];
         reader.read_exact(&mut bytes)?;
         let mut left = u64::from_le_bytes(bytes);
+        // Files written by an upstream EXTRA build advertise 56 bytes but
+        // contain 52; read only what was written so the sequence data that
+        // follows stays intact.
+        if left == Self::UPSTREAM_EXTRA_RECORD {
+            left = Self::UPSTREAM_EXTRA_PAYLOAD;
+        }
         let hash = field(reader, &mut left)?;
         let taxon_array_offset = u64::from_le_bytes(field(reader, &mut left)?);
         let taxon_array_size = u64::from_le_bytes(field(reader, &mut left)?);
@@ -974,12 +978,12 @@ impl DatabaseFile {
         Ok(Some(record))
     }
 
-    /// Source init_seq_access seeks its fixed C ABI header layout, which can
-    /// differ from both the constructor cursor and indexed record positions.
-    /// getseq deliberately does not call this before its direct first read.
+    /// Source init_seq_access: seek to the first sequence record. Upstream
+    /// seeks a fixed `sizeof`-based offset; the port seeks to the end of the
+    /// Header2 record it actually read, so files written by another build
+    /// (with or without the EXTRA db_type field) are read correctly.
     pub(crate) fn init_source_sequential(&mut self) -> io::Result<()> {
-        let source_start = ReferenceHeader::SIZE as u64 + 8 + ReferenceHeader2::RECORD_SIZE as u64;
-        seek_buffered(&mut self.file, source_start)
+        seek_buffered(&mut self.file, self.data_start)
     }
 
     /// Source `DatabaseFile::read_seq` on the existing physical descriptor.
@@ -1059,11 +1063,9 @@ impl DatabaseFile {
                 }
             }
         }
-        // Source read_seqid_list calls init_seq_access, which seeks a fixed
-        // C ABI layout offset, independently of DynamicRecordReader's consumed
-        // byte count and independently of the position-array record API.
-        let source_start = ReferenceHeader::SIZE as u64 + 8 + ReferenceHeader2::RECORD_SIZE as u64;
-        seek_buffered(&mut self.file, source_start).map_err(io::Error::other)?;
+        // Source read_seqid_list calls init_seq_access: start at the first
+        // sequence record (see init_source_sequential).
+        seek_buffered(&mut self.file, self.data_start).map_err(io::Error::other)?;
         for _ in 0..self.sequence_count() {
             let mut marker = [0u8; 1];
             // Source read_seq ignores the byte's value and its short-read count.
@@ -1726,20 +1728,30 @@ mod tests {
             &bytes[..8],
             &(ReferenceHeader2::RECORD_SIZE as u64).to_le_bytes()
         );
-        // These are following-stream bytes consumed by Source Finish due
-        // to the ABI tail alignment advertised by the size prefix. The writer
-        // itself emits no such padding.
-        let finish_tail = ReferenceHeader2::RECORD_SIZE - ReferenceHeader2::PAYLOAD_SIZE;
-        bytes.extend(std::iter::repeat(0xA5).take(finish_tail));
+        // The size prefix advertises exactly the written bytes, so the
+        // reader stops at the first following byte.
+        bytes.push(0xff);
         let mut input = Cursor::new(bytes);
         assert_eq!(
             ReferenceHeader2::read_record_from(&mut input).unwrap(),
             header
         );
-        assert_eq!(
-            input.position(),
-            (8 + ReferenceHeader2::PAYLOAD_SIZE + finish_tail) as u64
-        );
+        assert_eq!(input.position(), (8 + ReferenceHeader2::PAYLOAD_SIZE) as u64);
+
+        // Upstream EXTRA records advertise 56 bytes but hold 52; the bytes
+        // after them belong to the first sequence and must not be consumed.
+        let mut upstream_extra = 56u64.to_le_bytes().to_vec();
+        upstream_extra.extend_from_slice(&[7; 16]);
+        for value in [11u64, 12, 13, 14] {
+            upstream_extra.extend_from_slice(&value.to_le_bytes());
+        }
+        upstream_extra.extend_from_slice(&0i32.to_le_bytes());
+        upstream_extra.extend_from_slice(&[0xff, 1, 2, 3]);
+        let mut input = Cursor::new(upstream_extra);
+        let read = ReferenceHeader2::read_record_from(&mut input).unwrap();
+        assert_eq!(read.taxon_names_offset, 14);
+        assert_eq!(read.db_type, 0);
+        assert_eq!(input.position(), 8 + 52);
 
         let mut seq_info = Vec::new();
         SeqInfo {

@@ -3594,3 +3594,84 @@ libc++/libstdc++ sort, heap or hashtable behavior any more.
   `-F 15 --max-hsps 0` 0.39/0.39-0.40 s, cluster `faster_lin` 0.16-0.20/
   0.15-0.16 s, blastp `--lin-stage1` on 6934 proteins 1.67-1.71/1.64-1.67 s.
   No regression.
+
+### Round 24
+- **MC-1 (Medium, fixed; upstream bug): MCL cluster numbering depended on
+  scheduling and `-p`.** `commands/mcl_cmd.rs` copied upstream's strided
+  per-worker ID lanes (`contrib/mcl/mcl.cpp:418-509`). Workers claim
+  components dynamically, so at `-p 2` two runs of one binary gave
+  different IDs (44 of 119 outputs in `work/fix35`). Workers now return
+  component-local assignments, and IDs are given after the join, in
+  component order and then local cluster order. That is upstream's `-p 1`
+  numbering at every `-p`. The claim schedule still follows upstream but
+  only affects load balance. The sparse convergence norm
+  (`Mcl::sparse_matrix_get_norm`) added per-thread partial sums, with a
+  thread count that depends on how many workers had finished. It is now a
+  sequential column-major sum, which equals upstream's single-thread sum,
+  and the `threads` argument is ignored. UPSTREAM_BUGS.md, round 24, MC-1.
+  Pinned by `native_round24_cli::mcl_cluster_numbering_is_independent_of_threads`
+  (`--features mcl`): `-p 1`, four `-p 2` runs, `-p 3` and `-p 4` must
+  match byte for byte, on the default, dense and sparse paths, and the
+  `-p 1` output is pinned.
+- **GS-1 (Medium, fixed; upstream EXTRA bug): `getseq` under `extra` lost
+  the first 4 residues.** The cause was not `run_extra_os`, which reads the
+  same way as the baseline path. It was `makedb`. With `extra`,
+  `ReferenceHeader2` advertised `size_of::<Header2ExtraLayout>()` = 56 (the
+  C tail padding upstream's `sizeof` includes) but wrote 52 bytes. The
+  sequential `SourceDatabaseFile` reader then consumed the 4 following
+  bytes. `RECORD_SIZE` now equals `PAYLOAD_SIZE` (48, or 52 with `extra`),
+  and `Header2ExtraLayout` is removed. `read_record_from` treats an
+  advertised 56 as the 52 bytes that upstream EXTRA writes, so such files
+  read correctly. `init_source_sequential` and the seqid-list scan seek to
+  `data_start` (the end of the Header2 record actually read) instead of a
+  fixed `sizeof`-style offset, so a default build reads `extra`-built files
+  and the other way round. Indexed readers were never affected. Files from
+  default builds are byte-identical to before. Files from `extra` builds
+  differ in the Header2 size prefix (and therefore in all offsets after
+  it), as upstream non-EXTRA files would. UPSTREAM_BUGS.md, round 24, GS-1.
+  Pinned by `native_round24_cli::getseq_round_trips_first_record_in_every_build`,
+  `native_round16_cli::empty_sequence_records_keep_numbering` (which now
+  passes under `--features mcl`), and the extended Header2 unit test
+  (`test_header2_dynamic_record_and_seqinfo_binary_layout`, which includes
+  an upstream EXTRA 56/52 record).
+- **Other `extra` divergences checked.** Upstream's `#ifdef EXTRA` covers
+  four things: option registration (hidden options visible, all options
+  allowed for all commands), the extra commands, the Header2 `db_type`
+  field, and the `--comp-based-stats` range (`basic/config.cpp:186,503,696`,
+  `run/main.cpp:69,210`, `data/dmnd/dmnd.{h,cpp}`). In the port, the
+  `cfg(feature = "extra")` sites are option acceptance, extra-command
+  dispatch, view's EXTRA option set (`source_extra`: `--compress`,
+  `--taxonnames`, `--top`, and `--unal` being accepted but not used), the
+  cbs bound, and `Config::new_extra`. These mirror upstream's option
+  tables. Header2 was the only place where a build feature changed the
+  bytes a baseline command wrote or read.
+- **MCL Householder arithmetic (`mcl/eigen_hessenberg.rs`).** This was
+  left open in round 23 ("Left in place"). It emulated Eigen's SSE
+  four-float packets: lane-wise partial sums with `(p0+p2)+(p1+p3)`
+  reduction in `squared_norm`, the alignment-dependent packet/scalar split
+  and peel in the Householder GEMVs (`apply_left_at`, `column_product`),
+  and modelled allocation alignment. Now every dot product and reduction
+  is a plain left-to-right f32 sum, and `apply_left_at`/`first_aligned`/
+  `reduce_packet` are removed. The algorithm is unchanged: reflector
+  construction, left/right updates, the scaled outer product, and the
+  reverse-order Q accumulation. `squared_norm` is also the dense Markov
+  convergence norm and `DenseMatrix::norm`. No test pinned Hessenberg or
+  eigensolver bits beyond the round-23 tolerance comparison in
+  `tests/native_mcl_numeric.rs` (`1e-5*(1+|x|)`) and
+  `dense_expansion_is_deterministic`, which pass unchanged.
+
+#### Verification
+- `work/fix35/cmp.sh` (12 cluster-fuzz sets and 5 `tests/data` references,
+  7 MCL configs, `-p 1/2`, 238 runs) was run five times with the new mcl
+  binary (`work/fix36/out_new1..5`). All five runs are byte-identical.
+  Every `-p 2` output equals its `-p 1` output. Every `-p 1` output is
+  byte-identical to the round-23 before binary (`fix35/out_before2`).
+  `canon.py` finds identical partitions and labels for all 238 runs
+  against both the before and after binaries of round 23.
+- `work/fix36/gs`: an `extra` `makedb` plus `getseq` now prints `MKVL...`
+  in full. Old `extra` files (56-byte prefix) and new `extra` files read
+  correctly with both the `extra` and the default binary.
+- `cargo test --release --no-fail-fast` and `cargo test --release
+  --features mcl --no-fail-fast` pass. So do `cargo build --all-targets
+  --all-features` and `cargo check --target x86_64-apple-darwin
+  --all-targets --features mcl`.

@@ -127,8 +127,9 @@ pub fn run(search: &BlastpConfig, options: &MclOptions) -> io::Result<()> {
         crate::util::system::hardware_concurrency() as usize
     };
     let fixed_chunk = options.component_chunk_size as usize;
-    // Source assigns each worker a strided cluster-ID lane and adapts later
-    // component claims to the total number of nodes in its previous batch.
+    // Source adapts later component claims to the total number of nodes in
+    // a worker's previous batch. Cluster IDs are assigned after all workers
+    // finish (see below), so the claim schedule affects only load balance.
     // Source's zero-worker/zero-progress boundary is undefined; retain one
     // worker and a positive claim for nonempty graphs.
     let workers = if components.is_empty() {
@@ -154,7 +155,6 @@ pub fn run(search: &BlastpConfig, options: &MclOptions) -> io::Result<()> {
             handles.push(scope.spawn(move || {
                 let started = std::time::Instant::now();
                 let mut results = Vec::new();
-                let mut cluster_id = worker as u64;
                 let mut begin = worker * fixed_chunk;
                 let mut claim = fixed_chunk;
                 while begin < components.len() {
@@ -185,20 +185,7 @@ pub fn run(search: &BlastpConfig, options: &MclOptions) -> io::Result<()> {
                         let result = Mcl::default()
                             .run_component_with_threads(&ids, &handle, options.config, get_threads)
                             .map_err(io::Error::other)?;
-                        let assignments = result
-                            .encoded_assignments
-                            .into_iter()
-                            .map(|value| {
-                                if value & MASK_INVERSE == 0 {
-                                    value
-                                } else {
-                                    (value & MASK_INVERSE)
-                                        | (cluster_id + (value & !MASK_INVERSE) * workers as u64)
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        cluster_id += result.statistics.clusters as u64 * workers as u64;
-                        results.push((index, assignments, result.statistics));
+                        results.push((index, result.encoded_assignments, result.statistics));
                     }
                     claim = (end - begin)
                         .saturating_mul(max_job_size / nodes.max(1))
@@ -243,10 +230,22 @@ pub fn run(search: &BlastpConfig, options: &MclOptions) -> io::Result<()> {
         elements: graph.edge_count() as usize,
         ..Default::default()
     };
+    // Upstream gives worker t the strided IDs t, t+T, t+2T, ... in the order
+    // it happens to claim components, so the numbering depends on thread
+    // scheduling and on -p (UPSTREAM_BUGS.md, round 24). Number clusters
+    // here instead, in component order (largest first) and then in each
+    // component's local cluster order: upstream's -p 1 numbering, for any
+    // thread count and schedule.
+    let mut next_cluster = 0u64;
     for (index, assignments, local) in results {
         for (&oid, value) in components[index].iter().zip(assignments) {
-            encoded[oid] = value;
+            encoded[oid] = if value & MASK_INVERSE == 0 {
+                value
+            } else {
+                (value & MASK_INVERSE) | (next_cluster + (value & !MASK_INVERSE))
+            };
         }
+        next_cluster += local.clusters as u64;
         stats.clusters += local.clusters;
         stats.singleton_clusters += local.singleton_clusters;
         stats.non_singleton_components += local.non_singleton_components;
