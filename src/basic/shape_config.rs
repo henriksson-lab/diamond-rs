@@ -124,6 +124,20 @@ mod tests {
     }
 
     #[test]
+    fn test_shape_config_rejects_trailing_zero_accepts_leading_zero() {
+        let reduction = Reduction::default_reduction();
+        for code in ["110110", "1101100000", "0110110"] {
+            let err = ShapeConfig::from_codes(&[code.to_string()], 0, &reduction).unwrap_err();
+            assert_eq!(
+                err,
+                format!("Invalid shape mask '{code}': the last position must be 1.")
+            );
+        }
+        let cfg = ShapeConfig::from_codes(&["011011".to_string()], 0, &reduction).unwrap();
+        assert_eq!(cfg[0].weight, 4);
+    }
+
+    #[test]
     fn test_shape_config_rejects_nonuniform_weight() {
         let reduction = Reduction::default_reduction();
         let codes = vec!["111".to_string(), "101".to_string()];
@@ -150,6 +164,13 @@ fn validate_shape_code(code: &[u8]) -> Result<(), String> {
     }
     if !code.contains(&b'1') {
         return Err(format!("Invalid shape mask '{shown}': at least one position must be 1."));
+    }
+    // A trailing '0' makes the left-most filter count every seed hit as its
+    // own earlier occurrence (`len_left = window_left + seed_len - 1` assumes
+    // the last position is a '1'), so the source silently reports nothing
+    // (UPSTREAM_BUGS.md section 2). Leading zeros only shift the seed and work.
+    if code.last() != Some(&b'1') {
+        return Err(format!("Invalid shape mask '{shown}': the last position must be 1."));
     }
     Ok(())
 }

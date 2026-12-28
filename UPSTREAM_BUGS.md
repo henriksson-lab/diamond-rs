@@ -473,6 +473,13 @@ for e in e_ok e_unk e_few; do diamond greedy-vertex-cover -d map.tsv --edges $e.
 
 These come from reading the v2.1.24 source while auditing; none was triggered with the upstream binary.
 
+### `--multiprocessing`: a used `--parallel-tmpdir` gives empty output on rerun; the join starts on a line count (SS-1, round 13)
+- Not reproducible with the macOS build, whose multiprocessing does not run (`join_path` writes `ptmp\align_todo_000000` into the working directory, see "join_path uses a backslash on macOS"; the workers hang). The port mirrors the code below and showed every symptom before its fix.
+- Upstream location: `src/run/double_indexed.cpp:640-669` (`--mp-init` writes only the `align_todo_<q>` lists and removes nothing); `:370-374` (`done->push(buf, size_after_push); if (size_after_push == n_partition_chunks) join_work->push("TOKEN")`).
+- Effects (port before round 13, same structure): (1) `--mp-init` again in the directory of a completed run, then workers: the done lists already hold every chunk, the count after a push never equals the chunk count, no join runs, and the workers exit 0 with an empty output file. (2) After a run killed mid-way, `--mp-init` and two workers: the stale entries make the count reach the chunk count early, the join starts while another worker rewrites `ref_block_*`, and fails with "failed to fill whole buffer" (or, with other timing, could read a partial block). (3) A chunk redone after `--mp-recover` (a worker killed between pushing to the done list and removing its in-progress entry) is counted twice, so the join starts one chunk early. (4) A worker killed while searching a chunk leaves it in `align_wip_<q>`; the other workers finish with exit 0 and that query block has no output, with no message.
+- Suggested fix: `--mp-init` clears the work lists and block files of an earlier run; start the join when the distinct chunk ids are complete; report query blocks left with interrupted chunks (`--mp-recover` already requeues them).
+- The port does all three (round 13). A fresh, uninterrupted run is byte-identical to before.
+
 ### `--mutual-cover` > 100 reaches `bit_length(0)`
 - Affects: `cluster --mutual-cover 200`. Severity: undefined behaviour (no visible failure; the value is accepted silently)
 - Upstream location: `src/search/hamming/kernel_mutual_cov.h:117` calls `work_set.hits.init(ss, ss)` with an empty seed set, then `src/search/hamming/hit_field.h:46` evaluates `bit_length(0)` = `64 - clz(0)`. The `std::max(..., 8)` hides the result in practice. Coverage values > 100 are not rejected (`cluster -d db.faa --mutual-cover 200` exits 0).
@@ -799,3 +806,17 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 - Upstream location: DMND titles are NUL-terminated. `makedb` never writes an interior NUL (`load_onepass` stores `id.c_str()`, so a FASTA title ends at a NUL), but the readers do not check: the title extent computed from the SeqInfo offsets disagrees with the NUL scan of `skip_id_data`, and the reader runs out of step.
 - Reproduction (verified on upstream arm64, round 12): a `.dmnd` built by the port before round 12 from `>A nul\0after` (`work/round11-review/mk/nul.B.dmnd`): `diamond blastp -q plain.faa -d nul.B.dmnd -f 6 qseqid score` exits with SIGSEGV (rc 139).
 - Since round 12 the port's `makedb` ends the title at the NUL, as upstream (byte-identical database). Reading such a malformed file, the port either works or fails with a clean error ("Invalid sequence letter in database file." from getseq).
+
+## Additional upstream bugs found in audit round 13
+
+### A `--shape-mask` ending in `0` silently reports no alignments (MS-2)
+- Upstream location: `src/search/left_most.h:103-107`. The left-most filter checks the window `len_left = window_left + seed_len - 1`, which leaves out only the last position of the current seed, because a valid shape ends in `1`. When the mask ends in `0`, the seed's own pattern lies inside that window, so every seed hit counts as an earlier occurrence of itself and `left_most_filter` rejects all of them (`-v`: "Seed matches: 154955 (raw) -> 0 (left-most)"). `basic/shape.h` accepts the mask (see section 2).
+- Reproduction (common setup data of the masking audit; verified on upstream arm64, round 13): `diamond blastp -q s1_q.faa -d s1 -o out.tsv --evalue 10 --shape-mask 110110` gives 0 rows; `--shape-mask 11011` gives 135 rows and `011011` (leading zero) 136. `0110110` and `1101100000` also give 0 rows. `--algo ctg`, which skips the filter, finds hits with `110110`.
+- Expected: "Invalid shape mask: the last position must be 1" (or trailing zeros stripped).
+- The port refuses such masks at option parsing: "Invalid shape mask '110110': the last position must be 1." Leading zeros stay accepted.
+
+### `--iterate` with `--global-ranking` always fails with "Dictionary not initialized." (SS-2)
+- Upstream location: `src/align/global_ranking/extend.cpp:206-209` calls `cfg.db->init_dict_block(0, db_count, true)` in every round; with `persist=true`, `src/data/sequence_file.cpp:584-590` keeps the block-0 vector sized for round 1's ranked target subset. In round 2, `generate_intermediate_output` (`extend.cpp:158` -> `output.cpp:131`) calls `dict_id` with a larger block id and `sequence_file.cpp:605-606` throws. When the id happens to be in range, the persisted mapping refers to round 1's subset, the root cause of the `--iterate` wrong-subject bug (round 3).
+- Reproduction (common setup; verified on upstream arm64, round 13): `diamond blastp -q q.faa -d db -o out.tsv --iterate --global-ranking 20` prints "Aligned 3/20 queries in this iteration", then `Computing alignments... Error: Dictionary not initialized.`, rc 1, empty output. The same with a 2000-query/9000-sequence data set at `-p 2`, single or multiple blocks.
+- The port runs every round (rc 0, 20 rows on the common setup; all subjects in the query's family on the larger set, identical at `-p 1/2/4` and across block counts).
+

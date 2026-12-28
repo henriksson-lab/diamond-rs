@@ -324,7 +324,7 @@ fn resolve_cluster_input(
     path: &Path,
     buffer_size: usize,
     io_errors: &crate::util::io::IoErrorOwner,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
     use crate::data::sequence_file::{SequenceFileFlags as Flags, SequenceFileType};
     // Preserve auto_create's extension precedence and constructor failures.
     // Clustering rejects BLAST only after its real owner has been opened.
@@ -342,7 +342,7 @@ fn resolve_cluster_input(
         ))?;
         return Err("Clustering is not supported for BLAST databases.".into());
     }
-    Ok(resolved)
+    Ok((resolved, kind == SequenceFileType::Dmnd))
 }
 
 fn visit_input_records<F>(path: &Path, buffer_size: usize, visit: F) -> Result<(), String>
@@ -567,7 +567,8 @@ impl NativeBackend {
             None
         };
         let path = input_copy.as_ref().map_or(path, |copy| copy.path.as_path());
-        let resolved = resolve_cluster_input(path, self.options.file_buffer_size, &self.io_errors)?;
+        let (resolved, dmnd) =
+            resolve_cluster_input(path, self.options.file_buffer_size, &self.io_errors)?;
         // Source's original owner has OID_TO_ACC_MAPPING. This is the actual
         // on-disk accession table consumed when final cluster rows are written.
         let accession_spool = Arc::new(self.io_errors.capture(
@@ -594,9 +595,28 @@ impl NativeBackend {
                     .checked_add(length as u64)
                     .ok_or_else(|| "Database letter count overflow".to_owned())?;
                 lengths.push(length);
+                // Source DatabaseFile::read_seqid_list cleans every .dmnd
+                // title (`Util::Seq::fix_title`, with its warning) before
+                // add_seqid_mapping. For FASTA the source does not, and later
+                // aborts on an empty accession; clean exactly those titles.
+                let mut title = record.id;
+                if dmnd || crate::util::sequence::seqid_bytes(&title).is_empty() {
+                    if !dmnd {
+                        title = crate::util::sequence::c_string_bytes(&title).to_vec();
+                    }
+                    if let Some(message) = crate::util::sequence::fix_title_bytes(&mut title) {
+                        self.io_errors.capture(
+                            crate::util::log_stream::message_stream()
+                                .lock()
+                                .unwrap()
+                                .write(format!("Warning: {message}\n"))
+                                .map(|_| ()),
+                        )?;
+                    }
+                }
                 // `SequenceFile::add_seqid_mapping` stores `Util::Seq::seqid`,
                 // not the complete FASTA title.
-                let accession = crate::util::sequence::seqid_bytes(&record.id);
+                let accession = crate::util::sequence::seqid_bytes(&title);
                 self.io_errors
                     .capture(accession_spool.push_bytes(&accession))?;
                 Ok(())

@@ -231,6 +231,23 @@ impl FileStack {
         self.with_lock(|file| self.push_non_locked_string(file, value))
     }
 
+    /// Pushes `value` and returns every line of the stack before the push,
+    /// both under one lock (multiprocessing join trigger, round 13 SS-1).
+    pub fn push_bytes_lines_before(&self, value: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        self.with_lock(|file| {
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            let lines = data
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            self.push_non_locked_bytes(file, value)?;
+            Ok(lines)
+        })
+    }
+
     /// C++ `FileStack::push(const string&, size_t&)`.
     pub fn push_string_size(&self, value: &str) -> Result<(i64, usize), String> {
         self.with_lock(|file| {

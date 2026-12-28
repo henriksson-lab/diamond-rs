@@ -396,6 +396,25 @@ impl NativeDatabase {
                         },
                         file_buffer_size.unwrap_or(67_108_864),
                         &mut |title, oid| {
+                            // Source aborts later on a FASTA title whose
+                            // accession is empty (blank, or led by spaces or
+                            // NUL). Clean exactly those as its .dmnd path does
+                            // (fix_title plus warning); other titles keep
+                            // their bytes and stay silent, as in the source.
+                            let fixed;
+                            let title = if crate::util::sequence::seqid_bytes(title).is_empty() {
+                                let mut t = crate::util::sequence::c_string_bytes(title).to_vec();
+                                if let Some(message) = crate::util::sequence::fix_title_bytes(&mut t) {
+                                    crate::util::log_stream::message_stream()
+                                        .lock()
+                                        .unwrap()
+                                        .write(format!("Warning: {message}\n"))?;
+                                }
+                                fixed = t;
+                                fixed.as_slice()
+                            } else {
+                                title
+                            };
                             index.add_seqid_mapping_bytes(title, oid)?;
                             if let Some(spool) = &accession_spool {
                                 spool.push_bytes(&crate::util::sequence::seqid_bytes(title))?;
@@ -428,7 +447,20 @@ impl NativeDatabase {
             };
             let (mut count, mut letters) = fasta_totals.unwrap_or_default();
             if fasta_totals.is_none() {
-                while let Some((sequence, title)) = errors.finish(source.read_owned(errors))? {
+                let dmnd = matches!(source, Source::Dmnd(..));
+                while let Some((sequence, mut title)) = errors.finish(source.read_owned(errors))? {
+                    // Source DatabaseFile::read_seqid_list cleans each title
+                    // (`Util::Seq::fix_title`, with its warning) before
+                    // add_seqid_mapping; a blank or space-led title would
+                    // otherwise spool an empty accession row.
+                    if dmnd {
+                        if let Some(message) = crate::util::sequence::fix_title_bytes(&mut title) {
+                            crate::util::log_stream::message_stream()
+                                .lock()
+                                .unwrap()
+                                .write(format!("Warning: {message}\n"))?;
+                        }
+                    }
                     // BLAST accession lookup remains delegated to its own decoder,
                     // but output still needs an ordinal-to-title entry per record.
                     index.add_seqid_mapping_bytes(&title, count)?;

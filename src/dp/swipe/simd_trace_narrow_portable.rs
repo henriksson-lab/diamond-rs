@@ -1367,11 +1367,12 @@ fn finish_results<const SEMI_GLOBAL: bool, const LANES: usize>(
     (results, promote)
 }
 
-/// Cell budget of the full trace of the 32-bit semi-global tier (one byte
-/// per computed cell, so 32 MiB per worker thread). Larger targets take the
-/// checkpointed trace (`CheckpointTrace`), which gives the same result in
-/// O(band * sqrt(columns)) memory for one more pass over the DP (round 12,
-/// R12-RV-5).
+/// Byte budget of the full trace of the 32-bit semi-global tier (one byte
+/// per computed cell, so about 32 MiB per worker thread). Larger traces take
+/// the checkpointed trace (`CheckpointTrace`), which gives the same result in
+/// O(min(qlen, band) * sqrt(columns)) memory for one more pass over the DP
+/// (round 12, R12-RV-5), unless the full trace is not larger than the
+/// checkpointed one (round 13, R13-RV-1).
 pub const SEMI_GLOBAL_I32_TRACE_CELLS: usize = 1 << 25;
 
 /// Semi-global (`--ext global`) traceback of one target in 32-bit cells
@@ -1389,10 +1390,11 @@ pub const SEMI_GLOBAL_I32_TRACE_CELLS: usize = 1 << 25;
 /// Memory: up to `SEMI_GLOBAL_I32_TRACE_CELLS` computed cells, one trace byte
 /// per cell plus O(band) cell vectors. Above that the trace is checkpointed
 /// (round 12, R12-RV-5): the forward pass keeps the H/E column vectors at
-/// the start of every block of about `sqrt(8 * columns)` columns, and the
-/// walk recomputes the trace of one block at a time from its checkpoint. The
-/// flags, hence the result, are identical; memory is
-/// O(band * sqrt(columns)) and the time about one more DP pass.
+/// the start of every block of about `sqrt(8 * columns)` columns (only the
+/// rows the block's first column reads), and the walk recomputes the trace
+/// of one block at a time from its checkpoint. The flags, hence the result,
+/// are identical; memory is O(min(qlen, band) * sqrt(columns)) plus the
+/// O(band) cell vectors, and the time about one more DP pass.
 ///
 /// Returns `None` when the walk cannot reproduce the end score (the narrow
 /// tiers promote such a lane; there is no wider tier, so the caller falls
@@ -1407,8 +1409,9 @@ pub fn trace_semi_global_i32(
     trace_semi_global_i32_budget(query, target, matrix, cbs, SEMI_GLOBAL_I32_TRACE_CELLS)
 }
 
-/// `trace_semi_global_i32` with an explicit full-trace cell budget (tests
-/// force the checkpointed trace with a small one).
+/// `trace_semi_global_i32` with an explicit full-trace budget in bytes. The
+/// full trace is kept when it fits the budget or when it is not larger than
+/// the checkpointed trace would be (round 13, R13-RV-1).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn trace_semi_global_i32_budget(
     query: &[Letter],
@@ -1416,6 +1419,37 @@ pub(crate) fn trace_semi_global_i32_budget(
     matrix: &ScoreMatrix,
     cbs: &[i8],
     cell_budget: usize,
+) -> Option<SwResult> {
+    trace_semi_global_i32_impl(query, target, matrix, cbs, cell_budget, false)
+}
+
+/// `trace_semi_global_i32` always taking the checkpointed trace (tests).
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn trace_semi_global_i32_checkpointed(
+    query: &[Letter],
+    target: &TraceTarget<'_>,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+) -> Option<SwResult> {
+    trace_semi_global_i32_impl(query, target, matrix, cbs, 0, true)
+}
+
+/// Block length of the checkpointed trace: about `sqrt(8 * cols)` columns,
+/// which balances the checkpoints (8 bytes per live row, one per block)
+/// against the trace of one block (1 byte per live cell).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+fn checkpoint_block_cols(cols: usize) -> usize {
+    ((8.0 * cols as f64).sqrt().ceil() as usize).clamp(1, cols.max(1))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+fn trace_semi_global_i32_impl(
+    query: &[Letter],
+    target: &TraceTarget<'_>,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    cell_budget: usize,
+    force_checkpoint: bool,
 ) -> Option<SwResult> {
     const LANES: usize = 1;
     let targets = std::slice::from_ref(target);
@@ -1436,18 +1470,36 @@ pub(crate) fn trace_semi_global_i32_budget(
         band,
         subject_start: subject_start[0],
     };
-    let cells: usize = (0..cols)
-        .map(|column| {
-            let (lo, hi) = live_rows(i0, column, query.len(), band);
-            hi - lo
-        })
-        .sum();
+    // Actual bytes of both traces (the four O(band) cell vectors are common
+    // to both). Full: one flag byte per live cell plus a column offset per
+    // column. Checkpointed: per block, the H and E entries its first column
+    // reads (`CheckpointTrace::save`, 8 bytes per live row), plus the trace
+    // and column offsets of one block.
+    let block_cols = checkpoint_block_cols(cols);
+    let usize_bytes = std::mem::size_of::<usize>();
+    let mut cells = 0usize;
+    let mut checkpoint_bytes = 0usize;
+    let mut block_cells = 0usize;
+    let mut max_block_cells = 0usize;
+    for column in 0..cols {
+        let (lo, hi) = live_rows(i0, column, query.len(), band);
+        if column % block_cols == 0 {
+            checkpoint_bytes += 2 * std::mem::size_of::<i32>() * (hi - lo) + 3 * usize_bytes;
+            block_cells = 0;
+        }
+        cells += hi - lo;
+        block_cells += hi - lo;
+        max_block_cells = max_block_cells.max(block_cells);
+    }
+    let full_bytes = cells + usize_bytes * (cols + 1);
+    checkpoint_bytes += max_block_cells + usize_bytes * (block_cols + 1);
+    let use_full = !force_checkpoint && (full_bytes <= cell_budget || full_bytes <= checkpoint_bytes);
     let mut ph = vec![0i32; band];
     let mut ch = vec![0i32; band];
     let mut pe = vec![0i32; band + 1];
     let mut ce = vec![0i32; band + 1];
     let mut best = SemiGlobalBest::default();
-    let (mut results, promote) = if cells <= cell_budget {
+    let (mut results, promote) = if use_full {
         let mut trace =
             LaneTrace::<LANES>::new(i0, band, cols, query.len(), subject_start, LANES);
         for column in 0..cols {
@@ -1460,11 +1512,13 @@ pub(crate) fn trace_semi_global_i32_budget(
             query, targets, matrix, cbs, &trace, &[best.score], &[best.i], &[best.j], 0,
         )
     } else {
-        let block_cols = ((8.0 * cols as f64).sqrt().ceil() as usize).clamp(1, cols.max(1));
-        let mut checkpoints = Vec::with_capacity(cols.div_ceil(block_cols));
+        let mut checkpoints = Checkpoints {
+            data: Vec::new(),
+            index: Vec::with_capacity(cols.div_ceil(block_cols)),
+        };
         for column in 0..cols {
             if column % block_cols == 0 {
-                checkpoints.push((ph.clone(), pe.clone()));
+                checkpoints.save(&dp, column, &ph, &pe);
             }
             dp.column(column, &ph, &pe, &mut ch, &mut ce, None, Some(&mut best));
             std::mem::swap(&mut ph, &mut ch);
@@ -1604,8 +1658,37 @@ struct CheckpointTrace<'d, 'a, 't> {
     dp: &'d SemiGlobalI32<'a, 't>,
     cols: usize,
     block_cols: usize,
-    checkpoints: Vec<(Vec<i32>, Vec<i32>)>,
+    checkpoints: Checkpoints,
     block: std::cell::RefCell<CheckpointBlock>,
+}
+
+/// The H/E state entering each block's first column, restricted to the
+/// entries that column reads (round 13, R13-RV-1): `column` reads `ph[r]`
+/// and `pe[r + 1]` for its live rows `r` in `[lo, hi)` only, so a checkpoint
+/// stores `ph[lo..hi]` and `pe[lo + 1..hi + 1]` (8 bytes per live row instead
+/// of 8 bytes per band row). The other entries of the restored vectors keep
+/// stale values that are never read, the argument `clear_rows` relies on.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+struct Checkpoints {
+    data: Vec<i32>,
+    /// (offset into `data`, first live row `lo`, live row count)
+    index: Vec<(usize, usize, usize)>,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+impl Checkpoints {
+    fn save(&mut self, dp: &SemiGlobalI32<'_, '_>, column: usize, ph: &[i32], pe: &[i32]) {
+        let (lo, hi) = live_rows(dp.i0, column, dp.query.len(), dp.band);
+        self.index.push((self.data.len(), lo, hi - lo));
+        self.data.extend_from_slice(&ph[lo..hi]);
+        self.data.extend_from_slice(&pe[lo + 1..hi + 1]);
+    }
+
+    fn restore(&self, block: usize, ph: &mut [i32], pe: &mut [i32]) {
+        let (offset, lo, n) = self.index[block];
+        ph[lo..lo + n].copy_from_slice(&self.data[offset..offset + n]);
+        pe[lo + 1..lo + 1 + n].copy_from_slice(&self.data[offset + n..offset + 2 * n]);
+    }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1633,11 +1716,9 @@ impl CheckpointTrace<'_, '_, '_> {
         state.col_off.push(total);
         state.data.clear();
         state.data.resize(total, 0);
-        let (h0, e0) = &self.checkpoints[block];
         let [ph, ch] = &mut state.h;
         let [pe, ce] = &mut state.e;
-        ph.copy_from_slice(h0);
-        pe.copy_from_slice(e0);
+        self.checkpoints.restore(block, ph, pe);
         for column in first..last {
             let k = column - first;
             let flags = &mut state.data[state.col_off[k]..state.col_off[k + 1]];

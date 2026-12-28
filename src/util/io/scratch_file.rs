@@ -22,13 +22,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// A read/write temporary file which (on POSIX, without `--no-unlink`) has
-/// no name any more. Dropping it closes the descriptor; a named fallback
-/// (Windows or `--no-unlink`) is removed on drop unless `no_unlink`.
+/// no name any more. Dropping it closes the descriptor; a named file
+/// (Windows or `--no-unlink`) is removed on drop, i.e. once its contents have
+/// been read back, as upstream's `InputFile::close_and_delete` removes its
+/// named temporary files (round 13: `--no-unlink` used to leave them all).
+/// A killed run leaves them, as upstream.
 pub struct ScratchFile {
     file: File,
     path: PathBuf,
     unlinked: bool,
-    no_unlink: bool,
 }
 
 impl ScratchFile {
@@ -44,7 +46,6 @@ impl ScratchFile {
                 file,
                 path: data.name.clone(),
                 unlinked: data.unlinked,
-                no_unlink,
             })
         }
         #[cfg(not(unix))]
@@ -64,7 +65,6 @@ impl ScratchFile {
                 file,
                 path,
                 unlinked: false,
-                no_unlink,
             })
         }
     }
@@ -97,7 +97,7 @@ impl ScratchFile {
 
 impl Drop for ScratchFile {
     fn drop(&mut self) {
-        if !self.unlinked && !self.no_unlink {
+        if !self.unlinked {
             let _ = std::fs::remove_file(super::source_c_path(&self.path).as_ref());
         }
     }
@@ -304,7 +304,9 @@ mod tests {
         assert!(kept.path().exists());
         let path = kept.path().to_path_buf();
         drop(kept);
-        assert!(path.exists());
+        // Round 13: the named file is removed once dropped (read back), as
+        // upstream's close_and_delete does.
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

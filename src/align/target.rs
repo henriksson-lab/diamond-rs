@@ -448,8 +448,8 @@ where
         && cfg.global_ranking_targets == 0
         && (!cfg.query_translated
             || query_seq
-                .iter()
-                .any(|query| query.len() as i32 >= GAPPED_FILTER_MIN_QLEN))
+                .first()
+                .is_some_and(|query| query.len() as i32 >= GAPPED_FILTER_MIN_QLEN))
     {
         let query_cbs_refs: Vec<&[i8]> = query_cbs.iter().map(Vec::as_slice).collect();
         let query_cbs_arg = if query_cbs_refs.is_empty() {
@@ -1398,9 +1398,12 @@ pub fn add_dp_targets(
         .as_deref()
         .map(TargetMatrix::score_width)
         .unwrap_or(0);
+    // Upstream computes the base band once, from the frame-0 query length
+    // (`Extension::band(query_seq->length(), mode)`, gapped_score.cpp:127),
+    // and uses it for every frame; only `hsp_band` sees the per-frame length.
+    let base_band = band(query_seq[0].len() as i32, mode, cfg.padding);
     for frame in 0..cfg.query_contexts {
         let qlen = query_seq[frame].len() as i32;
-        let base_band = band(qlen, mode, cfg.padding);
         if mode == ExtensionMode::Full {
             if target.ungapped_score[frame] == 0 {
                 continue;

@@ -318,6 +318,15 @@ fn run_impl(
                 query += 1;
             }
             input.rewind_after_count()?;
+            let removed = crate::run::multiprocessing::reset_work_directory(&mp.directory)?;
+            if removed != 0 {
+                crate::util::log_stream::message_stream()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .write(format!(
+                        "Removed {removed} work files of an earlier run from the parallel tmpdir\n"
+                    ))?;
+            }
             for query in 0..query {
                 if let ReferenceSource::Database { file, .. } = &references {
                     file.save_partition(
@@ -394,7 +403,8 @@ fn run_impl(
                 .map_err(io::Error::other)?,
             )
         };
-        crate::run::double_indexed::owned::run(MppBackend {
+        let directory = mp.directory.clone();
+        let references = crate::run::double_indexed::owned::run(MppBackend {
             config,
             references,
             input,
@@ -417,7 +427,15 @@ fn run_impl(
             check_query_protein,
             query_begin: 0,
             source_reference_block: 0,
-        })
+        })?;
+        for (query, chunks) in crate::run::multiprocessing::interrupted_blocks(&directory)? {
+            crate::util::log_stream::write_source_error_line(format_args!(
+                "Warning: query block {query} is incomplete: {chunks} reference chunk(s) were interrupted \
+                 (in progress, but their worker is no longer running). Its output is missing: \
+                 run with --mp-recover, then start a worker again."
+            ));
+        }
+        Ok(references)
     })
 }
 

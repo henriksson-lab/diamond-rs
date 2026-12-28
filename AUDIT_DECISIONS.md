@@ -2045,3 +2045,151 @@ unit test group.
   as upstream arm64 does.
 - The lib tests pass in five consecutive runs (before: one of the earlier
   full runs failed 6 ALP generator tests).
+
+## Round 13 (2026-12-28)
+
+Findings in `findings13/round12-review.md` (R13-RV-1, R13-RV-2),
+`findings13/masking-seeding.md` (MS-1, MS-2) and
+`findings13/scale-stress.md` (SS-1, SS-2 and the low `--no-unlink` note).
+
+### Fixed
+- **MS-1 (High): blastx band chosen per frame.** `add_dp_targets` computed
+  the base band from each frame's translated length; upstream computes it
+  once from frame 0 (`Extension::band(query_seq->length(), mode)`,
+  gapped_score.cpp:127) and uses it for every frame (`hsp_band` still gets
+  the per-frame length). A query whose frame-0 length is on a `band()`
+  threshold (50, 100, 150, 200, 250, 350, 500) with the hit on a 1-aa
+  shorter frame got the smaller band and lost a wide indel. The band now
+  comes from `query_seq[0]`. The other per-frame/frame-0 uses were checked
+  against upstream (`gapped_final`, `ungapped`, `alt_hsp`, extend's gapped
+  filter gate, self-match, composition): all match. The gapped-filter gate
+  tested "any frame >= 85" where upstream tests frame 0; frame 0 is the
+  longest frame, so this was equivalent, and it now reads as upstream.
+  blastp is unaffected (one context).
+- **MS-2 (Medium, replicated upstream bug): `--shape-mask` ending in '0'**
+  silently gave no alignments (the left-most filter counts the seed hit as
+  its own earlier occurrence). `validate_shape_code` refuses it: "Invalid
+  shape mask '110110': the last position must be 1." Leading zeros only
+  shift the seed and work in both builds (verified: `011011` gives 136
+  rows in each), so they stay accepted. Verified on upstream and documented
+  in UPSTREAM_BUGS.md.
+- **R13-RV-1 (Medium): the checkpointed 32-bit semi-global trace used more
+  memory than the full trace** when the band is much wider than the query:
+  every checkpoint cloned the full band-width H/E vectors. A checkpoint now
+  stores only the entries its column reads, `ph[lo..hi]` and
+  `pe[lo+1..hi+1]` for that column's live rows (`Checkpoints`); the other
+  entries of the restored vectors are never read (the `clear_rows`
+  argument). The full/checkpointed decision is made on actual bytes: full
+  trace = live cells + column offsets, checkpointed = 8 bytes per live row
+  per checkpoint + one block's trace and offsets; the full trace is kept
+  when it fits the 32 MiB budget or is not larger than the checkpointed
+  one. Max RSS (`work/fix21/mem.sh`, `--ext global`, query embedded in the
+  target): Q=200/T=170k/band 300k 224 -> 28 MB; Q=200/T=200k 280 -> 32 MB;
+  Q=120/T=300k/band 400k 493 -> 44 MB; Q=200/T=160k (full trace) 59 -> 58
+  MB; the 30k x 30.5k cases unchanged (28 and 16 MB). Output identical in
+  every case (btop included). New unit test with band >> query
+  (`semi_global_i32_checkpoints_with_band_much_wider_than_query`); the
+  random full-vs-checkpointed test now forces the checkpointed path
+  explicitly (`trace_semi_global_i32_checkpointed`).
+- **R13-RV-2 (Medium): clustering a .dmnd with a blank, space-led or
+  NUL-led title failed** ("Missing fields in input line"). Upstream's
+  `DatabaseFile::read_seqid_list` runs `Util::Seq::fix_title` (leading
+  bytes < 33 removed, blank -> "N/A", tab -> `\t`) and prints
+  "Warning: <message>" before `add_seqid_mapping`. Now applied, with the
+  same warning, in the cascaded clustering input (`cluster_cmd.rs`,
+  cluster/linclust/deepclust) and in `cluster_database.rs` (realign,
+  reassign, recluster, which before printed no warning). Output and
+  warnings now equal upstream's for cluster, linclust, deepclust, realign,
+  reassign, recluster, blastp and `--unaligned-targets` on blank,
+  space-led and tab-led titles (`work/fix21/rv2.sh`; the only stderr
+  difference is upstream's progress text before the warning). The search
+  paths already matched.
+- **SS-1 (High, replicated upstream bug): multiprocessing reruns and
+  interrupted workers.** (a) `--mp-init` removes the work lists and block
+  files of an earlier run from `--parallel-tmpdir` (`align_{todo,wip,done}_N`,
+  `join_{todo,wip,redo,done}_N`, `ref_block_N_N`, `ref_dict_N_N`; exact
+  name patterns only, the `parallelizer/` logs and other files are kept)
+  and says how many it removed. (b) The join token is pushed when this
+  push completes the set of distinct chunk ids of the done list (read and
+  pushed under one file lock, `FileStack::push_bytes_lines_before`), not
+  when the line count equals the chunk count, so stale or repeated entries
+  neither start the join early nor prevent it. (c) At the end of a worker,
+  a query block whose join has not run and that still lists chunks in
+  progress is reported when those chunks belong to no running worker
+  ("Warning: query block N is incomplete: K reference chunk(s) were
+  interrupted ... run with --mp-recover, then start a worker again."). The
+  owner of a chunk is found from the parallelizer logs (`SEARCH BEGIN q i`
+  without `SEARCH END`, file `log_<host>_<pid>`). `--mp-recover` already
+  requeued in-progress chunks (upstream implements it too; the audit's
+  remark that it does nothing was wrong), so the fix only points to it.
+  Scenarios (`work/fix21/mp.sh`, 2 workers, 5 query x 22 chunks): rerun
+  after a complete run: before, empty output with exit 0; now complete.
+  Re-init after a killed run: before, empty output; now complete. Killed
+  worker without recovery: now warned; `--mp-recover` plus a worker
+  completes it (before and after). A fresh run is byte-identical to the
+  non-mp run and to the previous binary.
+- **`--no-unlink` (Low): named temporary files are removed once read
+  back.** `ScratchFile` (hit-buffer spill, block join files, FASTA
+  reference staging, cluster scratch) now deletes its named file on drop
+  whether or not `--no-unlink` is set, as upstream's
+  `InputFile::close_and_delete` does. After successful runs nothing is
+  left (blocked blastp: 110 files before, `-M 0G` spill 85, FASTA db 5,
+  blastx 15; now 0, as upstream; `work/fix21/nounlink.sh`). A killed run
+  still leaves them, as upstream.
+- **SS-2 (upstream only):** `--iterate --global-ranking N` fails in
+  upstream's second round with "Dictionary not initialized." (verified on
+  the common setup); documented in UPSTREAM_BUGS.md.
+
+### Decisions
+- **`--mp-init` clears a used directory instead of refusing it.** The
+  stack names are the port's own (`get_ref_part_file_name`), so removing
+  exactly those names cannot touch user files, and a refusal would make
+  every rerun need a manual cleanup of files the program itself created.
+  Running `--mp-init` while workers of the old run are still active was
+  never supported (it rewrote `align_todo` under them in upstream too).
+- **Join on the distinct chunk set.** This is upstream's intended
+  condition ("all chunks searched"); the line count only equals it when
+  every chunk is recorded once.
+- **Interrupted chunks: warning, exit 0, only for chunks with no live
+  owner.** A worker that runs out of work while another still searches a
+  chunk is the normal case and must stay silent, and a non-zero exit there
+  would break job arrays. A local owner's pid is probed with `kill(pid, 0)`;
+  an owner on another host counts as running (not observable), so in a
+  multi-node run a chunk of a dead remote worker is not reported (no false
+  alarms). Off Unix no owner is probed (no warning).
+- **`--no-unlink` files deleted on drop**, also when a run fails part-way
+  (upstream leaves the not-yet-read ones in that case). Keeping them would
+  need a "read back" state in every user of `ScratchFile`; the option is a
+  debugging aid and a killed run (the case where the files matter) still
+  keeps them.
+- **FASTA cluster input with a blank/space-led title** (upstream aborts):
+  cleaned as the .dmnd path does, with the warning, but only for titles
+  whose accession would be empty; other FASTA titles keep their bytes and
+  no new warnings (upstream's FASTA path never warns).
+- **SS-2: no change in the port** (it runs every round correctly);
+  deliberate divergence from upstream's failure.
+- **MS-2: refuse rather than strip trailing zeros.** Stripping changes the
+  seeds near sequence ends relative to `--algo ctg` (which works with
+  such masks upstream); a clear error is simpler and cannot surprise.
+
+### Verification
+- Against the 1435aa5 binary (`work/fix21/bench.sh`, the round 10-12 bench
+  list): 345 outputs byte-identical (blastp default/`--very-sensitive`/
+  `--ext full`/`--ext global`/self, `--swipe`, blastx with and without
+  `-F 15`, long reads, cluster/linclust/deepclust and the cluster-parity
+  case lists at `-p 1`/`-p 4`). The `--no-unlink` runs of
+  `work/fix21/nounlink.sh` (blocked blastp, spill, FASTA db, blastx,
+  global ranking, cluster, linclust) give the same outputs as before.
+- MS-1 against upstream (`work/fix21/ms1.sh`, sorted rows): q9 (default,
+  cbs 0, `--max-hsps 2`), s5 `--masking 0` (1560 rows; 4 diff lines
+  before, 0 now), s5 `--sensitive --masking 0` (1703 rows; 24 diff lines
+  before, 0 now), s5 default, s6, s1, s5 `-F 15`: all identical to
+  upstream.
+- MS-2, R13-RV-2, SS-1, `--no-unlink`: `tests/native_round13_cli.rs`
+  (blastx frame-0 band row, shape-mask errors, cluster/linclust/deepclust
+  title cleanup for .dmnd and FASTA, multiprocessing rerun / duplicate
+  done entry / interrupted chunk + `--mp-recover`, no files left with
+  `--no-unlink`); unit tests for the shape-mask rule and the wide-band
+  checkpointed trace.
+- `cargo test --release -j 4 --no-fail-fast` and
+  `cargo build --all-targets --all-features -j 4` pass.

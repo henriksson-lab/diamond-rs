@@ -4130,6 +4130,55 @@ mod tests {
     }
 
     #[test]
+    fn semi_global_i32_checkpoints_with_band_much_wider_than_query() {
+        // Round 13 (R13-RV-1): checkpoints keep only the live rows of each
+        // block's first column. With a band far wider than the query the live
+        // rows start at a non-zero offset that moves every column; the
+        // checkpointed walk must still equal the full trace.
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x13_2026_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for (qlen, tlen) in [(30usize, 3000usize), (57, 1200), (8, 500)] {
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let mut subject: Vec<Letter> = (0..tlen).map(|_| (next() % 20) as Letter).collect();
+            let at = tlen / 2;
+            subject[at..at + qlen].copy_from_slice(&query);
+            subject.insert(at + qlen / 2, 7);
+            let target = simd_trace::TraceTarget {
+                subject: &subject,
+                d_begin: -(tlen as i32) - 5,
+                d_end: qlen as i32 + 5,
+                matrix: None,
+                matrix_scale: 1,
+            };
+            let full = simd_trace_narrow_portable::trace_semi_global_i32_budget(
+                &query, &target, &matrix, &[], usize::MAX,
+            )
+            .unwrap();
+            let checkpointed = simd_trace_narrow_portable::trace_semi_global_i32_checkpointed(
+                &query, &target, &matrix, &[],
+            )
+            .unwrap();
+            assert_eq!(
+                (full.score, full.query_begin, full.query_end, full.subject_begin, full.subject_end),
+                (
+                    checkpointed.score,
+                    checkpointed.query_begin,
+                    checkpointed.query_end,
+                    checkpointed.subject_begin,
+                    checkpointed.subject_end
+                ),
+                "qlen {qlen}"
+            );
+            assert_eq!(full.operations, checkpointed.operations, "qlen {qlen}");
+            assert_eq!(full.subject_begin, at as i32, "qlen {qlen}");
+        }
+    }
+
+    #[test]
     fn semi_global_i32_checkpointed_trace_matches_full_trace() {
         // Round 12 (R12-RV-5): above the cell budget the 32-bit semi-global
         // tier recomputes the trace block by block from checkpoints. The
@@ -4208,8 +4257,8 @@ mod tests {
                 &cbs,
                 usize::MAX,
             );
-            let checkpointed = simd_trace_narrow_portable::trace_semi_global_i32_budget(
-                &query, &target, &matrix, &cbs, 0,
+            let checkpointed = simd_trace_narrow_portable::trace_semi_global_i32_checkpointed(
+                &query, &target, &matrix, &cbs,
             );
             assert_eq!(summary(&full), summary(&checkpointed), "iteration {iteration}");
             compared += 1;
