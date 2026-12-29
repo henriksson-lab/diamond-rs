@@ -1241,73 +1241,11 @@ impl Default for PreparedStage1Options {
     }
 }
 
+/// The fingerprint kernels pick their SIMD level per tile
+/// (`hamming_all_vs_all`): AVX2 on AVX-512 CPUs, as upstream's production
+/// dispatcher selects the complete `ARCH_AVX2::stage1` worker there.
 #[allow(clippy::too_many_arguments)]
 pub fn visit_prepared_seed_hits_streaming_hamming_mode_with_options<T, F, C>(
-    query_fingerprint_seqs: &[&[Letter]],
-    ref_fingerprint_seqs: &[&[Letter]],
-    exact_stage1_sets: Option<(
-        &crate::data::sequence_set::SequenceSet,
-        &crate::data::sequence_set::SequenceSet,
-    )>,
-    prepared: PreparedSeedJoin,
-    hamming_filter_id: u32,
-    partition_batch_size: usize,
-    linear_stage1_query: bool,
-    linear_stage1_target: bool,
-    min_length_ratio: f64,
-    self_search: bool,
-    options: PreparedStage1Options,
-    map_batch: F,
-    consume: C,
-) -> usize
-where
-    T: Send,
-    F: Fn((u32, u32), &[u32], &[(u32, u32)], &[u64], u32, &mut Vec<T>) -> usize + Sync,
-    C: FnMut(Vec<Vec<T>>) + Send,
-{
-    macro_rules! dispatch {
-        ($kernel:expr) => {
-            return visit_prepared_seed_hits_streaming_hamming_for::<{ $kernel }, T, F, C>(
-                query_fingerprint_seqs,
-                ref_fingerprint_seqs,
-                exact_stage1_sets,
-                prepared,
-                hamming_filter_id,
-                partition_batch_size,
-                linear_stage1_query,
-                linear_stage1_target,
-                min_length_ratio,
-                self_search,
-                options,
-                map_batch,
-                consume,
-            );
-        };
-    }
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        // The upstream production dispatcher selects the complete
-        // `ARCH_AVX2::stage1` worker on this path. Do not independently
-        // upgrade only the fingerprint sub-kernel to AVX-512: mixing ISA
-        // namespaces is not the translated execution path and can also
-        // trigger an AVX-512 frequency transition before AVX2 stage 2.
-        if crate::util::simd::avx2() {
-            dispatch!(crate::search::hamming_filter::FP_AVX2);
-        }
-        if crate::util::simd::sse2() {
-            dispatch!(crate::search::hamming_filter::FP_SSE2);
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if crate::util::simd::neon() {
-        dispatch!(crate::search::hamming_filter::FP_NEON);
-    }
-    dispatch!(crate::search::hamming_filter::FP_SCALAR);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn visit_prepared_seed_hits_streaming_hamming_for<const HAMMING_KERNEL: u8, T, F, C>(
     query_fingerprint_seqs: &[&[Letter]],
     ref_fingerprint_seqs: &[&[Letter]],
     exact_stage1_sets: Option<(
@@ -1588,7 +1526,7 @@ where
                     exact_stage1_sets.expect("absolute Hamming has backing sets");
                 let mut cached_query = None;
                 let mut cached_query_local = (0, 0);
-                crate::search::hamming_filter::visit_hamming_group_absolute_for::<HAMMING_KERNEL, _>(
+                crate::search::hamming_filter::visit_hamming_group_absolute(
                     query_absolute,
                     target_absolute,
                     query_set,
@@ -1607,14 +1545,14 @@ where
                     },
                 );
             } else if self_search && !linear_stage1_query {
-                crate::search::hamming_filter::visit_hamming_self_group_for::<HAMMING_KERNEL, _>(
+                crate::search::hamming_filter::visit_hamming_self_group(
                     &target_locs,
                     ref_fingerprint_seqs,
                     hamming_filter_id,
                     &mut visit_match,
                 );
             } else {
-                crate::search::hamming_filter::visit_hamming_group_for::<HAMMING_KERNEL, _>(
+                crate::search::hamming_filter::visit_hamming_group(
                     query_group,
                     &target_locs,
                     query_fingerprint_seqs,

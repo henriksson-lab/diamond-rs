@@ -72,6 +72,14 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     /// Store every lane sign-extended to `i16` in the first `I8_LANES`
     /// elements of `dst` (panics if shorter).
     fn store_i8_as_i16(self, dst: &mut [i16], value: Self::I8);
+    /// Lane-wise `a == b` as all ones or zero.
+    fn eq_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Lane-wise `i8::wrapping_sub`.
+    fn sub_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Sum of all lanes read as unsigned bytes.
+    fn sum_u8(self, value: Self::I8) -> u32;
+    /// Bit `k` set iff lane `k` is negative.
+    fn negative_lanes_i8(self, value: Self::I8) -> u32;
 
     /// The level's native vector of `I32_LANES` signed 32-bit lanes.
     type I32: Copy;
@@ -292,6 +300,29 @@ impl<const N: usize> SimdLevel for Portable<N> {
         for (dst, &value) in dst[..N].iter_mut().zip(&value) {
             *dst = i16::from(value);
         }
+    }
+
+    #[inline(always)]
+    fn eq_i8(self, a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| -i8::from(a[k] == b[k]))
+    }
+
+    #[inline(always)]
+    fn sub_i8(self, a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| a[k].wrapping_sub(b[k]))
+    }
+
+    #[inline(always)]
+    fn sum_u8(self, value: [i8; N]) -> u32 {
+        value.iter().map(|&x| u32::from(x as u8)).sum()
+    }
+
+    #[inline(always)]
+    fn negative_lanes_i8(self, value: [i8; N]) -> u32 {
+        value
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (k, &x)| bits | (u32::from(x < 0) << k))
     }
 
     // `I32` holds `MAX_I32_LANES` values (a length of `N / 4` would need
@@ -561,6 +592,34 @@ mod neon {
             }
         }
 
+        #[inline(always)]
+        fn eq_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vreinterpretq_s8_u8(vceqq_s8(a, b)) }
+        }
+
+        #[inline(always)]
+        fn sub_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vsubq_s8(a, b) }
+        }
+
+        #[inline(always)]
+        fn sum_u8(self, value: int8x16_t) -> u32 {
+            unsafe { u32::from(vaddlvq_u8(vreinterpretq_u8_s8(value))) }
+        }
+
+        #[inline(always)]
+        fn negative_lanes_i8(self, value: int8x16_t) -> u32 {
+            // Sign bits weighted 1..128 within each half; a half sums to at
+            // most 255, so the byte reductions are exact.
+            unsafe {
+                let sign = vreinterpretq_u8_s8(vshrq_n_s8::<7>(value));
+                let weights = vcreate_u8(0x8040_2010_0804_0201);
+                let low = vaddv_u8(vand_u8(vget_low_u8(sign), weights));
+                let high = vaddv_u8(vand_u8(vget_high_u8(sign), weights));
+                u32::from(low) | (u32::from(high) << 8)
+            }
+        }
+
         type I32 = int32x4_t;
         const I32_LANES: usize = 4;
 
@@ -797,6 +856,30 @@ mod x86 {
             }
         }
 
+        #[inline(always)]
+        fn eq_i8(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_cmpeq_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn sub_i8(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_sub_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn sum_u8(self, value: __m128i) -> u32 {
+            unsafe {
+                // Two 64-bit sums of eight bytes each (at most 2040).
+                let sums = _mm_sad_epu8(value, _mm_setzero_si128());
+                (_mm_cvtsi128_si32(sums) + _mm_extract_epi16::<4>(sums)) as u32
+            }
+        }
+
+        #[inline(always)]
+        fn negative_lanes_i8(self, value: __m128i) -> u32 {
+            unsafe { _mm_movemask_epi8(value) as u32 }
+        }
+
         type I32 = __m128i;
         const I32_LANES: usize = 4;
 
@@ -1024,6 +1107,35 @@ mod x86 {
             }
         }
 
+        #[inline(always)]
+        fn eq_i8(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_cmpeq_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn sub_i8(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_sub_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn sum_u8(self, value: __m256i) -> u32 {
+            unsafe {
+                // Four 64-bit sums of eight bytes each; folded to two (at
+                // most 4080 each) before the SSE extraction.
+                let sums = _mm256_sad_epu8(value, _mm256_setzero_si256());
+                let sums = _mm_add_epi64(
+                    _mm256_castsi256_si128(sums),
+                    _mm256_extracti128_si256::<1>(sums),
+                );
+                (_mm_cvtsi128_si32(sums) + _mm_extract_epi16::<4>(sums)) as u32
+            }
+        }
+
+        #[inline(always)]
+        fn negative_lanes_i8(self, value: __m256i) -> u32 {
+            unsafe { _mm256_movemask_epi8(value) as u32 }
+        }
+
         type I32 = __m256i;
         const I32_LANES: usize = 8;
 
@@ -1156,27 +1268,41 @@ mod tests {
     }
 
     impl SimdKernel for Ops<'_> {
-        type Output = Vec<Vec<i8>>;
+        /// The stored lanes of each vector result, then the scalar results.
+        type Output = (Vec<Vec<i8>>, Vec<u32>);
 
         #[inline(always)]
-        fn run<L: SimdLevel>(self, level: L) -> Vec<Vec<i8>> {
+        fn run<L: SimdLevel>(self, level: L) -> Self::Output {
             let a = level.load_i8(self.a);
             let b = level.load_i8(self.b);
+            // Equal to `a` in the lanes where `a >= b`.
+            let equal = level.eq_i8(a, level.max_i8(a, b));
             let results = [
                 level.splat_i8(-7),
                 level.and_i8(a, b),
                 level.adds_i8(a, b),
                 level.max_i8(a, b),
                 level.lookup32_i8(self.table, a),
+                equal,
+                level.sub_i8(a, b),
             ];
-            results
+            let vectors = results
                 .iter()
                 .map(|&value| {
                     let mut bytes = vec![0; L::I8_LANES];
                     level.store_i8(&mut bytes, value);
                     bytes
                 })
-                .collect()
+                .collect();
+            let scalars = vec![
+                level.sum_u8(a),
+                level.sum_u8(b),
+                level.sum_u8(equal),
+                level.negative_lanes_i8(a),
+                level.negative_lanes_i8(b),
+                level.negative_lanes_i8(equal),
+            ];
+            (vectors, scalars)
         }
     }
 
@@ -1404,14 +1530,20 @@ mod tests {
     #[test]
     fn portable_ops_follow_scalar_semantics() {
         let (a, b, table) = inputs(16, 7);
-        let out = Portable::<16>.vectorize(Ops { a: &a, b: &b, table: &table });
+        let (out, scalars) = Portable::<16>.vectorize(Ops { a: &a, b: &b, table: &table });
         for k in 0..16 {
             assert_eq!(out[0][k], -7);
             assert_eq!(out[1][k], a[k] & b[k]);
             assert_eq!(out[2][k], a[k].saturating_add(b[k]));
             assert_eq!(out[3][k], a[k].max(b[k]));
             assert_eq!(out[4][k], table[(a[k] & 31) as usize]);
+            assert_eq!(out[5][k], if a[k] >= b[k] { -1 } else { 0 });
+            assert_eq!(out[6][k], a[k].wrapping_sub(b[k]));
         }
+        let sum = |v: &[i8]| v.iter().map(|&x| u32::from(x as u8)).sum::<u32>();
+        let signs = |v: &[i8]| (0..16).fold(0u32, |bits, k| bits | (u32::from(v[k] < 0) << k));
+        assert_eq!(scalars, [sum(&a), sum(&b), sum(&out[5]), signs(&a), signs(&b), signs(&out[5])]);
+        assert!(out[5].contains(&0) && out[5].contains(&-1));
         check_transpose(Portable::<16>);
         check_transpose(Portable::<32>);
 

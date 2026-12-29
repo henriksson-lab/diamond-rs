@@ -11,12 +11,9 @@
 //! default-mode output as selective as it is.
 use crate::basic::value::{Letter, DELIMITER_LETTER, LETTER_MASK};
 use crate::search::hamming::FingerPrint;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use crate::search::hamming_all_vs_all::all_vs_all_pass_masks_avx2;
-#[cfg(target_arch = "x86_64")]
-use crate::search::hamming_all_vs_all::all_vs_all_pass_masks_avx512bw;
-use crate::search::hamming_all_vs_all::AlignedFingerprint48;
+use crate::search::hamming_all_vs_all::{self, AlignedFingerprint48};
 use crate::search::seed_match::SeedMatch;
+use crate::util::simd::level::{self, SimdKernel, SimdLevel};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::cell::RefCell;
 
@@ -28,23 +25,15 @@ const FP_LEN: usize = FP_BEFORE + FP_AFTER;
 
 type CachedFingerprint = ((u32, u32), [Letter; FP_LEN]);
 
-/// C++ stores fingerprints as a separate `vector<array<char, 48>>`. Keeping
-/// locations out of this hot array gives the same 48-byte stride (rather than
-/// 56 bytes for `(location, fingerprint)`) and guarantees the alignment used
-/// by its SSE/AVX loads.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-pub(crate) const FP_SCALAR: u8 = 0;
-pub(crate) const FP_SSE2: u8 = 1;
-pub(crate) const FP_AVX2: u8 = 2;
-pub(crate) const FP_AVX512BW: u8 = 3;
-pub(crate) const FP_NEON: u8 = 4;
-
 #[derive(Default)]
 struct FingerprintScratch {
     query: Vec<CachedFingerprint>,
     target: Vec<CachedFingerprint>,
 }
 
+/// C++ stores fingerprints as a separate `vector<array<char, 48>>`. Keeping
+/// locations out of this hot array gives the same 48-byte stride (rather than
+/// 56 bytes for `(location, fingerprint)`) and the alignment of its loads.
 #[derive(Default)]
 struct StreamingFingerprintScratch {
     query: Vec<AlignedFingerprint48>,
@@ -65,163 +54,10 @@ thread_local! {
 #[inline]
 fn fingerprint_equal_count(query: &[Letter; FP_LEN], target: &[Letter; FP_LEN]) -> u32 {
     #[cfg(target_arch = "x86_64")]
-    if crate::util::simd::avx512bw() {
-        // SAFETY: AVX-512BW was detected; the masked loads touch exactly
-        // the 48 initialized bytes in each fingerprint.
-        return unsafe { fingerprint_equal_count_avx512(query, target) };
+    if let Some(count) = hamming_all_vs_all::equal_count_avx512bw(query, target) {
+        return count;
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if crate::util::simd::avx2() {
-            // SAFETY: AVX2 was detected and both fixed arrays contain all 48
-            // bytes loaded by the kernel.
-            return unsafe { fingerprint_equal_count_avx2(query, target) };
-        }
-        if crate::util::simd::sse2() {
-            // SAFETY: SSE2 was detected and both fixed arrays contain all 48
-            // bytes loaded by the kernel.
-            return unsafe { fingerprint_equal_count_sse2(query, target) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if crate::util::simd::neon() {
-        // SAFETY: NEON was detected, and both arrays contain all 48 bytes
-        // consumed by the three vector loads.
-        return unsafe { fingerprint_equal_count_neon(query, target) };
-    }
-    query
-        .iter()
-        .zip(target)
-        .map(|(&q, &t)| u32::from(q == t))
-        .sum()
-}
-
-/// Compile-time-selected fingerprint comparator. Runtime CPU dispatch happens
-/// at the seed-group boundary so the all-vs-all inner loop contains no feature
-/// test. Keeping this specialization local avoids cloning the much larger
-/// stage-1 pipeline for every supported ISA.
-#[inline(always)]
-fn fingerprint_equal_count_for<const KERNEL: u8>(
-    query: &[Letter; FP_LEN],
-    target: &[Letter; FP_LEN],
-) -> u32 {
-    match KERNEL {
-        FP_AVX512BW => {
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: this instantiation is selected only after AVX-512BW
-            // detection at the group boundary.
-            unsafe {
-                return fingerprint_equal_count_avx512(query, target);
-            }
-        }
-        FP_AVX2 => {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: this instantiation is selected only after AVX2
-            // detection at the group boundary.
-            unsafe {
-                return fingerprint_equal_count_avx2(query, target);
-            }
-        }
-        FP_SSE2 => {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: this instantiation is selected only after SSE2
-            // detection at the group boundary.
-            unsafe {
-                return fingerprint_equal_count_sse2(query, target);
-            }
-        }
-        FP_NEON => {
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: this instantiation is selected only after NEON
-            // detection at the group boundary.
-            unsafe {
-                return fingerprint_equal_count_neon(query, target);
-            }
-        }
-        _ => {}
-    }
-    query
-        .iter()
-        .zip(target)
-        .map(|(&q, &t)| u32::from(q == t))
-        .sum()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn fingerprint_equal_count_avx512(
-    query: &[Letter; FP_LEN],
-    target: &[Letter; FP_LEN],
-) -> u32 {
-    let valid = (1u64 << FP_LEN) - 1;
-    let bits: u64;
-    std::arch::asm!(
-        "kmovq k1, {valid}",
-        "vmovdqu8 zmm0 {{k1}}{{z}}, [{query}]",
-        "vmovdqu8 zmm1 {{k1}}{{z}}, [{target}]",
-        "vpcmpeqb k2 {{k1}}, zmm0, zmm1",
-        "kmovq {bits}, k2",
-        valid = in(reg) valid,
-        query = in(reg) query.as_ptr(),
-        target = in(reg) target.as_ptr(),
-        bits = lateout(reg) bits,
-        out("zmm0") _,
-        out("zmm1") _,
-        out("k1") _,
-        out("k2") _,
-        options(readonly, nostack, preserves_flags),
-    );
-    bits.count_ones()
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn fingerprint_equal_count_neon(query: &[Letter; FP_LEN], target: &[Letter; FP_LEN]) -> u32 {
-    use std::arch::aarch64::*;
-
-    let ones = vdupq_n_u8(1);
-    let mut sum = vdupq_n_u16(0);
-    for offset in [0, 16, 32] {
-        let q = vld1q_u8(query.as_ptr().add(offset).cast());
-        let t = vld1q_u8(target.as_ptr().add(offset).cast());
-        let equal = vandq_u8(vceqq_u8(q, t), ones);
-        sum = vpadalq_u8(sum, equal);
-    }
-    u32::from(vaddvq_u16(sum))
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn fingerprint_equal_count_avx2(query: &[Letter; FP_LEN], target: &[Letter; FP_LEN]) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let q0 = _mm256_loadu_si256(query.as_ptr().cast());
-    let t0 = _mm256_loadu_si256(target.as_ptr().cast());
-    let q1 = _mm_loadu_si128(query.as_ptr().add(32).cast());
-    let t1 = _mm_loadu_si128(target.as_ptr().add(32).cast());
-    let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(q0, t0)) as u32;
-    let m1 = _mm_movemask_epi8(_mm_cmpeq_epi8(q1, t1)) as u32;
-    m0.count_ones() + m1.count_ones()
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse2")]
-unsafe fn fingerprint_equal_count_sse2(query: &[Letter; FP_LEN], target: &[Letter; FP_LEN]) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let mut count = 0;
-    for offset in [0, 16, 32] {
-        let q = _mm_loadu_si128(query.as_ptr().add(offset).cast());
-        let t = _mm_loadu_si128(target.as_ptr().add(offset).cast());
-        count += (_mm_movemask_epi8(_mm_cmpeq_epi8(q, t)) as u32).count_ones();
-    }
-    count
+    hamming_all_vs_all::equal_count(query, target)
 }
 
 /// Count exact-letter matches over the 48-position window around (q_pos, r_pos).
@@ -410,67 +246,8 @@ fn load_sequence_set_fingerprint_restored(
 /// Visit a joined seed group's passing q×r pairs without materializing that
 /// cross product. Fingerprints are loaded once per location and reused, as in
 /// C++ `all_vs_all`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn visit_hamming_group<F>(
-    query_locs: &[(u32, u32)],
-    target_locs: &[(u32, u32)],
-    query_seqs: &[&[Letter]],
-    ref_seqs: &[&[Letter]],
-    hamming_filter_id: u32,
-    visit: F,
-) where
-    F: FnMut((u32, u32), (u32, u32), usize),
-{
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        // Match upstream's production `ARCH_AVX2::stage1` dispatch as a
-        // whole. The AVX-512 kernel remains directly testable, but selecting
-        // it for this one sub-kernel creates an ISA mixture upstream does not
-        // execute on the benchmark host.
-        if crate::util::simd::avx2() {
-            return visit_hamming_group_for::<FP_AVX2, F>(
-                query_locs,
-                target_locs,
-                query_seqs,
-                ref_seqs,
-                hamming_filter_id,
-                visit,
-            );
-        }
-        if crate::util::simd::sse2() {
-            return visit_hamming_group_for::<FP_SSE2, F>(
-                query_locs,
-                target_locs,
-                query_seqs,
-                ref_seqs,
-                hamming_filter_id,
-                visit,
-            );
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    if crate::util::simd::neon() {
-        return visit_hamming_group_for::<FP_NEON, F>(
-            query_locs,
-            target_locs,
-            query_seqs,
-            ref_seqs,
-            hamming_filter_id,
-            visit,
-        );
-    }
-    visit_hamming_group_for::<FP_SCALAR, F>(
-        query_locs,
-        target_locs,
-        query_seqs,
-        ref_seqs,
-        hamming_filter_id,
-        visit,
-    )
-}
-
 #[inline]
-pub(crate) fn visit_hamming_group_for<const KERNEL: u8, F>(
+pub(crate) fn visit_hamming_group<F>(
     query_locs: &[(u32, u32)],
     target_locs: &[(u32, u32)],
     query_seqs: &[&[Letter]],
@@ -490,7 +267,7 @@ pub(crate) fn visit_hamming_group_for<const KERNEL: u8, F>(
     scratch.target.extend(target_locs.iter().map(|&(id, pos)| {
         AlignedFingerprint48::new(load_sequence_set_fingerprint(ref_seqs, id, pos))
     }));
-    visit_loaded_hamming_group_for::<KERNEL, _, _, _>(
+    visit_loaded_hamming_group(
         query_locs,
         target_locs,
         &scratch.query,
@@ -507,7 +284,7 @@ pub(crate) fn visit_hamming_group_for<const KERNEL: u8, F>(
 /// Locations stay absolute through the Hamming filter, so rejected seed
 /// groups never pay to recover record ids and local offsets.
 #[inline]
-pub(crate) fn visit_hamming_group_absolute_for<const KERNEL: u8, F>(
+pub(crate) fn visit_hamming_group_absolute<F>(
     query_locs: &[u32],
     target_locs: &[u32],
     query_seqs: &crate::data::sequence_set::SequenceSet,
@@ -531,7 +308,7 @@ pub(crate) fn visit_hamming_group_absolute_for<const KERNEL: u8, F>(
             .iter()
             .map(|&loc| AlignedFingerprint48::new(load_absolute_fingerprint(ref_seqs, loc))),
     );
-    visit_loaded_hamming_group_for::<KERNEL, _, _, _>(
+    visit_loaded_hamming_group(
         query_locs,
         target_locs,
         &scratch.query,
@@ -545,7 +322,7 @@ pub(crate) fn visit_hamming_group_absolute_for<const KERNEL: u8, F>(
 }
 
 #[inline]
-fn visit_loaded_hamming_group_for<const KERNEL: u8, Q: Copy, R: Copy, F>(
+fn visit_loaded_hamming_group<Q: Copy, R: Copy, F>(
     query_locs: &[Q],
     target_locs: &[R],
     query_fps: &[AlignedFingerprint48],
@@ -577,81 +354,12 @@ fn visit_loaded_hamming_group_for<const KERNEL: u8, Q: Copy, R: Copy, F>(
             pass_masks.clear();
             pass_masks.resize(query_fp_tile.len(), 0);
             for (target_word, target_fp_word) in target_fp_tile.chunks(MASK_WIDTH).enumerate() {
-                #[cfg(target_arch = "x86_64")]
-                if KERNEL == FP_AVX512BW {
-                    // SAFETY: AVX-512BW was checked at the run boundary.
-                    unsafe {
-                        all_vs_all_pass_masks_avx512bw(
-                            query_fp_tile,
-                            target_fp_word,
-                            hamming_filter_id,
-                            pass_masks,
-                        );
-                    }
-                } else if KERNEL == FP_AVX2 {
-                    // SAFETY: AVX2 was checked at the run boundary.
-                    unsafe {
-                        all_vs_all_pass_masks_avx2(
-                            query_fp_tile,
-                            target_fp_word,
-                            hamming_filter_id,
-                            pass_masks,
-                        );
-                    }
-                } else {
-                    pass_masks.fill(0);
-                    for (query_index, query_fp) in query_fp_tile.iter().enumerate() {
-                        for (target_index, target_fp) in target_fp_word.iter().enumerate() {
-                            if fingerprint_equal_count_for::<KERNEL>(
-                                &query_fp.bytes,
-                                &target_fp.bytes,
-                            ) >= hamming_filter_id
-                            {
-                                pass_masks[query_index] |= 1u64 << target_index;
-                            }
-                        }
-                    }
-                }
-                #[cfg(target_arch = "x86")]
-                if KERNEL == FP_AVX2 {
-                    // SAFETY: AVX2 was checked at the run boundary.
-                    unsafe {
-                        all_vs_all_pass_masks_avx2(
-                            query_fp_tile,
-                            target_fp_word,
-                            hamming_filter_id,
-                            pass_masks,
-                        );
-                    }
-                } else {
-                    pass_masks.fill(0);
-                    for (query_index, query_fp) in query_fp_tile.iter().enumerate() {
-                        for (target_index, target_fp) in target_fp_word.iter().enumerate() {
-                            if fingerprint_equal_count_for::<KERNEL>(
-                                &query_fp.bytes,
-                                &target_fp.bytes,
-                            ) >= hamming_filter_id
-                            {
-                                pass_masks[query_index] |= 1u64 << target_index;
-                            }
-                        }
-                    }
-                }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-                {
-                    pass_masks.fill(0);
-                    for (query_index, query_fp) in query_fp_tile.iter().enumerate() {
-                        for (target_index, target_fp) in target_fp_word.iter().enumerate() {
-                            if fingerprint_equal_count_for::<KERNEL>(
-                                &query_fp.bytes,
-                                &target_fp.bytes,
-                            ) >= hamming_filter_id
-                            {
-                                pass_masks[query_index] |= 1u64 << target_index;
-                            }
-                        }
-                    }
-                }
+                hamming_all_vs_all::all_vs_all_pass_masks(
+                    query_fp_tile,
+                    target_fp_word,
+                    hamming_filter_id,
+                    pass_masks,
+                );
                 for (query_index, &mask) in pass_masks.iter().enumerate() {
                     pass_words[query_index * words_per_query + target_word] = mask;
                 }
@@ -676,11 +384,43 @@ fn visit_loaded_hamming_group_for<const KERNEL: u8, Q: Copy, R: Copy, F>(
     }
 }
 
+/// Pass bits of rows `rows` of a seed group's strict upper triangle: word
+/// `w` of row `i` (at `(i - rows.start) * words_per_row + w`) holds targets
+/// `64 * w ..` and has bit `t` set iff `i < 64 * w + t` and the pair passes.
+struct UpperTriangleRows<'a> {
+    fps: &'a [AlignedFingerprint48],
+    rows: std::ops::Range<usize>,
+    threshold: u32,
+    words: &'a mut [u64],
+}
+
+impl SimdKernel for UpperTriangleRows<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) {
+        let words_per_row = self.fps.len().div_ceil(64);
+        for (row, words) in self
+            .rows
+            .zip(self.words.chunks_exact_mut(words_per_row))
+        {
+            words.fill(0);
+            let q = hamming_all_vs_all::load(level, &self.fps[row].bytes);
+            for (j, target) in self.fps.iter().enumerate().skip(row + 1) {
+                let t = hamming_all_vs_all::load(level, &target.bytes);
+                if hamming_all_vs_all::equal_count_loaded(level, &q, &t) >= self.threshold {
+                    words[j / 64] |= 1u64 << (j % 64);
+                }
+            }
+        }
+    }
+}
+
 /// Streaming form of upstream `stage1_self`: load the target seed group once
-/// and visit only its strict upper triangle. This is a distinct stage-1
-/// kernel, not a filter applied to a full query/target cross product.
+/// and visit only its strict upper triangle, row-major. This is a distinct
+/// stage-1 kernel, not a filter applied to a full query/target cross product.
 #[inline]
-pub(crate) fn visit_hamming_self_group_for<const KERNEL: u8, F>(
+pub(crate) fn visit_hamming_self_group<F>(
     target_locs: &[(u32, u32)],
     target_seqs: &[&[Letter]],
     hamming_filter_id: u32,
@@ -688,22 +428,39 @@ pub(crate) fn visit_hamming_self_group_for<const KERNEL: u8, F>(
 ) where
     F: FnMut((u32, u32), (u32, u32), usize),
 {
+    // Rows are compared in blocks so the pass bits stay small for large
+    // groups.
+    const ROW_BLOCK: usize = 64;
     let mut scratch =
         STREAMING_FINGERPRINT_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     scratch.target.clear();
     scratch.target.extend(target_locs.iter().map(|&(id, pos)| {
         AlignedFingerprint48::new(load_sequence_set_fingerprint(target_seqs, id, pos))
     }));
-    for i in 0..scratch.target.len() {
-        for j in i + 1..scratch.target.len() {
-            if fingerprint_equal_count_for::<KERNEL>(
-                &scratch.target[i].bytes,
-                &scratch.target[j].bytes,
-            ) >= hamming_filter_id
-            {
-                visit(target_locs[i], target_locs[j], j);
+    let n = scratch.target.len();
+    let words_per_row = n.div_ceil(64);
+    let mut row_begin = 0;
+    while row_begin + 1 < n {
+        let rows = row_begin..(row_begin + ROW_BLOCK).min(n);
+        scratch.pass_words.clear();
+        scratch.pass_words.resize(rows.len() * words_per_row, 0);
+        level::dispatch(UpperTriangleRows {
+            fps: &scratch.target,
+            rows: rows.clone(),
+            threshold: hamming_filter_id,
+            words: &mut scratch.pass_words,
+        });
+        for (i, words) in rows.clone().zip(scratch.pass_words.chunks_exact(words_per_row)) {
+            for (w, &word) in words.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let j = w * 64 + bits.trailing_zeros() as usize;
+                    visit(target_locs[i], target_locs[j], j);
+                    bits &= bits - 1;
+                }
             }
         }
+        row_begin = rows.end;
     }
     STREAMING_FINGERPRINT_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
 }
@@ -852,6 +609,38 @@ mod tests {
     }
 
     #[test]
+    fn self_group_visits_the_upper_triangle_row_major() {
+        // 150 locations: several 64-row blocks and 64-target words, with a
+        // mix of passing and failing pairs.
+        let records: Vec<Vec<Letter>> = (0..5)
+            .map(|r| (0..120).map(|i| ((i * (r + 1) / 3 + r) % 20) as Letter).collect())
+            .collect();
+        let slices: Vec<&[Letter]> = records.iter().map(Vec::as_slice).collect();
+        let locs: Vec<(u32, u32)> = (0..150)
+            .map(|k| ((k % 5) as u32, (k * 7 % 120) as u32))
+            .collect();
+        for threshold in [0, 20, 30, FP_LEN as u32] {
+            let mut expected = Vec::new();
+            for i in 0..locs.len() {
+                for j in i + 1..locs.len() {
+                    let (q, t) = (locs[i], locs[j]);
+                    let count = fingerprint_equal_count(
+                        &load_sequence_set_fingerprint(&slices, q.0, q.1),
+                        &load_sequence_set_fingerprint(&slices, t.0, t.1),
+                    );
+                    if count >= threshold {
+                        expected.push((q, t, j));
+                    }
+                }
+            }
+            let mut actual = Vec::new();
+            visit_hamming_self_group(&locs, &slices, threshold, |q, t, j| actual.push((q, t, j)));
+            assert_eq!(actual, expected, "threshold {threshold}");
+            assert!(threshold != 20 || (!actual.is_empty() && actual.len() < 150 * 149 / 2));
+        }
+    }
+
+    #[test]
     fn identical_window_full_match() {
         let q: Vec<Letter> = (0..64).map(|i| (i % 20) as Letter).collect();
         let r = q.clone();
@@ -941,7 +730,7 @@ mod tests {
             .map(|&(id, pos)| set.position(id as usize, pos as usize) as u32)
             .collect::<Vec<_>>();
         let mut expected = Vec::new();
-        visit_hamming_group_for::<FP_SCALAR, _>(
+        visit_hamming_group(
             &locals,
             &locals,
             &slices,
@@ -950,7 +739,7 @@ mod tests {
             |query, target, index| expected.push((query, target, index)),
         );
         let mut actual = Vec::new();
-        visit_hamming_group_absolute_for::<FP_SCALAR, _>(
+        visit_hamming_group_absolute(
             &absolute,
             &absolute,
             &set,

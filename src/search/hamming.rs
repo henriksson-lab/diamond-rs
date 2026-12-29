@@ -1,8 +1,10 @@
 use crate::basic::packed_loc::PackedLoc;
 use crate::basic::value::{letter_mask, Letter, DELIMITER_LETTER, LETTER_MASK};
 use crate::data::sequence_set::SequenceSet;
+use crate::search::hamming_all_vs_all;
 use crate::search::kmer_ranking::{KmerRanking, PackedLocId};
 use crate::util::math::bit_length;
+use crate::util::simd::level::{self, SimdKernel, SimdLevel};
 
 pub mod stage1_2;
 pub use stage1_2::{
@@ -158,7 +160,12 @@ impl FingerPrint {
     #[inline(always)]
     pub fn load(q: &[Letter], center: usize, dst: &mut [Letter; 48]) {
         if center >= 16 && center + 32 <= q.len() {
-            fingerprint_load_masked(&q[center - 16..center + 32], dst);
+            // A fixed-size masked copy: the compiler vectorizes it at the
+            // baseline SIMD level of every target.
+            let src: &[Letter; 48] = q[center - 16..center + 32].try_into().unwrap();
+            for i in 0..48 {
+                dst[i] = src[i] & LETTER_MASK;
+            }
             return;
         }
         // Boundary windows are still common in left-most verification. Fill
@@ -186,57 +193,15 @@ impl FingerPrint {
 
     #[inline(always)]
     pub fn match_count(&self, rhs: &FingerPrint) -> u32 {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if crate::util::simd::avx2() {
-                // SAFETY: AVX2 was detected and both arrays contain 48 bytes.
-                return unsafe { fingerprint_match_count_avx2(&self.r, &rhs.r) };
-            }
-            if crate::util::simd::sse2() {
-                // SAFETY: SSE2 was detected and both arrays contain 48 bytes.
-                return unsafe { fingerprint_match_count_sse2(&self.r, &rhs.r) };
-            }
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        if crate::util::simd::neon() {
-            // SAFETY: NEON was detected and both arrays contain the three
-            // complete vectors loaded by the kernel.
-            return unsafe { fingerprint_match_count_neon(&self.r, &rhs.r) };
-        }
-        self.r
-            .iter()
-            .zip(&rhs.r)
-            .map(|(a, b)| u32::from(a == b))
-            .sum()
+        hamming_all_vs_all::equal_count(&self.r, &rhs.r)
     }
 }
 
-/// Compare two fingerprint windows without round-tripping the common interior
-/// case through stack arrays. C++ keeps the loaded vectors in `FingerPrint`;
-/// this produces the same AVX2 operations directly from the sequence slices.
+/// Compare two fingerprint windows centred at the same offset of `a` and
+/// `b`, without copying interior windows into fingerprint arrays.
 #[inline]
 pub fn match_centers(a: &[Letter], b: &[Letter], center: usize) -> u32 {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if crate::util::simd::avx2() {
-            if center >= 16 && center + 32 <= a.len() && center + 32 <= b.len() {
-                // SAFETY: the bounds above cover all 48 bytes and AVX2 was
-                // detected at runtime.
-                return unsafe { match_centers_avx2(a, b, center) };
-            }
-            if a.len() == b.len() {
-                let begin = center.saturating_sub(16);
-                let end = center.saturating_add(32).min(a.len());
-                let valid = end.saturating_sub(begin);
-                // Missing positions have the delimiter in both padded
-                // fingerprints and therefore compare equal.
-                return (48 - valid) as u32
-                    + unsafe { match_slices_avx2(&a[begin..end], &b[begin..end]) };
-            }
-        }
-    }
-    FingerPrint::from_seq_center(a, center).match_count(&FingerPrint::from_seq_center(b, center))
+    match_positions(a, center, b, center)
 }
 
 /// Compare fingerprints centered at independent offsets in the original
@@ -244,205 +209,204 @@ pub fn match_centers(a: &[Letter], b: &[Letter], center: usize) -> u32 {
 /// smaller stage-2 window into temporary arrays before every verification.
 #[inline]
 pub fn match_positions(a: &[Letter], a_center: usize, b: &[Letter], b_center: usize) -> u32 {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if crate::util::simd::avx2()
-        && a_center >= 16
-        && b_center >= 16
-        && a_center + 32 <= a.len()
-        && b_center + 32 <= b.len()
-    {
-        // SAFETY: the bounds cover both 48-byte windows and AVX2 was detected.
-        return unsafe { match_positions_avx2(a, a_center, b, b_center) };
+    if a_center >= 16 && b_center >= 16 && a_center + 32 <= a.len() && b_center + 32 <= b.len() {
+        return level::dispatch(MaskedEqualCount {
+            a: &a[a_center - 16..],
+            b: &b[b_center - 16..],
+        });
     }
     FingerPrint::from_seq_center(a, a_center)
         .match_count(&FingerPrint::from_seq_center(b, b_center))
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn match_slices_avx2(a: &[Letter], b: &[Letter]) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    debug_assert_eq!(a.len(), b.len());
-    let mask256 = _mm256_set1_epi8(LETTER_MASK);
-    let mut offset = 0usize;
-    let mut count = 0u32;
-    while offset + 32 <= a.len() {
-        let av = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
-        let bv = _mm256_loadu_si256(b.as_ptr().add(offset).cast());
-        let difference = _mm256_and_si256(_mm256_xor_si256(av, bv), mask256);
-        count += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(difference, _mm256_setzero_si256()))
-            as u32)
-            .count_ones();
-        offset += 32;
-    }
-    if offset + 16 <= a.len() {
-        let av = _mm_loadu_si128(a.as_ptr().add(offset).cast());
-        let bv = _mm_loadu_si128(b.as_ptr().add(offset).cast());
-        let difference = _mm_and_si128(_mm_xor_si128(av, bv), _mm256_castsi256_si128(mask256));
-        count += (_mm_movemask_epi8(_mm_cmpeq_epi8(difference, _mm_setzero_si128())) as u32)
-            .count_ones();
-        offset += 16;
-    }
-    for index in offset..a.len() {
-        count += u32::from(
-            (*a.get_unchecked(index) & LETTER_MASK) == (*b.get_unchecked(index) & LETTER_MASK),
-        );
-    }
-    count
+/// Equal letters (`LETTER_MASK` applied) of the 48-byte windows starting at
+/// `a` and `b`.
+struct MaskedEqualCount<'a> {
+    a: &'a [Letter],
+    b: &'a [Letter],
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn match_centers_avx2(a: &[Letter], b: &[Letter], center: usize) -> u32 {
-    match_positions_avx2(a, center, b, center)
+impl SimdKernel for MaskedEqualCount<'_> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) -> u32 {
+        let mask = level.splat_i8(LETTER_MASK);
+        let a = hamming_all_vs_all::load(level, self.a).map(|v| level.and_i8(v, mask));
+        let b = hamming_all_vs_all::load(level, self.b).map(|v| level.and_i8(v, mask));
+        hamming_all_vs_all::equal_count_loaded(level, &a, &b)
+    }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn match_positions_avx2(
-    a: &[Letter],
-    a_center: usize,
-    b: &[Letter],
-    b_center: usize,
-) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let ap = a.as_ptr().add(a_center - 16);
-    let bp = b.as_ptr().add(b_center - 16);
-    let mask256 = _mm256_set1_epi8(LETTER_MASK);
-    let a0 = _mm256_and_si256(_mm256_loadu_si256(ap.cast()), mask256);
-    let b0 = _mm256_and_si256(_mm256_loadu_si256(bp.cast()), mask256);
-    let mask128 = _mm_set1_epi8(LETTER_MASK);
-    let a1 = _mm_and_si128(_mm_loadu_si128(ap.add(32).cast()), mask128);
-    let b1 = _mm_and_si128(_mm_loadu_si128(bp.add(32).cast()), mask128);
-    (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, b0)) as u32).count_ones()
-        + (_mm_movemask_epi8(_mm_cmpeq_epi8(a1, b1)) as u32).count_ones()
+/// The all-vs-all loops below, each run inside one level dispatch. Upstream's
+/// four-query unroll (`kernel.h:all_vs_all`) keeps four query fingerprints
+/// loaded while each target is loaded once.
+enum AllVsAll<'a> {
+    Tile {
+        a: &'a [[Letter; 48]],
+        b: &'a [[Letter; 48]],
+    },
+    SelfTile {
+        a: &'a [[Letter; 48]],
+    },
+    MutualCov {
+        query_lengths: &'a [usize],
+        target_lengths: &'a [usize],
+        a: &'a [[Letter; 48]],
+        b: &'a [[Letter; 48]],
+        min_length_ratio: f64,
+    },
+    SelfMutualCov {
+        lengths: &'a [usize],
+        a: &'a [[Letter; 48]],
+        min_length_ratio: f64,
+    },
 }
 
-#[inline]
-fn fingerprint_load_masked(src: &[Letter], dst: &mut [Letter; 48]) {
-    debug_assert!(src.len() >= 48);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if crate::util::simd::avx2() {
-            // SAFETY: AVX2 was detected and both slices contain 48 bytes.
-            unsafe { fingerprint_load_masked_avx2(src, dst) };
-            return;
+struct AllVsAllKernel<'a> {
+    kind: AllVsAll<'a>,
+    out: &'a mut HitField,
+    hamming_filter_id: u32,
+}
+
+impl SimdKernel for AllVsAllKernel<'_> {
+    /// Pairs considered (`SelfMutualCov` only; zero otherwise).
+    type Output = u64;
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) -> u64 {
+        use hamming_all_vs_all::{equal_count_loaded, load};
+        let AllVsAllKernel {
+            kind,
+            out,
+            hamming_filter_id,
+        } = self;
+        let pass = |a: &hamming_all_vs_all::Loaded<L>, b: &hamming_all_vs_all::Loaded<L>| {
+            equal_count_loaded(level, a, b) >= hamming_filter_id
+        };
+        match kind {
+            AllVsAll::Tile { a, b } => {
+                let na = a.len() as u32;
+                let nb = b.len() as u32;
+                let na2 = na & !3;
+                let mut i = 0u32;
+                while i < na2 {
+                    let e1 = load(level, &a[i as usize]);
+                    let e2 = load(level, &a[i as usize + 1]);
+                    let e3 = load(level, &a[i as usize + 2]);
+                    let e4 = load(level, &a[i as usize + 3]);
+                    for j in 0..nb {
+                        let fb = load(level, &b[j as usize]);
+                        out.set(i, j, pass(&e1, &fb));
+                        out.set(i + 1, j, pass(&e2, &fb));
+                        out.set(i + 2, j, pass(&e3, &fb));
+                        out.set(i + 3, j, pass(&e4, &fb));
+                    }
+                    i += 4;
+                }
+                while i < na {
+                    let e = load(level, &a[i as usize]);
+                    for j in 0..nb {
+                        out.set(i, j, pass(&e, &load(level, &b[j as usize])));
+                    }
+                    i += 1;
+                }
+                0
+            }
+            AllVsAll::SelfTile { a } => {
+                let na = a.len() as u32;
+                let na2 = na & !3;
+                let mut i = 0u32;
+                while i < na2 {
+                    let e1 = load(level, &a[i as usize]);
+                    let e2 = load(level, &a[i as usize + 1]);
+                    let e3 = load(level, &a[i as usize + 2]);
+                    let e4 = load(level, &a[i as usize + 3]);
+                    out.set(i, i + 1, pass(&e1, &e2));
+                    out.set(i, i + 2, pass(&e1, &e3));
+                    out.set(i, i + 3, pass(&e1, &e4));
+                    out.set(i + 1, i + 2, pass(&e2, &e3));
+                    out.set(i + 1, i + 3, pass(&e2, &e4));
+                    out.set(i + 2, i + 3, pass(&e3, &e4));
+                    for j in i + 4..na {
+                        let fa = load(level, &a[j as usize]);
+                        out.set(i, j, pass(&e1, &fa));
+                        out.set(i + 1, j, pass(&e2, &fa));
+                        out.set(i + 2, j, pass(&e3, &fa));
+                        out.set(i + 3, j, pass(&e4, &fa));
+                    }
+                    i += 4;
+                }
+                while i < na {
+                    let e = load(level, &a[i as usize]);
+                    for j in i + 1..na {
+                        out.set(i, j, pass(&e, &load(level, &a[j as usize])));
+                    }
+                    i += 1;
+                }
+                0
+            }
+            AllVsAll::MutualCov {
+                query_lengths,
+                target_lengths,
+                a,
+                b,
+                min_length_ratio,
+            } => {
+                let na = a.len() as u32;
+                let nb = b.len() as u32;
+                let mut j0 = 0u32;
+                let mut j1 = 0u32;
+                for i in 0..na {
+                    let e = load(level, &a[i as usize]);
+                    let qlen = query_lengths[i as usize] as f64;
+                    while j0 < nb {
+                        let tlen = target_lengths[j0 as usize] as f64;
+                        let lr = qlen / tlen;
+                        if lr >= min_length_ratio {
+                            break;
+                        }
+                        j0 += 1;
+                    }
+                    j1 = j1.max(j0);
+                    for j in j0..j1 {
+                        out.set(i, j, pass(&e, &load(level, &b[j as usize])));
+                    }
+                    while j1 < nb {
+                        let tlen = target_lengths[j1 as usize] as f64;
+                        let lr = tlen / qlen;
+                        if lr < min_length_ratio {
+                            break;
+                        }
+                        out.set(i, j1, pass(&e, &load(level, &b[j1 as usize])));
+                        j1 += 1;
+                    }
+                }
+                0
+            }
+            AllVsAll::SelfMutualCov {
+                lengths,
+                a,
+                min_length_ratio,
+            } => {
+                let na = a.len() as u32;
+                let mut seed_hits = 0u64;
+                for i in 0..na {
+                    let e = load(level, &a[i as usize]);
+                    let qlen = lengths[i as usize] as f64;
+                    for j in i + 1..na {
+                        let tlen = lengths[j as usize] as f64;
+                        if tlen / qlen < min_length_ratio {
+                            break;
+                        }
+                        seed_hits += 1;
+                        out.set(i, j, pass(&e, &load(level, &a[j as usize])));
+                    }
+                }
+                seed_hits
+            }
         }
-        if crate::util::simd::sse2() {
-            // SAFETY: SSE2 was detected and both slices contain 48 bytes.
-            unsafe { fingerprint_load_masked_sse2(src, dst) };
-            return;
-        }
     }
-    #[cfg(target_arch = "aarch64")]
-    if crate::util::simd::neon() {
-        // SAFETY: NEON was detected and both slices contain the three
-        // complete vectors loaded and stored below.
-        unsafe { fingerprint_load_masked_neon(src, dst) };
-        return;
-    }
-    for (out, &letter) in dst.iter_mut().zip(src) {
-        *out = letter_mask(letter) & LETTER_MASK;
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn fingerprint_load_masked_avx2(src: &[Letter], dst: &mut [Letter; 48]) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let mask256 = _mm256_set1_epi8(LETTER_MASK);
-    let first = _mm256_and_si256(_mm256_loadu_si256(src.as_ptr().cast()), mask256);
-    _mm256_storeu_si256(dst.as_mut_ptr().cast(), first);
-    let mask128 = _mm_set1_epi8(LETTER_MASK);
-    let last = _mm_and_si128(_mm_loadu_si128(src.as_ptr().add(32).cast()), mask128);
-    _mm_storeu_si128(dst.as_mut_ptr().add(32).cast(), last);
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse2")]
-unsafe fn fingerprint_load_masked_sse2(src: &[Letter], dst: &mut [Letter; 48]) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let mask = _mm_set1_epi8(LETTER_MASK);
-    for offset in [0, 16, 32] {
-        let block = _mm_and_si128(_mm_loadu_si128(src.as_ptr().add(offset).cast()), mask);
-        _mm_storeu_si128(dst.as_mut_ptr().add(offset).cast(), block);
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn fingerprint_load_masked_neon(src: &[Letter], dst: &mut [Letter; 48]) {
-    use std::arch::aarch64::*;
-
-    let mask = vdupq_n_s8(LETTER_MASK);
-    for offset in [0, 16, 32] {
-        let block = vandq_s8(vld1q_s8(src.as_ptr().add(offset)), mask);
-        vst1q_s8(dst.as_mut_ptr().add(offset), block);
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn fingerprint_match_count_avx2(a: &[Letter; 48], b: &[Letter; 48]) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let a0 = _mm256_loadu_si256(a.as_ptr().cast());
-    let b0 = _mm256_loadu_si256(b.as_ptr().cast());
-    let a1 = _mm_loadu_si128(a.as_ptr().add(32).cast());
-    let b1 = _mm_loadu_si128(b.as_ptr().add(32).cast());
-    (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a0, b0)) as u32).count_ones()
-        + (_mm_movemask_epi8(_mm_cmpeq_epi8(a1, b1)) as u32).count_ones()
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "sse2")]
-unsafe fn fingerprint_match_count_sse2(a: &[Letter; 48], b: &[Letter; 48]) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    let mut count = 0;
-    for offset in [0, 16, 32] {
-        let av = _mm_loadu_si128(a.as_ptr().add(offset).cast());
-        let bv = _mm_loadu_si128(b.as_ptr().add(offset).cast());
-        count += (_mm_movemask_epi8(_mm_cmpeq_epi8(av, bv)) as u32).count_ones();
-    }
-    count
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn fingerprint_match_count_neon(a: &[Letter; 48], b: &[Letter; 48]) -> u32 {
-    use std::arch::aarch64::*;
-
-    let ones = vdupq_n_u8(1);
-    let mut count = 0;
-    for offset in [0, 16, 32] {
-        let av = vld1q_s8(a.as_ptr().add(offset));
-        let bv = vld1q_s8(b.as_ptr().add(offset));
-        count += u32::from(vaddvq_u8(vandq_u8(vceqq_s8(av, bv), ones)));
-    }
-    count
 }
 
 pub fn all_vs_all(
@@ -451,72 +415,19 @@ pub fn all_vs_all(
     out: &mut HitField,
     hamming_filter_id: u32,
 ) {
-    let na = a.len() as u32;
-    let nb = b.len() as u32;
-    let na2 = na & !3;
-    let mut i = 0u32;
-    while i < na2 {
-        let e1 = FingerPrint::from_array(&a[i as usize]);
-        let e2 = FingerPrint::from_array(&a[i as usize + 1]);
-        let e3 = FingerPrint::from_array(&a[i as usize + 2]);
-        let e4 = FingerPrint::from_array(&a[i as usize + 3]);
-        for j in 0..nb {
-            let fb = FingerPrint::from_array(&b[j as usize]);
-            out.set(i, j, e1.match_count(&fb) >= hamming_filter_id);
-            out.set(i + 1, j, e2.match_count(&fb) >= hamming_filter_id);
-            out.set(i + 2, j, e3.match_count(&fb) >= hamming_filter_id);
-            out.set(i + 3, j, e4.match_count(&fb) >= hamming_filter_id);
-        }
-        i += 4;
-    }
-    while i < na {
-        let e = FingerPrint::from_array(&a[i as usize]);
-        for j in 0..nb {
-            out.set(
-                i,
-                j,
-                e.match_count(&FingerPrint::from_array(&b[j as usize])) >= hamming_filter_id,
-            );
-        }
-        i += 1;
-    }
+    level::dispatch(AllVsAllKernel {
+        kind: AllVsAll::Tile { a, b },
+        out,
+        hamming_filter_id,
+    });
 }
 
 pub fn all_vs_all_self(a: &[[Letter; 48]], out: &mut HitField, hamming_filter_id: u32) {
-    let na = a.len() as u32;
-    let na2 = na & !3;
-    let mut i = 0u32;
-    while i < na2 {
-        let e1 = FingerPrint::from_array(&a[i as usize]);
-        let e2 = FingerPrint::from_array(&a[i as usize + 1]);
-        let e3 = FingerPrint::from_array(&a[i as usize + 2]);
-        let e4 = FingerPrint::from_array(&a[i as usize + 3]);
-        out.set(i, i + 1, e1.match_count(&e2) >= hamming_filter_id);
-        out.set(i, i + 2, e1.match_count(&e3) >= hamming_filter_id);
-        out.set(i, i + 3, e1.match_count(&e4) >= hamming_filter_id);
-        out.set(i + 1, i + 2, e2.match_count(&e3) >= hamming_filter_id);
-        out.set(i + 1, i + 3, e2.match_count(&e4) >= hamming_filter_id);
-        out.set(i + 2, i + 3, e3.match_count(&e4) >= hamming_filter_id);
-        for j in i + 4..na {
-            let fa = FingerPrint::from_array(&a[j as usize]);
-            out.set(i, j, e1.match_count(&fa) >= hamming_filter_id);
-            out.set(i + 1, j, e2.match_count(&fa) >= hamming_filter_id);
-            out.set(i + 2, j, e3.match_count(&fa) >= hamming_filter_id);
-            out.set(i + 3, j, e4.match_count(&fa) >= hamming_filter_id);
-        }
-        i += 4;
-    }
-    while i < na {
-        let e = FingerPrint::from_array(&a[i as usize]);
-        for j in i + 1..na {
-            out.set(
-                i,
-                j,
-                e.match_count(&FingerPrint::from_array(&a[j as usize])) >= hamming_filter_id,
-            );
-        }
-        i += 1;
-    }
+    level::dispatch(AllVsAllKernel {
+        kind: AllVsAll::SelfTile { a },
+        out,
+        hamming_filter_id,
+    });
 }
 
 pub fn all_vs_all_mutual_cov(
@@ -528,43 +439,17 @@ pub fn all_vs_all_mutual_cov(
     hamming_filter_id: u32,
     min_length_ratio: f64,
 ) {
-    let na = a.len() as u32;
-    let nb = b.len() as u32;
-    let mut j0 = 0u32;
-    let mut j1 = 0u32;
-    for i in 0..na {
-        let e = FingerPrint::from_array(&a[i as usize]);
-        let qlen = query_lengths[i as usize] as f64;
-        while j0 < nb {
-            let tlen = target_lengths[j0 as usize] as f64;
-            let lr = qlen / tlen;
-            if lr >= min_length_ratio {
-                break;
-            }
-            j0 += 1;
-        }
-        j1 = j1.max(j0);
-        for j in j0..j1 {
-            out.set(
-                i,
-                j,
-                e.match_count(&FingerPrint::from_array(&b[j as usize])) >= hamming_filter_id,
-            );
-        }
-        while j1 < nb {
-            let tlen = target_lengths[j1 as usize] as f64;
-            let lr = tlen / qlen;
-            if lr < min_length_ratio {
-                break;
-            }
-            out.set(
-                i,
-                j1,
-                e.match_count(&FingerPrint::from_array(&b[j1 as usize])) >= hamming_filter_id,
-            );
-            j1 += 1;
-        }
-    }
+    level::dispatch(AllVsAllKernel {
+        kind: AllVsAll::MutualCov {
+            query_lengths,
+            target_lengths,
+            a,
+            b,
+            min_length_ratio,
+        },
+        out,
+        hamming_filter_id,
+    });
 }
 
 pub fn all_vs_all_self_mutual_cov(
@@ -574,25 +459,15 @@ pub fn all_vs_all_self_mutual_cov(
     hamming_filter_id: u32,
     min_length_ratio: f64,
 ) -> u64 {
-    let na = a.len() as u32;
-    let mut seed_hits = 0u64;
-    for i in 0..na {
-        let e = FingerPrint::from_array(&a[i as usize]);
-        let qlen = lengths[i as usize] as f64;
-        for j in i + 1..na {
-            let tlen = lengths[j as usize] as f64;
-            if tlen / qlen < min_length_ratio {
-                break;
-            }
-            seed_hits += 1;
-            out.set(
-                i,
-                j,
-                e.match_count(&FingerPrint::from_array(&a[j as usize])) >= hamming_filter_id,
-            );
-        }
-    }
-    seed_hits
+    level::dispatch(AllVsAllKernel {
+        kind: AllVsAll::SelfMutualCov {
+            lengths,
+            a,
+            min_length_ratio,
+        },
+        out,
+        hamming_filter_id,
+    })
 }
 
 pub fn load_fps<L: SeedLoc>(seed_locs: &[L], seqs: &SequenceSet, out: &mut Container) {
@@ -1051,12 +926,12 @@ where
 mod tests {
     use super::*;
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn scalar_count(a: &[Letter; 48], b: &[Letter; 48]) -> u32 {
+        a.iter().zip(b).map(|(x, y)| u32::from(x == y)).sum()
+    }
+
     #[test]
-    fn partial_avx2_centers_match_padded_fingerprint_reference() {
-        if !crate::util::simd::avx2() {
-            return;
-        }
+    fn centers_and_positions_match_padded_fingerprint_reference() {
         for len in 1..=96usize {
             let a: Vec<Letter> = (0..len)
                 .map(|i| ((i * 17 + len * 3) & 0x9f) as u8 as i8)
@@ -1065,15 +940,23 @@ mod tests {
                 .map(|i| ((i * 11 + len * 5) & 0x9f) as u8 as i8)
                 .collect();
             for center in 0..len {
-                let expected = FingerPrint::from_seq_center(&a, center)
-                    .match_count(&FingerPrint::from_seq_center(&b, center));
+                let expected = scalar_count(
+                    &FingerPrint::from_seq_center(&a, center).r,
+                    &FingerPrint::from_seq_center(&b, center).r,
+                );
                 assert_eq!(match_centers(&a, &b, center), expected);
+                let b_center = (center * 7 + 3) % len;
+                let expected = scalar_count(
+                    &FingerPrint::from_seq_center(&a, center).r,
+                    &FingerPrint::from_seq_center(&b, b_center).r,
+                );
+                assert_eq!(match_positions(&a, center, &b, b_center), expected);
             }
         }
     }
 
     #[test]
-    fn fingerprint_simd_match_count_matches_scalar_for_all_byte_patterns() {
+    fn fingerprint_match_count_and_load_match_scalar_for_all_byte_patterns() {
         for shift in 0..64u8 {
             let a = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(shift) as i8);
             let mut b = std::array::from_fn(|i| {
@@ -1087,20 +970,168 @@ mod tests {
                 FingerPrint::from_array(&a).match_count(&FingerPrint::from_array(&b)),
                 expected
             );
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            unsafe {
-                if crate::util::simd::sse2() {
-                    assert_eq!(fingerprint_match_count_sse2(&a, &b), expected);
-                    let mut loaded = [0; 48];
-                    fingerprint_load_masked_sse2(&a, &mut loaded);
-                    assert_eq!(loaded, a.map(|letter| letter_mask(letter) & LETTER_MASK));
+            let mut padded = vec![DELIMITER_LETTER; 8];
+            padded.extend_from_slice(&a);
+            padded.extend_from_slice(&[5; 8]);
+            let mut loaded = [0; 48];
+            FingerPrint::load(&padded, 24, &mut loaded);
+            assert_eq!(loaded, a.map(|letter| letter_mask(letter) & LETTER_MASK));
+        }
+    }
+
+    /// Scalar reference of the `AllVsAllKernel` loops: every considered pair
+    /// is set, in any order (a pair is considered at most once).
+    fn scalar_all_vs_all(kind: &AllVsAll<'_>, threshold: u32) -> (Vec<(u32, u32, bool)>, u64) {
+        let mut pairs = Vec::new();
+        let mut push = |a: &[[Letter; 48]], b: &[[Letter; 48]], i: usize, j: usize| {
+            pairs.push((i as u32, j as u32, scalar_count(&a[i], &b[j]) >= threshold));
+        };
+        let mut considered = 0;
+        match *kind {
+            AllVsAll::Tile { a, b } => {
+                for i in 0..a.len() {
+                    for j in 0..b.len() {
+                        push(a, b, i, j);
+                    }
                 }
-                if crate::util::simd::avx2() {
-                    assert_eq!(fingerprint_match_count_avx2(&a, &b), expected);
-                    let mut loaded = [0; 48];
-                    fingerprint_load_masked_avx2(&a, &mut loaded);
-                    assert_eq!(loaded, a.map(|letter| letter_mask(letter) & LETTER_MASK));
+            }
+            AllVsAll::SelfTile { a } => {
+                for i in 0..a.len() {
+                    for j in i + 1..a.len() {
+                        push(a, a, i, j);
+                    }
                 }
+            }
+            AllVsAll::MutualCov {
+                query_lengths,
+                target_lengths,
+                a,
+                b,
+                min_length_ratio,
+            } => {
+                // Same window walk as the kernel, written per query.
+                let (mut j0, mut j1) = (0, 0);
+                for i in 0..a.len() {
+                    let qlen = query_lengths[i] as f64;
+                    while j0 < b.len() && qlen / (target_lengths[j0] as f64) < min_length_ratio {
+                        j0 += 1;
+                    }
+                    j1 = j1.max(j0);
+                    for j in j0..j1 {
+                        push(a, b, i, j);
+                    }
+                    while j1 < b.len() && target_lengths[j1] as f64 / qlen >= min_length_ratio {
+                        push(a, b, i, j1);
+                        j1 += 1;
+                    }
+                }
+            }
+            AllVsAll::SelfMutualCov {
+                lengths,
+                a,
+                min_length_ratio,
+            } => {
+                for i in 0..a.len() {
+                    for j in i + 1..a.len() {
+                        if (lengths[j] as f64 / lengths[i] as f64) < min_length_ratio {
+                            break;
+                        }
+                        considered += 1;
+                        push(a, a, i, j);
+                    }
+                }
+            }
+        }
+        (pairs, considered)
+    }
+
+    fn check_all_vs_all_level<L: SimdLevel>(level: L) {
+        let mut state = 0x48_5eed_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        // Few distinct letters so that every count 0..=48 occurs, plus soft
+        // mask bits, which the masked comparison ignores.
+        let mut fingerprint = || -> [Letter; 48] {
+            std::array::from_fn(|_| {
+                let r = next();
+                ((r % 3) as i8) | if r & 64 != 0 { i8::MIN } else { 0 }
+            })
+        };
+        let a: Vec<[Letter; 48]> = (0..11).map(|_| fingerprint()).collect();
+        let b: Vec<[Letter; 48]> = (0..9).map(|_| fingerprint()).collect();
+        for (x, y) in a.iter().zip(&b) {
+            let mut window_a = vec![3; 8];
+            window_a.extend_from_slice(x);
+            let mut window_b = y.to_vec();
+            window_b.extend_from_slice(&[4; 5]);
+            let expected = scalar_count(&x.map(letter_mask), &y.map(letter_mask));
+            let actual = level.vectorize(MaskedEqualCount {
+                a: &window_a[8..],
+                b: &window_b,
+            });
+            assert_eq!(actual, expected);
+        }
+        let mut lengths_a: Vec<usize> = (0..a.len()).map(|_| 50 + next() as usize % 200).collect();
+        let mut lengths_b: Vec<usize> = (0..b.len()).map(|_| 50 + next() as usize % 200).collect();
+        lengths_a.sort_unstable_by(|x, y| y.cmp(x));
+        lengths_b.sort_unstable_by(|x, y| y.cmp(x));
+        for threshold in [0, 14, 16, 18, 48] {
+            let kinds = [
+                AllVsAll::Tile { a: &a, b: &b },
+                AllVsAll::Tile { a: &a[..3], b: &b },
+                AllVsAll::SelfTile { a: &a },
+                AllVsAll::SelfTile { a: &a[..6] },
+                AllVsAll::MutualCov {
+                    query_lengths: &lengths_a,
+                    target_lengths: &lengths_b,
+                    a: &a,
+                    b: &b,
+                    min_length_ratio: 0.7,
+                },
+                AllVsAll::SelfMutualCov {
+                    lengths: &lengths_a,
+                    a: &a,
+                    min_length_ratio: 0.6,
+                },
+            ];
+            for kind in kinds {
+                let (pairs, considered) = scalar_all_vs_all(&kind, threshold);
+                let mut expected = HitField::new();
+                expected.init(11, 11);
+                for &(i, j, pass) in &pairs {
+                    expected.set(i, j, pass);
+                }
+                let mut actual = HitField::new();
+                actual.init(11, 11);
+                let seed_hits = level.vectorize(AllVsAllKernel {
+                    kind,
+                    out: &mut actual,
+                    hamming_filter_id: threshold,
+                });
+                assert_eq!(actual, expected, "threshold {threshold}");
+                assert_eq!(seed_hits, considered);
+                assert!(threshold != 0 || pairs.iter().all(|p| p.2));
+            }
+        }
+    }
+
+    #[test]
+    fn every_level_matches_scalar() {
+        check_all_vs_all_level(crate::util::simd::level::Portable::<16>);
+        check_all_vs_all_level(crate::util::simd::level::Portable::<32>);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(neon) = level::Neon::detect() {
+            check_all_vs_all_level(neon);
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if let Some(sse41) = level::Sse41::detect() {
+                check_all_vs_all_level(sse41);
+            }
+            if let Some(avx2) = level::Avx2::detect() {
+                check_all_vs_all_level(avx2);
             }
         }
     }

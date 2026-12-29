@@ -4926,3 +4926,159 @@ the `ORDER_CHANNELS` decision (one full-matrix order for every level).
   `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
   and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
   with no warnings in the changed file.
+
+### SIMD migration round 3
+
+Family: byte-compare search kernels. Inventory (`#[target_feature]` under
+`src/search/`): `hamming.rs` 9 (AVX2/SSE2/NEON fingerprint count and masked
+load, AVX2 centre/position/slice compares), `sse_dist.rs` 8 (SSSE3/NEON
+`reduce_seq`, `match_block_reduced`, NEON movemask, SSSE3 padded reduced
+match, SSE2/NEON seed mask), `hamming_filter.rs` 3 (AVX2/SSE2/NEON pair
+count) and `hamming_all_vs_all.rs` 1 (AVX2 tile); 21 in all, plus two
+AVX-512BW inline-assembly kernels (no `#[target_feature]`). The per-pair
+kernels were selected through `const KERNEL: u8` (`FP_SCALAR/SSE2/AVX2/
+AVX512BW/NEON`) threaded through `parallel.rs`; the HitField stage-1 path
+(`hamming::all_vs_all*`, the main blastp path) ran a feature test per pair.
+
+- **`level.rs` ops added:** `eq_i8` (all ones or zero), `sub_i8`
+  (wrapping), `sum_u8` (horizontal sum of the lanes as unsigned bytes:
+  `psadbw` on x86, `uaddlv` on NEON) and `negative_lanes_i8` (movemask;
+  NEON sums sign bits weighted 1..128 per half).
+- **Fingerprints** (`hamming_all_vs_all.rs`): `load` puts the 48 bytes in
+  `ceil(48 / I8_LANES)` vectors (three at 16 lanes; at 32 lanes bytes 0..32
+  and an overlapping 16..48), `equal_count_loaded` counts equal lanes by
+  subtracting the `eq_i8` masks (the overlap lanes masked off) and one
+  `sum_u8`, which needs no `popcnt` (the old SSE2/AVX2 kernels' `count_ones`
+  compiled without it). Kernels running whole loops inside one dispatch:
+  `PassMasks` (upstream's four-query tile, now at every level; NEON and SSE
+  used the per-pair path), `hamming::AllVsAllKernel` (the tile, self,
+  mutual-cover and self-mutual-cover HitField loops, one dispatch per tile
+  instead of a feature test per pair), `UpperTriangleRows` (the streaming
+  self group, now computed in 64-row blocks of pass bits and then visited in
+  the same row-major order), `MaskedEqualCount` (`match_positions` /
+  `match_centers` interior windows, previously AVX2 only). Per-call
+  `equal_count` remains for `FingerPrint::match_count` and the materialized
+  filter. `FingerPrint::load` is a fixed-size masked copy that the compiler
+  vectorizes at the baseline (a slice-iterator version was not vectorized
+  and made `--ultra-sensitive` 7% slower before this was found).
+- **`sse_dist.rs`:** `ReducedMatch` and `SeedMask` compute the whole mask
+  (up to 64 positions) in one dispatch at the native width; a partial last
+  block is read as an overlapping full vector ending at the readable span
+  (`len`, or the 16-padded span of the `_padded` variants), lane by lane when
+  the span is shorter than one vector. Lane rule `map8[q & 31] ==
+  map8b[s & 31]` (upstream's SIMD builds); upstream's generic-build rule
+  (`is_amino_acid` + `reduce`) is equal for every byte pair (test below), so
+  the old partial-block scalar path is gone. `reduce_seq` and
+  `match_block_reduced` keep their signatures (scalar / through
+  `reduced_match`; no caller outside tests).
+- **AVX-512BW stays an explicit path,** `hamming_all_vs_all::
+  equal_count_avx512bw` (safe, returns `None` without AVX-512BW, inline
+  assembly inside). It does not fit the level trait: a 64-lane level would
+  implement every op of `SimdLevel` for one masked 48-byte compare, raise
+  `MAX_I8_LANES` for every family, and `dispatch` would choose it for all
+  kernels. Upstream's default build has no AVX-512 code and its stage-1
+  dispatcher runs `ARCH_AVX2` there, so production stage 1 uses the AVX2
+  level on AVX-512 CPUs (unchanged). Its only user is the materialized
+  `retain_hamming_filter_sequence_set` (library API, not reached by the CLI),
+  as before. The AVX-512 tile kernel (`all_vs_all_pass_masks_avx512bw`) was
+  reachable only from tests and through `FP_AVX512BW`, which no caller
+  dispatched, and is removed with the `FP_*` constants and the `const KERNEL` parameter.
+- Counts (`git show HEAD:...` vs now; non-test = lines before the last
+  `#[cfg(test)]`):
+
+  | file | lines (non-test) before -> after | `unsafe` before -> after | `#[target_feature]` before -> after |
+  |---|---|---|---|
+  | `search/hamming.rs` | 1571 (1049) -> 1602 (924) | 19 -> 0 | 9 -> 0 |
+  | `search/hamming_all_vs_all.rs` | 403 (304) -> 423 (232) | 8 -> 1 (the AVX-512 asm) | 1 -> 0 |
+  | `search/hamming_filter.rs` | 1082 (832) -> 871 (589) | 15 -> 0 | 3 -> 0 |
+  | `search/sse_dist.rs` | 574 (396) -> 426 (231) | 23 -> 0 | 8 -> 0 |
+  | `search/parallel.rs` | 2483 (2188) -> 2421 (2126) | 0 -> 0 | 0 -> 0 |
+  | `util/simd/level.rs` | 1510 (1145) -> 1642 (1257) | 104 -> 116 | 4 -> 4 |
+
+  Kernel files: non-test 2581 -> 1976 lines, `unsafe` 65 -> 1,
+  `#[target_feature]` 21 -> 0, `std::arch` intrinsics none left (only the
+  `asm!`). `src/search/` has no `#[target_feature]` left.
+- Micro-benchmarks (`work/simd3/mb_*`, public API; tile: `all_vs_all` 64 x 64,
+  200k calls; small: 1-3 x 1-5 tiles, 30M; self: `all_vs_all_self` 40, 400k;
+  lm: `reduced_match_padded` + `reduced_match` + `seed_mask_padded` +
+  `match_positions`, 20M; load: `FingerPrint::load`, 100M; user+sys seconds,
+  min of 7 alternating runs, 5 under Rosetta; load 3-5):
+
+  | kernel | arm64 NEON base -> new | Rosetta SSE4.1 base -> new |
+  |---|---|---|
+  | tile | 0.68 -> 0.49 (-28%) | 5.22 -> 0.90 (-83%) |
+  | small | 0.62 -> 0.32 (-48%) | 2.59 -> 0.52 (-80%) |
+  | self | 0.35 -> 0.19 (-46%) | 2.00 -> 0.37 (-82%) |
+  | lm | 0.42 -> 0.28 (-33%) | 0.67 -> 0.53 (-21%) |
+  | load | 0.13 -> 0.12 | 0.28 -> 0.16 |
+
+- CLI (`-p 1`, user+sys min / median; arm64 7 alternating runs, Rosetta 5;
+  `work/simd3/d/qdb.faa`: 800 mutated (10-55%) and partly truncated copies
+  of `x86-parity/d/db.faa` proteins vs `db.dmnd`; `cl.faa` = 800 db proteins
+  plus those copies; upstream = 2.1.24 arm64, from a 9-round run with the
+  same base build; load 3-5, the round-2 Rosetta runs still active):
+
+  | case | arm64 base | arm64 new | upstream | Rosetta base -> new |
+  |---|---|---|---|---|
+  | blastp `--fast` | 0.15 / 0.15 | 0.15 / 0.15 | 0.18 / 0.19 | 0.24 -> 0.24 / 0.24 -> 0.24 |
+  | blastp default | 0.22 / 0.22 | 0.22 / 0.22 | 0.28 / 0.29 | 0.33 -> 0.33 / 0.34 -> 0.33 |
+  | blastp `--sensitive` | 0.92 / 0.92 | 0.92 / 0.92 | 1.31 / 1.33 | 1.24 -> 1.22 / 1.25 -> 1.26 |
+  | blastp `--ultra-sensitive` | 2.26 / 2.29 | 2.26 / 2.29 | 2.70 / 2.76 | 3.09 -> 3.02 / 3.13 -> 3.07 |
+  | blastp `--iterate` | 1.11 / 1.12 | 1.12 / 1.12 | 1.76 / 1.77 | 1.73 -> 1.72 / 1.73 -> 1.73 |
+  | blastp self (`clu.faa`) | 0.43 / 0.43 | 0.43 / 0.43 | 0.54 / 0.55 | 0.64 -> 0.63 / 0.64 -> 0.63 |
+  | cluster | 0.93 / 0.94 | 0.89 / 0.90 | 0.73 / 0.74 | 1.19 -> 1.14 / 1.19 -> 1.16 |
+  | linclust | 0.06 / 0.06 | 0.06 / 0.06 | 0.08 / 0.09 | 0.09 -> 0.09 / 0.09 -> 0.09 |
+  | deepclust | 2.30 / 2.31 | 2.23 / 2.26 | 1.74 / 1.78 | 2.94 -> 2.86 / 3.00 -> 2.89 |
+  | cluster `--cluster-steps sensitive` (`clu.faa`) | 0.92 / 0.92 | 0.91 / 0.92 | 0.81 / 0.83 | 1.27 -> 1.25 / 1.28 -> 1.25 |
+
+  The byte compares are a small share of a search, so blastp is flat; the
+  clustering workflows (streaming self groups) are 2-4% faster.
+- Output: a 136-case CLI set (`work/simd3/cases.py`: blastp at all seven
+  sensitivities on `qdb.faa` and `q.faa`, `--iterate` (default, `faster
+  fast --very-sensitive`, ultra), `--linsearch`, `--lin-stage1`,
+  `--sketch-size`, `--motif-masking 0/1`, `--masking 0`, `--tile-size
+  64/16`, `--ext full`, `--max-hsps 0`, BLOSUM45, `--approx-id`, query and
+  subject cover, `-k 1`, `--top`; blastp self search of `clu.faa` at three
+  sensitivities; blastx incl. `-F 15`; long `e1` proteins; cluster (default,
+  sensitive, ultra, four-step, approx-id/member-cover, `--mutual-cover`,
+  `--kmer-ranking`), linclust (incl. `--approx-id 90`, member cover, mutual
+  cover, kmer ranking), deepclust (incl. member and mutual cover) on
+  `clu.faa` and `cl.faa`; all at `-p 1` and `-p 2`) is byte-identical
+  (outputs, stdout, return codes) between the pre-round build and this round
+  at NEON and `DIAMOND_SIMD=generic`, and under Rosetta at SSE4.1 and
+  generic; NEON = SSE4.1 = generic.
+- Tests: `hamming_all_vs_all::tests::every_level_matches_scalar` (every
+  equal count 0..=48 with the differing bytes at every position incl. the
+  AVX2 overlap, random pairs, tiles 0..=17 x {0..64} at six thresholds) and
+  `dispatched_entry_points_match_scalar` (incl. the AVX-512 path where
+  present), `hamming::tests::every_level_matches_scalar` (all four HitField
+  loops and the masked compare against a scalar reference),
+  `centers_and_positions_match_padded_fingerprint_reference` (every level,
+  replaces the AVX2-only test), `sse_dist::tests::every_level_matches_scalar`
+  (every letter code with and without the seed-mask bit, all lengths 0..=64,
+  four readable spans) and `simd_lane_rule_equals_generic_rule_for_every_byte_pair`
+  (default and a custom reduction), `hamming_filter::tests::self_group_visits_the_upper_triangle_row_major`
+  (150 locations, several row blocks and words); all run at `Portable<16>`,
+  `Portable<32>` and every detected level. `level::tests` cover the new ops.
+  They replace the per-ISA x86/NEON kernel tests.
+- **Not verified locally (AVX2 CI only):** the AVX2 implementations of the
+  four new ops and the kernels at 32 lanes on real AVX2 (`Portable<32>` runs
+  the 32-lane layout, including the overlapping second fingerprint vector
+  and the overlapping last mask block, here); the AVX-512BW path (no
+  AVX-512 here or under Rosetta; unchanged assembly). AVX2 timing is
+  unmeasured: the AVX2 pair count trades two `movemask` + software popcount
+  for `vpand` + two `vpsubb` + `vpsadbw` and a fold; the left-most masks
+  now use 32-byte blocks.
+- Left as is: `util/data_structures.rs` (`contains_fingerprint` SSE2/NEON,
+  `bit_vector_one_count_neon`) and the AVX2 multiversioned stage-2 loops in
+  `commands/blastp.rs` are outside `src/search/` and not byte-compare
+  kernels of this family. The round-2 Rosetta SSE4.1 3-frame gap (+3.5-9.4%
+  micro, CLI flat) had no cheap fix in `level.rs`: the per-call kernels of
+  this round run faster through the same out-of-line `Sse41` trampoline, so
+  it stays as documented in round 2.
+- Verification: `cargo test --release -j 4 --no-fail-fast` 2199 passed, 0
+  failed, same with `DIAMOND_SIMD=generic`; Rosetta `cargo test --release
+  --target x86_64-apple-darwin --lib -j 2` 2057 passed (also with
+  `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
+  and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
+  with no warnings in the changed files.
