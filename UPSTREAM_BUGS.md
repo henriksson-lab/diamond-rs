@@ -506,6 +506,12 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 - Upstream location: `src/dp/score_profile.cpp:59-69`. `score += cbs[i]` (scalar) and `scores += Sv(cbs + i)` wrap on overflow, whereas the AVX2 path saturates.
 - Suggested fix: use saturating addition everywhere.
 
+### Composition-based score corrections skip ambiguous letters only on AVX2 CPUs
+- Affects: `--comp-based-stats` 1-4 (any mode that passes a CBS vector to the long score profile, e.g. the gapped filter) with X, B, Z, J, `*` or other ambiguous letters in the subject. Severity: output depends on the CPU's SIMD tier
+- Upstream location: `src/dp/score_profile.cpp:52-69`. The `ARCH_ID == 2` (AVX2) specialization of `make_profile` adds the correction only to rows `l < TRUE_AA`; the scalar loop used by the SSE4.1, NEON and generic builds adds it to every row. The same binary therefore builds different profiles, and can report different scores and hits, on an AVX2 CPU and on an older or non-x86 one. Upstream AVX2 is not runnable on this host, so the difference is shown from the source only.
+- The port applies the correction to every row on every CPU, including AVX2 (owner decision, AUDIT_DECISIONS.md "CBS for ambiguous letters on every CPU"; like `ORDER_CHANNELS`, which fixes the full-matrix order for every level). Output on non-AVX2 hosts is unchanged; on AVX2 hosts it now equals them and no longer equals upstream's AVX2 build where an ambiguous row's profile score matters.
+- Suggested fix: apply CBS to the same rows in every build.
+
 ### Truncated zstd input is accepted as complete
 - Affects: `.zst` FASTA input. Severity: wrong output
 - Upstream location: `src/util/io/zstd_stream.cpp:105` sets `eos_ = true` at end of input even mid-frame. The truncation check at `:127` is commented out (`//throw runtime_error("truncated zstd stream (need more input)")`).

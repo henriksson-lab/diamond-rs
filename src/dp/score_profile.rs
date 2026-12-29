@@ -3,11 +3,10 @@
 //! Rust counterpart of `diamond/src/dp/score_profile.{h,cpp}`. Standard
 //! matrix profiles are built by one kernel for every SIMD level.
 
-use crate::basic::value::{letter_mask, Letter, AMINO_ACID_COUNT, TRUE_AA};
+use crate::basic::value::{letter_mask, Letter, AMINO_ACID_COUNT};
 use crate::stats::cbs::TargetMatrix;
 use crate::stats::score_matrix::ScoreMatrix;
 use crate::util::simd::level::{self, SimdKernel, SimdLevel};
-use crate::util::simd::Arch;
 
 pub const DEFAULT_PADDING: usize = 128;
 
@@ -84,32 +83,20 @@ impl<Score: Copy + Default> LongScoreProfile<Score> {
 /// Rust counterpart of C++'s templated score-matrix `make_profile` overload.
 ///
 /// C++ has an AVX2-only specialization inside this function: its byte-vector
-/// `operator+=` saturates and skips CBS for ambiguous-letter rows. All other
-/// dispatched architectures use the scalar loop, whose `int8_t +=` narrows by
-/// wrapping on DIAMOND's supported compilers and applies CBS to every row.
-/// Here CBS saturates on every path (UPSTREAM_BUGS.md), and whether the
-/// ambiguous rows skip it follows the upstream build tier of the host
-/// (`arch()`), not the SIMD level computing the profile: every level builds
-/// the same profile for the same choice.
+/// `operator+=` saturates and skips CBS for ambiguous-letter rows
+/// (`l >= TRUE_AA`). All other dispatched architectures use the scalar loop,
+/// whose `int8_t +=` narrows by wrapping on DIAMOND's supported compilers and
+/// applies CBS to every row. Here CBS saturates (UPSTREAM_BUGS.md) and
+/// applies to every row on every CPU, the non-AVX2 rule (owner decision; the
+/// upstream profile depends on the CPU's SIMD tier, UPSTREAM_BUGS.md).
 fn make_profile<Score: ProfileScore>(
     seq: &[Letter],
     cbs: Option<&[i8]>,
     padding: usize,
     matrix: &ScoreMatrix,
 ) -> LongScoreProfile<Score> {
-    // Standard C++ builds leave WITH_AVX512 disabled, so an AVX-512-capable
-    // host is reported as AVX2 and takes this specialization. Rust's global
-    // detector reports the hardware capability independently of build flags,
-    // hence both Rust variants map to the C++ AVX2 path here.
-    let skip_ambiguous_cbs = matches!(crate::util::simd::arch(), Arch::Avx2 | Arch::Avx512);
     let mut profile = initialized_profile(seq.len(), padding);
-    level::dispatch(ProfileRows::new(
-        seq,
-        cbs,
-        matrix,
-        skip_ambiguous_cbs,
-        &mut profile,
-    ));
+    level::dispatch(ProfileRows::new(seq, cbs, matrix, &mut profile));
     profile
 }
 
@@ -147,12 +134,11 @@ impl ProfileScore for i16 {
 
 /// Fills the unpadded part of every profile row:
 /// `row[letter][i] = matrix8[letter][seq[i] & LETTER_MASK]`, plus `cbs[i]`
-/// (saturating) unless `skip_ambiguous_cbs` and `letter >= TRUE_AA`.
+/// (saturating) in every row.
 struct ProfileRows<'a, Score: Copy + Default> {
     seq: &'a [Letter],
     cbs: Option<&'a [i8]>,
     matrix8: &'a [i8],
-    skip_ambiguous_cbs: bool,
     profile: &'a mut LongScoreProfile<Score>,
 }
 
@@ -161,7 +147,6 @@ impl<'a, Score: Copy + Default> ProfileRows<'a, Score> {
         seq: &'a [Letter],
         cbs: Option<&'a [i8]>,
         matrix: &'a ScoreMatrix,
-        skip_ambiguous_cbs: bool,
         profile: &'a mut LongScoreProfile<Score>,
     ) -> Self {
         if let Some(cbs) = cbs {
@@ -174,7 +159,6 @@ impl<'a, Score: Copy + Default> ProfileRows<'a, Score> {
             seq,
             cbs,
             matrix8: matrix.matrix8(),
-            skip_ambiguous_cbs,
             profile,
         }
     }
@@ -193,10 +177,7 @@ impl<Score: ProfileScore> SimdKernel for ProfileRows<'_, Score> {
         for (letter, row) in self.profile.data.iter_mut().enumerate() {
             // `lookup32_i8` masks the index to five bits, i.e. `letter_mask`.
             let table: &[i8; 32] = self.matrix8[letter << 5..][..32].try_into().unwrap();
-            let cbs = self
-                .cbs
-                .filter(|_| !self.skip_ambiguous_cbs || letter < TRUE_AA as usize)
-                .map(|cbs| cbs[..len].split_at(body));
+            let cbs = self.cbs.map(|cbs| cbs[..len].split_at(body));
             let (row, row_tail) = row[padding..padding + len].split_at_mut(body);
             let rows = row.chunks_exact_mut(lanes).zip(seq.chunks_exact(lanes));
             match cbs {
@@ -295,7 +276,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::basic::value::SEED_MASK;
+    use crate::basic::value::{SEED_MASK, TRUE_AA};
 
     #[test]
     fn test_long_score_profile_length_and_get() {
@@ -331,36 +312,67 @@ mod tests {
     }
 
     #[test]
-    fn test_cbs_byte_arithmetic_matches_both_cpp_dispatch_paths() {
+    fn test_cbs_byte_arithmetic_saturates_in_every_row() {
         let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
         let seq = vec![SEED_MASK]; // masked A; C++ Sequence/ScoreVector strips the bit
         let cbs = vec![127];
+        let p8 = make_profile8(&seq, Some(&cbs), 0, &sm);
+        let p16 = make_profile16(&seq, Some(&cbs), 0, &sm);
+        for letter in 0..AMINO_ACID_COUNT {
+            // Ambiguous rows (`letter >= TRUE_AA`) too, on every CPU: upstream's
+            // AVX2 build skips them, its other builds do not.
+            let expected = sm.matrix8()[letter << 5].saturating_add(cbs[0]);
+            assert_eq!(p8.get(letter as Letter, 0)[0], expected, "row {letter}");
+            // C++ performs byte arithmetic before `store_expanded` converts
+            // the AVX2 result to int16_t.
+            assert_eq!(p16.get(letter as Letter, 0)[0], expected as i16, "row {letter}");
+        }
+    }
 
-        for avx2 in [false, true] {
-            let p8 = make_profile_for_dispatch::<i8>(&seq, Some(&cbs), 0, &sm, avx2);
-            let p16 = make_profile_for_dispatch::<i16>(&seq, Some(&cbs), 0, &sm, avx2);
-            for letter in 0..AMINO_ACID_COUNT {
-                let base = sm.matrix8()[letter << 5];
-                let expected = if avx2 && letter >= TRUE_AA as usize {
-                    base
-                } else {
-                    base.saturating_add(cbs[0])
-                };
-                assert_eq!(p8.get(letter as Letter, 0)[0], expected, "row {letter}");
-                // C++ performs byte arithmetic before `store_expanded` converts
-                // the AVX2 result to int16_t.
-                assert_eq!(
-                    p16.get(letter as Letter, 0)[0],
-                    expected as i16,
-                    "row {letter}"
-                );
+    /// CBS on, ambiguous letters in the sequence and ambiguous rows: every
+    /// level builds the same profile, and the ambiguous rows carry the
+    /// correction.
+    fn check_ambiguous_cbs<L: SimdLevel>(level: L) {
+        let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        // X, B, Z, J, `*` and ordinary letters, 70 positions (a partial last
+        // vector at every width).
+        let letters = [23, 20, 21, 22, 24, 0, 5, 19, 25, 23];
+        let seq: Vec<Letter> = (0..70).map(|i| letters[i % letters.len()]).collect();
+        let cbs: Vec<i8> = (0..70).map(|i| (i as i8 % 7) - 3).collect();
+        let expected = make_profile_reference::<i16>(&seq, Some(&cbs), 0, &sm);
+        let actual = profile_at::<i16, L>(level, &seq, Some(&cbs), 0, &sm);
+        assert_eq!(actual, expected);
+        assert_eq!(profile_at::<i8, L>(level, &seq, Some(&cbs), 0, &sm), make_profile_reference(&seq, Some(&cbs), 0, &sm));
+        let plain = make_profile_reference::<i16>(&seq, None, 0, &sm);
+        for letter in TRUE_AA as usize..AMINO_ACID_COUNT {
+            let differs = (0..seq.len()).filter(|&i| actual.get(letter as Letter, i)[0] != plain.get(letter as Letter, i)[0]);
+            assert!(differs.count() > 0, "row {letter} without CBS");
+        }
+    }
+
+    #[test]
+    fn ambiguous_rows_get_cbs_at_every_level() {
+        check_ambiguous_cbs(level::Portable::<16>);
+        check_ambiguous_cbs(level::Portable::<32>);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(neon) = level::Neon::detect() {
+            check_ambiguous_cbs(neon);
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if let Some(sse41) = level::Sse41::detect() {
+                check_ambiguous_cbs(sse41);
+            }
+            if let Some(avx2) = level::Avx2::detect() {
+                check_ambiguous_cbs(avx2);
             }
         }
-
-        let runtime = make_profile16(&seq, Some(&cbs), 0, &sm);
-        let uses_avx2 = matches!(crate::util::simd::arch(), Arch::Avx2 | Arch::Avx512);
-        let forced = make_profile_for_dispatch::<i16>(&seq, Some(&cbs), 0, &sm, uses_avx2);
-        assert_eq!(runtime, forced);
+        // The dispatched level as well.
+        let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let seq: Vec<Letter> = (0..70).map(|i| [23, 20, 21, 24, 3][i % 5]).collect();
+        let cbs: Vec<i8> = (0..70).map(|i| (i as i8 % 5) - 2).collect();
+        assert_eq!(make_profile16(&seq, Some(&cbs), 0, &sm), make_profile_reference(&seq, Some(&cbs), 0, &sm));
+        assert_eq!(make_profile8(&seq, Some(&cbs), 0, &sm), make_profile_reference(&seq, Some(&cbs), 0, &sm));
     }
 
     #[test]
@@ -396,17 +408,16 @@ mod tests {
         );
     }
 
-    /// Profile built by `level` with an explicit ambiguous-row CBS choice.
+    /// Profile built by `level`.
     fn profile_at<Score: ProfileScore, L: SimdLevel>(
         level: L,
         seq: &[Letter],
         cbs: Option<&[i8]>,
         padding: usize,
         matrix: &ScoreMatrix,
-        skip_ambiguous_cbs: bool,
     ) -> LongScoreProfile<Score> {
         let mut profile = initialized_profile(seq.len(), padding);
-        level.vectorize(ProfileRows::new(seq, cbs, matrix, skip_ambiguous_cbs, &mut profile));
+        level.vectorize(ProfileRows::new(seq, cbs, matrix, &mut profile));
         profile
     }
 
@@ -422,16 +433,14 @@ mod tests {
                 seq.push((((state >> 32) % 32) as i8) | if state & 1 == 0 { 0 } else { SEED_MASK });
                 cbs.push((state >> 40) as i8);
             }
-            for skip in [false, true] {
-                for cbs in [None, Some(cbs.as_slice())] {
-                    let expected8 = make_profile_for_dispatch::<i8>(&seq, cbs, 3, &sm, skip);
-                    let expected16 = make_profile_for_dispatch::<i16>(&seq, cbs, 3, &sm, skip);
-                    let actual8 = profile_at::<i8, L>(level, &seq, cbs, 3, &sm, skip);
-                    let actual16 = profile_at::<i16, L>(level, &seq, cbs, 3, &sm, skip);
-                    let what = format!("length {len} skip {skip} cbs {}", cbs.is_some());
-                    assert_eq!(actual8, expected8, "i8 {what}");
-                    assert_eq!(actual16, expected16, "i16 {what}");
-                }
+            for cbs in [None, Some(cbs.as_slice())] {
+                let expected8 = make_profile_reference::<i8>(&seq, cbs, 3, &sm);
+                let expected16 = make_profile_reference::<i16>(&seq, cbs, 3, &sm);
+                let actual8 = profile_at::<i8, L>(level, &seq, cbs, 3, &sm);
+                let actual16 = profile_at::<i16, L>(level, &seq, cbs, 3, &sm);
+                let what = format!("length {len} cbs {}", cbs.is_some());
+                assert_eq!(actual8, expected8, "i8 {what}");
+                assert_eq!(actual16, expected16, "i16 {what}");
             }
         }
     }
@@ -455,14 +464,13 @@ mod tests {
         }
     }
 
-    /// Scalar reference: the C++ scalar loop (`avx2_specialization` false)
-    /// or the C++ AVX2 specialization, both with saturating CBS.
-    fn make_profile_for_dispatch<Score>(
+    /// Scalar reference: the C++ scalar loop (CBS in every row) with
+    /// saturating CBS.
+    fn make_profile_reference<Score>(
         seq: &[Letter],
         cbs: Option<&[i8]>,
         padding: usize,
         matrix: &ScoreMatrix,
-        avx2_specialization: bool,
     ) -> LongScoreProfile<Score>
     where
         Score: Copy + Default + From<i8>,
@@ -473,9 +481,7 @@ mod tests {
             for (i, &subject) in seq.iter().enumerate() {
                 let mut score = scores[letter_mask(subject) as usize];
                 if let Some(cbs) = cbs {
-                    if !avx2_specialization || letter < TRUE_AA as usize {
-                        score = score.saturating_add(cbs[i]);
-                    }
+                    score = score.saturating_add(cbs[i]);
                 }
                 profile.data[letter][i + profile.padding] = Score::from(score);
             }

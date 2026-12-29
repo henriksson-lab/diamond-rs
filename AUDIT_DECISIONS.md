@@ -4872,3 +4872,57 @@ lanes, NEON 8 lanes, three copies of one recurrence);
   functions over four files (`search/hamming.rs`, `hamming_filter.rs`,
   `hamming_all_vs_all.rs`, `sse_dist.rs`), per-pair kernels behind a
   const-generic dispatch plus AVX-512; left for its own round.
+
+### CBS for ambiguous letters on every CPU
+
+Owner decision: composition-based statistics corrections in the long score
+profile (`dp/score_profile.rs`, `make_profile8/16`) apply to every row on
+every CPU, the non-AVX2 rule, at all levels including AVX2; consistent with
+the `ORDER_CHANNELS` decision (one full-matrix order for every level).
+
+- Before: upstream's AVX2 specialization (`score_profile.cpp:52-69`, `if
+  (cbs && l < TRUE_AA)`) skips the rows of the ambiguous letters (B, J, Z,
+  X, `*`, `_`), its SSE4.1/NEON/generic builds do not, and the port
+  followed the host tier (`arch()` AVX2/AVX-512 -> skip; round 1 kept this
+  as `skip_ambiguous_cbs`). Now `ProfileRows` has no such flag and the
+  `Arch` dependency is gone; the arithmetic (saturating byte add, then
+  widening for `i16`) is unchanged.
+- Effect: non-AVX2 hosts unchanged (they already applied CBS to every row).
+  AVX2/AVX-512 hosts now build the same profile as every other host. The
+  only CBS caller besides the `benchmark` tool is the gapped filter
+  (`align/gapped_filter.rs`, per-query profiles with the query's CBS
+  vector), so an AVX2 host's output can change
+  only where a filter score through an ambiguous target letter crosses the
+  cutoff. Measured from the other side: an arm64 build with the old AVX2 rule
+  forced (`work/simd2/bin/diamond.avx2rule`, temporary) gave output identical
+  to the every-row rule on all 126 cases of the set below that use CBS data
+  or ambiguous letters and complete (CBS 0-4; 6% of the residues of query
+  and database replaced by X/B/Z/J/`*`), so the change is rare in
+  practice. Not verifiable locally: upstream AVX2 and the port on an
+  AVX2 host (Rosetta has no AVX2).
+- UPSTREAM_BUGS.md: new entry "Composition-based score corrections skip
+  ambiguous letters only on AVX2 CPUs".
+- Tests: `score_profile::tests::ambiguous_rows_get_cbs_at_every_level`
+  (sequence with X, B, Z, J, `*`, `_` and ordinary letters, CBS on, i8 and
+  i16, at `Portable<16>`, `Portable<32>`, every detected level and the
+  dispatched level, against the scalar reference; every ambiguous row
+  differs from the no-CBS profile),
+  `test_cbs_byte_arithmetic_saturates_in_every_row` (replaces
+  `test_cbs_byte_arithmetic_matches_both_cpp_dispatch_paths`), and
+  `every_level_matches_scalar_reference` with the single rule.
+- Output: a 228-case set (`work/simd2/cbs/cases.py`: blastp on the
+  ambiguous-letter data with `--comp-based-stats` 0-4 x default,
+  `--sensitive`, `--ultra-sensitive`, `--ext full`, `--swipe`, `--max-hsps
+  0`; blastx with CBS 1 incl. `-F 15`; cluster; `-p 1`/`-p 2`; plus the
+  162-case round 1 set incl. the long `e1`/`e2` proteins, which contain
+  ambiguous letters, with CBS 0-4 and custom matrices) is byte-identical to
+  the round 2 build at NEON, `DIAMOND_SIMD=generic` and Rosetta SSE4.1
+  (NEON = generic = SSE4.1). Rosetta generic runs the same `Portable`
+  profile kernel as arm64 generic; its CLI run (hours under emulation) was
+  not completed before the commit, its lib tests pass.
+- Verification: `cargo test --release -j 4 --no-fail-fast` 2194 passed, 0
+  failed, same with `DIAMOND_SIMD=generic`; Rosetta `cargo test --release
+  --target x86_64-apple-darwin --lib -j 2` 2053 passed (also with
+  `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
+  and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
+  with no warnings in the changed file.
