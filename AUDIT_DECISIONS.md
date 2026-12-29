@@ -4397,3 +4397,95 @@ Failures:
   `clustering_cleans_blank_and_space_led_titles`), plus
   `daa_stdout_refuses_append_mode_and_non_zero_offset` and help-text
   checks. Open.
+
+### Round 28 performance (very-sensitive)
+Goal: `long_q --very-sensitive` (round 27: 1.28 s vs upstream 1.07 s at
+`-p 1`), plus a check of ind `--very-sensitive`, `--ultra-sensitive` and
+short proteins. Profiled with `sample` (1 ms) on the release builds of
+the base d093656, upstream 2.1.24 and the work in progress.
+
+- **Finding.** On long_q `--very-sensitive` the port spent 762 samples in
+  the scalar banded statistics kernel `stat_full::stat_banded_sw` (360 for
+  the forward identities/length pass, 360 for the reversed mismatches/gap
+  openings pass) and 175 in the word endpoint kernel. Upstream runs the same
+  work as `BandedSwipe::swipe<ScoreVector<short>>` with `ForwardCell`/
+  `BackwardCell` (164 + 164 samples) and `swipe<int>` (59 + 55), plus 215
+  for the score-only passes. A per-target trace showed 72 targets (17-10 kaa
+  queries against equally long subjects, bands of ~330 diagonals, batches
+  of 3, word tier and 3 in the 32-bit tier), ~440 M cells at ~1.6 ns per
+  cell: the scalar recurrence is latency bound by the vertical gap chain.
+- **Fix: wavefront banded kernel (`banded_wave_impl`).** For bands of at
+  least 64 diagonals that fit in the query, `stat_banded_sw` (all three
+  cell kinds: none / forward / backward) runs one subject on the four i32
+  lanes of the existing `stat_full` lane type (NEON on AArch64, SSE2 on
+  x86, arrays elsewhere): the band diagonals are split into four blocks and
+  lane `b` computes block `b` of column `t - b` at step `t`. The vertical
+  gap and the running column maximum (value, row, statistics) pass from
+  block to block by a lane shift; the horizontal gap the last row of a block
+  needs (the first diagonal of the next block in the previous column) is
+  computed by the next lane in its first row of the same step and passed
+  down by a lane shift. Columns with every lane block inside the matrix and
+  the band run without masks (the last lane's 0-3 padding diagonals mask
+  only the last rows); edge columns mask the lanes so that masked cells
+  keep their stored values and pass on a fresh vertical gap, i.e. every
+  lane block holds exactly what the scalar band holds at that point. The
+  arithmetic is the scalar kernel's (i32, same tie rules), so score, end
+  cell and statistics are identical; the scalar kernel remains for narrow
+  bands and is the test reference.
+- The substitution scores come from a query profile per raw subject letter
+  (`i16`: score doubled plus the identity bit, so the identity needs no
+  second gather); it is built on demand and reused for the next target with
+  the same query, table and bias (compared by content, so it cannot be
+  stale); a target matrix gets its own. A score outside `±2^14` (not
+  produced by the built-in matrices, biases or scales) takes the scalar
+  kernel. Memory: ~2 bytes x query length per distinct subject letter, kept
+  in the per-thread `BandScratch` (max RSS +0-3 MB on the long-protein
+  cases).
+- Side effect: the 32-bit score-only fallback of banded local targets
+  (`banded_sw_cbs_score` -> `stat_banded_sw` without statistics) uses the
+  same kernel, which speeds up long-protein default runs (ind2, long_q).
+- Not changed: short-protein runs (q200, short_q) do not reach this kernel
+  (seeding dominates their profiles); the `-p 1` differences there are
+  within noise (6 alternating q200 `--ultra-sensitive` runs: 3.24-3.36 s
+  for both builds).
+- Test: `stat_full::band_tests::wavefront_banded_kernel_matches_scalar_banded_kernel`
+  (240 random cases x 3 cell kinds: bands inside the matrix and crossing
+  its edges, widths with and without padding diagonals, related and random
+  subjects, query bias, target matrices, byte and 32-bit tables, other gap
+  penalties, raw letters with high bits; against the scalar kernels and the
+  2-D reference). A mutation (dropping the block hand-off) makes it fail.
+  The `stat_full` tests also pass on x86_64 (Rosetta, SSE2, debug build).
+- Output is byte-identical to the d093656 build on `work/fix43/cases.txt`,
+  `cases2.txt`, `cases3.txt`, `cases5.txt` at `-p 1` and `cases_p2.txt`,
+  `cases3.txt`, `cases5.txt` at `-p 2` (round 27's lists plus long-protein
+  `--more/--very/--ultra-sensitive` with all fields, BLOSUM45/80, other gap
+  penalties, CBS 2-4, `--band`, ind `--ultra-sensitive`, short proteins);
+  only the SAM `@PG CL:` line differs (output path), the `-f 100` DAA files
+  are identical, and the `--max-swipe-dp` cases are rejected by both builds.
+- Measurements (user+sys CPU / max RSS, `-p 1` unless noted; before = the
+  d093656 build, upstream = the 2.1.24 C++ build, run together on a busy
+  machine (load 15-19), so absolute times are higher than round 27's; two
+  or three runs each, the lower shown; outputs identical in all three;
+  `work/fix43/results.txt`):
+
+  | case | before | after | upstream |
+  |---|---|---|---|
+  | long_q `--very-sensitive` | 1.28 s / 25 MB | 0.79 s / 25 MB | 1.07 s / 27 MB |
+  | long_q `--very-sensitive -p 2` | 1.71 s / 30 MB | 1.05 s / 31 MB | 2.32 s / 40 MB |
+  | long_q `--ultra-sensitive` | 2.35 s / 29 MB | 1.87 s / 29 MB | 2.44 s / 30 MB |
+  | long_q default | 0.72 s / 18 MB | 0.41 s / 23 MB | 0.69 s / 24 MB |
+  | ind `--very-sensitive` | 1.43 s / 20 MB | 0.81 s / 22 MB | 1.54 s / 20 MB |
+  | ind `--ultra-sensitive` | 2.12 s / 22 MB | 1.43 s / 23 MB | 2.58 s / 26 MB |
+  | ind2 default | 12.2 s / 20 MB | 6.4 s / 21 MB | 12.2 s / 17 MB |
+  | short_q `--very-sensitive` | 0.85 s / 63 MB | 0.83 s / 62 MB | 1.04 s / 57 MB |
+  | q200 `--very-sensitive` | 0.79 s / 49 MB | 0.81 s / 48 MB | 0.94 s / 50 MB |
+  | q200 `--ultra-sensitive` | 2.95 s / 52 MB | 3.27 s / 54 MB | 3.86 s / 58 MB |
+
+  (q200 `--ultra-sensitive`: see "Not changed" above; the first pair was
+  an outlier.)
+
+### Round 28 verification (performance)
+- `cargo test --release -j 2 --no-fail-fast`: 2186 passed, 0 failed (one
+  new test). `cargo build --all-targets --all-features -j 2` and `cargo
+  check --target x86_64-apple-darwin --all-targets -j 2` succeed with no new
+  warnings.

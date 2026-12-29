@@ -272,6 +272,17 @@ mod lane {
             pub fn shift_up(self, fill: Self) -> Self {
                 unsafe { I4(vextq_s32(fill.0, self.0, 3)) }
             }
+            /// `[self[1], self[2], self[3], fill[0]]`: every lane takes the
+            /// value of the lane above it.
+            #[inline(always)]
+            pub fn shift_down(self, fill: Self) -> Self {
+                unsafe { I4(vextq_s32(self.0, fill.0, 1)) }
+            }
+            /// Arithmetic shift right by one.
+            #[inline(always)]
+            pub fn sra1(self) -> Self {
+                unsafe { I4(vshrq_n_s32::<1>(self.0)) }
+            }
         }
     }
     /// SSE2 (baseline on x86_64): `max` and `>=` are built from `cmpgt`
@@ -345,6 +356,17 @@ mod lane {
             pub fn shift_up(self, fill: Self) -> Self {
                 unsafe { I4(_mm_or_si128(_mm_slli_si128(self.0, 4), _mm_srli_si128(fill.0, 12))) }
             }
+            /// `[self[1], self[2], self[3], fill[0]]`: every lane takes the
+            /// value of the lane above it.
+            #[inline(always)]
+            pub fn shift_down(self, fill: Self) -> Self {
+                unsafe { I4(_mm_or_si128(_mm_srli_si128(self.0, 4), _mm_slli_si128(fill.0, 12))) }
+            }
+            /// Arithmetic shift right by one.
+            #[inline(always)]
+            pub fn sra1(self) -> Self {
+                unsafe { I4(_mm_srai_epi32(self.0, 1)) }
+            }
         }
     }
     #[cfg(not(any(
@@ -402,6 +424,14 @@ mod lane {
             #[inline(always)]
             pub fn shift_up(self, fill: Self) -> Self {
                 I4([fill.0[3], self.0[0], self.0[1], self.0[2]])
+            }
+            #[inline(always)]
+            pub fn shift_down(self, fill: Self) -> Self {
+                I4([self.0[1], self.0[2], self.0[3], fill.0[0]])
+            }
+            #[inline(always)]
+            pub fn sra1(self) -> Self {
+                I4(std::array::from_fn(|l| self.0[l] >> 1))
             }
         }
     }
@@ -957,6 +987,9 @@ pub(crate) struct BandScratch {
     score_cells: Vec<(i32, i32)>,
     qidx: Vec<u8>,
     bias: Vec<i32>,
+    wave: Vec<WaveCell>,
+    profile: WaveProfile,
+    masked: Vec<V>,
 }
 
 /// Banded counterpart of [`stat_full_sw`]: upstream `BandedSwipe::swipe`
@@ -987,6 +1020,26 @@ pub(crate) fn stat_banded_sw(
     kind: StatKind,
     scratch: &mut BandScratch,
 ) -> StatResult {
+    let width = i64::from(d_end) - i64::from(d_begin);
+    if width >= BAND_WAVE_MIN_WIDTH && width <= query.len() as i64 && !subject.is_empty() {
+        let wave = match kind {
+            StatKind::None => banded_wave_impl::<0>(
+                query, subject, d_begin, d_end, table, gap_open, gap_extend, query_cbs,
+                target_matrix, scratch,
+            ),
+            StatKind::Forward => banded_wave_impl::<1>(
+                query, subject, d_begin, d_end, table, gap_open, gap_extend, query_cbs,
+                target_matrix, scratch,
+            ),
+            StatKind::Backward => banded_wave_impl::<2>(
+                query, subject, d_begin, d_end, table, gap_open, gap_extend, query_cbs,
+                target_matrix, scratch,
+            ),
+        };
+        if let Some(r) = wave {
+            return r;
+        }
+    }
     match kind {
         StatKind::None => banded_score_impl(
             query, subject, d_begin, d_end, table, gap_open, gap_extend, query_cbs,
@@ -1155,6 +1208,539 @@ fn banded_impl<const K: u8>(
         }
     }
     result
+}
+
+/// Narrowest band (diagonals) for which [`banded_wave_impl`] replaces the
+/// scalar banded recurrence: every lane block then has at least 16 rows.
+const BAND_WAVE_MIN_WIDTH: i64 = 64;
+
+/// Profile scores are stored doubled in `i16` with the identity bit below
+/// them; a table or bias outside this range takes the scalar recurrence.
+const BAND_WAVE_SCORE_LIMIT: i64 = 1 << 14;
+
+/// Query profile of [`banded_wave_impl`]: per raw subject letter, the score
+/// of each query row (with the query bias) doubled plus the identity bit
+/// (raw letters, as the scalar kernel compares them). Rows are built on
+/// demand and kept for the next target with the same query, table and bias
+/// (compared by content); a target matrix gets its own profile.
+#[derive(Default)]
+struct WaveProfile {
+    query: Vec<Letter>,
+    bias: Vec<i8>,
+    table: Vec<i32>,
+    reusable: bool,
+    /// Row index of each raw subject letter, `u16::MAX` if not built.
+    slot: Vec<u16>,
+    rows: Vec<i16>,
+}
+
+impl WaveProfile {
+    /// Keep the rows if they were built for these arguments, else start
+    /// over. `bias` is the query bias in use (empty if none).
+    fn prepare(
+        &mut self,
+        query: &[Letter],
+        table: &[i32; 32 * 32],
+        bias: &[i8],
+        target_matrix: Option<&TargetMatrix>,
+    ) {
+        let reusable = target_matrix.is_none();
+        if reusable
+            && self.reusable
+            && self.query == query
+            && self.bias == bias
+            && self.table[..] == table[..]
+        {
+            return;
+        }
+        self.reusable = reusable;
+        self.query.clear();
+        self.bias.clear();
+        self.table.clear();
+        if reusable {
+            self.query.extend_from_slice(query);
+            self.bias.extend_from_slice(bias);
+            self.table.extend_from_slice(table);
+        }
+        self.slot.clear();
+        self.slot.resize(256, u16::MAX);
+        self.rows.clear();
+    }
+
+    /// Offset of the row of raw subject letter `s` in `rows` (built if
+    /// needed); `None` if a score is outside `BAND_WAVE_SCORE_LIMIT`.
+    fn row(
+        &mut self,
+        s: Letter,
+        query: &[Letter],
+        table: &[i32; 32 * 32],
+        bias: &[i8],
+        target_matrix: Option<&TargetMatrix>,
+    ) -> Option<usize> {
+        let k = s as u8 as usize;
+        if self.slot[k] != u16::MAX {
+            return Some(usize::from(self.slot[k]) * query.len());
+        }
+        let sl = (s & LETTER_MASK) as usize;
+        let column: [i64; 32] = std::array::from_fn(|ql| match target_matrix {
+            Some(matrix) => i64::from(matrix.scores[sl * 32 + ql]),
+            None => i64::from(table[ql * 32 + sl]),
+        });
+        let start = self.rows.len();
+        self.rows.reserve(query.len());
+        for (i, &q) in query.iter().enumerate() {
+            let mut score = column[(q & LETTER_MASK) as usize];
+            if !bias.is_empty() {
+                score += i64::from(bias[i]);
+            }
+            if !(-BAND_WAVE_SCORE_LIMIT..BAND_WAVE_SCORE_LIMIT).contains(&score) {
+                self.rows.truncate(start);
+                return None;
+            }
+            self.rows.push(score as i16 * 2 + i16::from(q == s));
+        }
+        // At most 256 rows: one per raw letter value.
+        self.slot[k] = (start / query.len()) as u16;
+        Some(start)
+    }
+}
+
+/// One block row of [`banded_wave_impl`]: lane `b` holds band diagonal
+/// `b * m + r` (`m` rows per block), with the fields of [`BandCell`].
+#[derive(Clone, Copy)]
+struct WaveCell {
+    hv: V,
+    ha: V,
+    hb: V,
+    ev: V,
+    ea: V,
+    eb: V,
+}
+
+/// A [`WaveCell`] in registers (`K == 0` uses `hv` and `ev` only).
+#[derive(Clone, Copy)]
+struct Cell6 {
+    hv: I4,
+    ha: I4,
+    hb: I4,
+    ev: I4,
+    ea: I4,
+    eb: I4,
+}
+
+impl Cell6 {
+    #[inline(always)]
+    fn load<const K: u8>(c: &WaveCell, zero: I4) -> Self {
+        if K == 0 {
+            Cell6 {
+                hv: I4::load(&c.hv),
+                ha: zero,
+                hb: zero,
+                ev: I4::load(&c.ev),
+                ea: zero,
+                eb: zero,
+            }
+        } else {
+            Cell6 {
+                hv: I4::load(&c.hv),
+                ha: I4::load(&c.ha),
+                hb: I4::load(&c.hb),
+                ev: I4::load(&c.ev),
+                ea: I4::load(&c.ea),
+                eb: I4::load(&c.eb),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn store<const K: u8>(self, c: &mut WaveCell) {
+        self.hv.store(&mut c.hv);
+        self.ev.store(&mut c.ev);
+        if K != 0 {
+            self.ha.store(&mut c.ha);
+            self.hb.store(&mut c.hb);
+            self.ea.store(&mut c.ea);
+            self.eb.store(&mut c.eb);
+        }
+    }
+
+    #[inline(always)]
+    fn select<const K: u8>(mask: I4, a: Self, b: Self) -> Self {
+        Cell6 {
+            hv: I4::select(mask, a.hv, b.hv),
+            ev: I4::select(mask, a.ev, b.ev),
+            ha: if K == 0 { a.ha } else { I4::select(mask, a.ha, b.ha) },
+            hb: if K == 0 { a.hb } else { I4::select(mask, a.hb, b.hb) },
+            ea: if K == 0 { a.ea } else { I4::select(mask, a.ea, b.ea) },
+            eb: if K == 0 { a.eb } else { I4::select(mask, a.eb, b.eb) },
+        }
+    }
+
+    /// Lane `b` takes lane `b + 1`'s cell; the last lane takes `fill`.
+    #[inline(always)]
+    fn shift_down(self, fill: Self) -> Self {
+        Cell6 {
+            hv: self.hv.shift_down(fill.hv),
+            ha: self.ha.shift_down(fill.ha),
+            hb: self.hb.shift_down(fill.hb),
+            ev: self.ev.shift_down(fill.ev),
+            ea: self.ea.shift_down(fill.ea),
+            eb: self.eb.shift_down(fill.eb),
+        }
+    }
+}
+
+/// The per-column state a lane hands to the next lane (the next block of
+/// the same column): the vertical gap cell with its statistics and the
+/// column maximum so far (value, query row, statistics).
+#[derive(Clone, Copy)]
+struct WaveCarry {
+    vv: I4,
+    va: I4,
+    vb: I4,
+    best: I4,
+    row: I4,
+    a: I4,
+    b: I4,
+}
+
+#[derive(Clone, Copy)]
+struct WaveConsts {
+    zero: I4,
+    one: I4,
+    neg_inf: I4,
+    go: I4,
+    ge: I4,
+}
+
+/// One cell row of [`banded_wave_impl`]: the cell of [`banded_impl`] (or
+/// `banded_score_impl` for `K == 0`) in every lane. `p` is the profile
+/// entry (score doubled, identity bit), `row` the query row of each lane's
+/// cell. With `MASKED`, lanes outside `mask` keep their stored cell, do not
+/// count towards the column maximum and pass on a fresh vertical gap cell
+/// (cells outside the band or the matrix, which the scalar kernel never
+/// visits). Returns the stored cell.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn wave_row<const K: u8, const MASKED: bool>(
+    st: &mut WaveCarry,
+    diag: Cell6,
+    left: Cell6,
+    p: I4,
+    row: I4,
+    mask: I4,
+    c: WaveConsts,
+    cell: &mut WaveCell,
+) -> Cell6 {
+    let WaveConsts { zero, one, neg_inf, go, ge } = c;
+    let mut cv = diag.hv.add(p.sra1());
+    let (mut ca, mut cb) = (diag.ha, diag.hb);
+    let (mut hv, mut ha, mut hb) = (left.ev, left.ea, left.eb);
+    if K == 1 {
+        ca = ca.add(p.and(one));
+        cb = cb.add(one);
+        hb = hb.add(one);
+        st.vb = st.vb.add(one);
+    } else if K == 2 {
+        ca = ca.add(one.sub(p.and(one)));
+    }
+    let t1 = hv.ge(cv);
+    cv = cv.max(hv);
+    if K != 0 {
+        ca = I4::select(t1, ha, ca);
+        cb = I4::select(t1, hb, cb);
+    }
+    let t2 = st.vv.ge(cv);
+    cv = cv.max(st.vv).max(zero);
+    if K != 0 {
+        ca = I4::select(t2, st.va, ca);
+        cb = I4::select(t2, st.vb, cb);
+    }
+    // VectorRowCounter: the last row with the column maximum.
+    let counted = if MASKED { cv.and(mask) } else { cv };
+    let up = counted.ge(st.best);
+    st.best = st.best.max(counted);
+    st.row = I4::select(up, row, st.row);
+    if K != 0 {
+        st.a = I4::select(up, ca, st.a);
+        st.b = I4::select(up, cb, st.b);
+    }
+    st.vv = st.vv.sub(ge);
+    hv = hv.sub(ge);
+    let ov = cv.sub(go);
+    let ob = if K == 2 { cb.add(one) } else { cb };
+    let t3 = ov.ge(hv);
+    hv = hv.max(ov);
+    if K != 0 {
+        ha = I4::select(t3, ca, ha);
+        hb = I4::select(t3, ob, hb);
+    }
+    let t4 = ov.ge(st.vv);
+    st.vv = st.vv.max(ov);
+    if K != 0 {
+        st.va = I4::select(t4, ca, st.va);
+        st.vb = I4::select(t4, ob, st.vb);
+        let z = cv.eq(zero);
+        ca = I4::select(z, zero, ca);
+        cb = I4::select(z, zero, cb);
+    }
+    let mut new = Cell6 {
+        hv: cv,
+        ha: ca,
+        hb: cb,
+        ev: hv,
+        ea: ha,
+        eb: hb,
+    };
+    if MASKED {
+        new = Cell6::select::<K>(mask, new, Cell6::load::<K>(cell, zero));
+        st.vv = I4::select(mask, st.vv, neg_inf);
+        st.va = I4::select(mask, st.va, zero);
+        st.vb = I4::select(mask, st.vb, zero);
+    }
+    new.store::<K>(cell);
+    new
+}
+
+/// [`banded_impl`] (`K` 1/2) or `banded_score_impl` (`K` 0) of one subject
+/// on all `LANES` lanes, for wide bands (round 28). The band diagonals are
+/// split into `LANES` blocks of `m` diagonals and lane `b` computes block
+/// `b` of column `t - b` at step `t` (a wavefront, as [`wave_impl`] for the
+/// full matrix). In diagonal coordinates (`k` = row - column - `d_begin`) a
+/// cell needs the diagonal cell (`k`, previous column: the lane's own block
+/// from the step before), the vertical gap of `k - 1` in the same column
+/// (the bottom of block `b - 1`, computed by lane `b - 1` one step earlier
+/// and passed on by a lane shift with the column maximum so far) and the
+/// horizontal gap of `k + 1` in the previous column. For the last row of a
+/// block that is the first row of block `b + 1` in the previous column,
+/// which lane `b + 1` computes in the same step, in its first row: it is
+/// kept and passed down by a lane shift. Lanes outside the matrix, the band
+/// or the subject are masked, so every lane block holds exactly the cells
+/// the scalar kernel's band holds at that point, and every cell, column
+/// maximum (merged block by block in row order) and the best cell (columns
+/// completed in order by the last lane) equal the scalar kernel's.
+///
+/// `None` if a profile score is outside `BAND_WAVE_SCORE_LIMIT`.
+#[allow(clippy::too_many_arguments)]
+fn banded_wave_impl<const K: u8>(
+    query: &[Letter],
+    subject: &[Letter],
+    d_begin: i32,
+    d_end: i32,
+    table: &[i32; 32 * 32],
+    gap_open: i32,
+    gap_extend: i32,
+    query_cbs: &[i8],
+    target_matrix: Option<&TargetMatrix>,
+    scratch: &mut BandScratch,
+) -> Option<StatResult> {
+    let qlen = query.len();
+    let slen = subject.len();
+    let w = (i64::from(d_end) - i64::from(d_begin)) as usize;
+    debug_assert!(w as i64 >= BAND_WAVE_MIN_WIDTH && qlen > 0 && slen > 0);
+    let m = w.div_ceil(LANES);
+    // Padding diagonals at the end of the last block.
+    let pad = LANES * m - w;
+    let neg_inf = i32::MIN / 4;
+    let BandScratch {
+        wave,
+        profile,
+        masked,
+        ..
+    } = scratch;
+
+    // Profile rows of the subject letters.
+    let use_cbs = target_matrix.is_none() && !query_cbs.is_empty();
+    let bias = if use_cbs { &query_cbs[..qlen] } else { &[] };
+    profile.prepare(query, table, bias, target_matrix);
+    for &s in subject {
+        profile.row(s, query, table, bias, target_matrix)?;
+    }
+    let slot = &profile.slot;
+    let profile = &profile.rows;
+
+    let fresh = WaveCell {
+        hv: [0; LANES],
+        ha: [0; LANES],
+        hb: [0; LANES],
+        ev: [neg_inf; LANES],
+        ea: [0; LANES],
+        eb: [0; LANES],
+    };
+    wave.clear();
+    wave.resize(m, fresh);
+    masked.clear();
+    masked.resize(m, [0; LANES]);
+
+    let c = WaveConsts {
+        zero: I4::splat(0),
+        one: I4::splat(1),
+        neg_inf: I4::splat(neg_inf),
+        go: I4::splat(gap_open),
+        ge: I4::splat(gap_extend),
+    };
+    let zero = c.zero;
+    let all = I4::splat(-1);
+    let mut tail = [-1i32; LANES];
+    tail[LANES - 1] = 0;
+    let tail = I4::load(&tail);
+    // The horizontal gap cell entering the last diagonal from above the band.
+    let fill = Cell6::load::<K>(&fresh, zero);
+
+    let (qlen_i, db) = (qlen as i64, i64::from(d_begin));
+    // Columns with cells (the scalar kernel skips the others).
+    let j0 = (1 - i64::from(d_end)).max(0);
+    let j1 = (slen as i64).min(qlen_i - db);
+    let mut result = StatResult::default();
+    if j0 >= j1 {
+        return Some(result);
+    }
+    let block_rows: [i64; LANES] =
+        std::array::from_fn(|b| (m as i64).min(w as i64 - (b * m) as i64));
+    let mut out = WaveCarry {
+        vv: c.neg_inf,
+        va: zero,
+        vb: zero,
+        best: zero,
+        row: zero,
+        a: zero,
+        b: zero,
+    };
+    let mut best = 0i32;
+    for t in j0..j1 + LANES as i64 - 1 {
+        // Lane setup: valid rows `lo..=hi` of the lane's block, the query
+        // row of its first block row, its profile row.
+        let mut lo = [m as i32; LANES];
+        let mut hi = [-1i32; LANES];
+        let mut base = [0i64; LANES];
+        let mut prow = [0usize; LANES];
+        let mut full = true;
+        for b in 0..LANES {
+            let j = t - b as i64;
+            let kb = (b * m) as i64;
+            let first = kb + j + db;
+            base[b] = first;
+            if j < j0 || j >= j1 {
+                full = false;
+                continue;
+            }
+            let l = (-first).max(0);
+            let h = (block_rows[b] - 1).min(qlen_i - 1 - first);
+            if l > h {
+                full = false;
+                continue;
+            }
+            lo[b] = l as i32;
+            hi[b] = h as i32;
+            full &= l == 0 && h == block_rows[b] - 1;
+            prow[b] = usize::from(slot[subject[j as usize] as u8 as usize]) * qlen;
+        }
+        if !full {
+            // Profile entries of the valid rows (the masked rows' entries
+            // are never used).
+            for b in 0..LANES {
+                for r in lo[b].max(0)..=hi[b] {
+                    let i = (base[b] + i64::from(r)) as usize;
+                    masked[r as usize][b] = i32::from(profile[prow[b] + i]);
+                }
+            }
+        }
+        let mut st = WaveCarry {
+            vv: out.vv.shift_up(c.neg_inf),
+            va: out.va.shift_up(zero),
+            vb: out.vb.shift_up(zero),
+            best: out.best.shift_up(zero),
+            row: out.row.shift_up(zero),
+            a: out.a.shift_up(zero),
+            b: out.b.shift_up(zero),
+        };
+        // Rows of valid cells fit `i32` (they are query rows).
+        let mut rowv = I4::load(&base.map(|x| x as i32));
+        if full {
+            // Every lane block is inside the matrix and the band (but the
+            // last lane's padding rows).
+            let p: [&[i16]; LANES] = std::array::from_fn(|b| {
+                let o = prow[b] + base[b] as usize;
+                &profile[o..o + block_rows[b] as usize]
+            });
+            let diag = Cell6::load::<K>(&wave[0], zero);
+            let mut left = Cell6::load::<K>(&wave[1], zero);
+            let pv = I4::load(&[0, 1, 2, 3].map(|b| i32::from(p[b][0])));
+            let first = wave_row::<K, false>(&mut st, diag, left, pv, rowv, all, c, &mut wave[0]);
+            let open_rows = (m - 1).min(m - pad);
+            for r in 1..open_rows {
+                rowv = rowv.add(c.one);
+                let diag = left;
+                left = Cell6::load::<K>(&wave[r + 1], zero);
+                let pv = I4::load(&[0, 1, 2, 3].map(|b| i32::from(p[b][r])));
+                wave_row::<K, false>(&mut st, diag, left, pv, rowv, all, c, &mut wave[r]);
+            }
+            for r in open_rows..m {
+                rowv = rowv.add(c.one);
+                let diag = left;
+                left = if r + 1 < m {
+                    Cell6::load::<K>(&wave[r + 1], zero)
+                } else {
+                    first.shift_down(fill)
+                };
+                let p3 = p[3].get(r).map_or(0, |&x| i32::from(x));
+                let pv = I4::load(&[i32::from(p[0][r]), i32::from(p[1][r]), i32::from(p[2][r]), p3]);
+                let mask = if r < m - pad { all } else { tail };
+                wave_row::<K, true>(&mut st, diag, left, pv, rowv, mask, c, &mut wave[r]);
+            }
+        } else {
+            let lov = I4::load(&lo);
+            let hiv = I4::load(&hi);
+            let row_mask = |r: usize| {
+                let rv = I4::splat(r as i32);
+                rv.ge(lov).and(hiv.ge(rv))
+            };
+            let diag = Cell6::load::<K>(&wave[0], zero);
+            let mut left = Cell6::load::<K>(&wave[1], zero);
+            let pv = I4::load(&masked[0]);
+            let first =
+                wave_row::<K, true>(&mut st, diag, left, pv, rowv, row_mask(0), c, &mut wave[0]);
+            for r in 1..m {
+                rowv = rowv.add(c.one);
+                let diag = left;
+                left = if r + 1 < m {
+                    Cell6::load::<K>(&wave[r + 1], zero)
+                } else {
+                    first.shift_down(fill)
+                };
+                let pv = I4::load(&masked[r]);
+                wave_row::<K, true>(&mut st, diag, left, pv, rowv, row_mask(r), c, &mut wave[r]);
+            }
+        }
+        out = st;
+        // The last lane has completed column `t - (LANES - 1)`.
+        let col = t - (LANES as i64 - 1);
+        if col >= j0 {
+            let mut v = [0i32; LANES];
+            out.best.store(&mut v);
+            let col_best = v[LANES - 1];
+            if col_best > best {
+                best = col_best;
+                out.row.store(&mut v);
+                let max_i = v[LANES - 1];
+                let (mut a, mut b) = (0, 0);
+                if K != 0 {
+                    out.a.store(&mut v);
+                    a = v[LANES - 1];
+                    out.b.store(&mut v);
+                    b = v[LANES - 1];
+                }
+                result = StatResult {
+                    score: col_best,
+                    max_i,
+                    max_j: col as i32,
+                    a,
+                    b,
+                };
+            }
+        }
+    }
+    Some(result)
 }
 
 /// [`banded_impl`] without statistics: a score cell and a horizontal gap
@@ -1612,6 +2198,103 @@ mod band_tests {
             }
         }
         result
+    }
+
+    /// Round 28: the wavefront kernel of wide bands equals the scalar
+    /// banded kernels (and the 2-D reference) cell for cell: bands inside
+    /// the matrix, crossing its edges, widths with and without padding
+    /// diagonals, query bias, target matrices, raw letters with high bits.
+    #[test]
+    fn wavefront_banded_kernel_matches_scalar_banded_kernel() {
+        let m = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let go = m.gap_open() + m.gap_extend();
+        let ge = m.gap_extend();
+        let mut state = 977u64;
+        let mut rnd = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let target = TargetMatrix::new((0..1024).map(|_| rnd(17) as i8 - 8).collect(), -8, 8);
+        let mut scratch = BandScratch::default();
+        let mut waves = 0;
+        for case in 0..240 {
+            let qlen = 64 + rnd(300) as usize;
+            let slen = 1 + rnd(360) as usize;
+            let letters: [Letter; 6] = [0, 17, 4, 9, (17u8 | 128) as Letter, (4u8 | 64) as Letter];
+            let random = case % 3 == 0;
+            let mut query: Vec<Letter> = (0..qlen)
+                .map(|_| if random { rnd(24) as Letter } else { letters[rnd(6) as usize] })
+                .collect();
+            // Related sequences (long positive runs and gaps) half the time.
+            let subject: Vec<Letter> = if case % 2 == 0 {
+                let off = rnd(qlen as u64 / 2) as usize;
+                (0..slen)
+                    .map(|j| {
+                        let i = (j + off) % qlen;
+                        if rnd(6) == 0 { letters[rnd(6) as usize] } else { query[i] }
+                    })
+                    .collect()
+            } else {
+                (0..slen).map(|_| letters[rnd(6) as usize]).collect()
+            };
+            if case % 7 == 0 {
+                query.reverse();
+            }
+            let cbs: Vec<i8> = (0..qlen).map(|_| rnd(5) as i8 - 2).collect();
+            let width = 64 + rnd(qlen as u64 - 63) as i32;
+            let d_begin = rnd(slen as u64 + qlen as u64 + 40) as i32 - slen as i32 - 20;
+            let d_end = d_begin + width;
+            let tm = (case % 4 == 3).then_some(&target);
+            let bias: &[i8] = if case % 2 == 0 { &cbs } else { &[] };
+            let (cgo, cge) = if case % 5 == 0 { (go * 2, ge * 2) } else { (go, ge) };
+            let table = if case % 6 == 1 { &table_byte(&m) } else { m.matrix32() };
+            for kind in [StatKind::None, StatKind::Forward, StatKind::Backward] {
+                let args = (&query[..], &subject[..], d_begin, d_end, table, cgo, cge, bias, tm);
+                let wave = match kind {
+                    StatKind::None => banded_wave_impl::<0>(
+                        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                        &mut scratch,
+                    ),
+                    StatKind::Forward => banded_wave_impl::<1>(
+                        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                        &mut scratch,
+                    ),
+                    StatKind::Backward => banded_wave_impl::<2>(
+                        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                        &mut scratch,
+                    ),
+                }
+                .expect("profile scores in range");
+                let scalar = match kind {
+                    StatKind::None => banded_score_impl(
+                        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                        &mut scratch,
+                    ),
+                    StatKind::Forward => banded_impl::<1>(
+                        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                        &mut scratch,
+                    ),
+                    StatKind::Backward => banded_impl::<2>(
+                        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                        &mut scratch,
+                    ),
+                };
+                assert_eq!(wave, scalar, "case {case} band {d_begin}..{d_end} {kind:?}");
+                if case % 8 == 0 {
+                    let want = reference(
+                        args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7, args.8,
+                        kind,
+                    );
+                    assert_eq!(wave, want, "case {case} reference {kind:?}");
+                }
+                waves += usize::from(wave.score > 0);
+            }
+        }
+        assert!(waves > 400, "too few cases with a positive score: {waves}");
+    }
+
+    fn table_byte(m: &ScoreMatrix) -> [i32; 32 * 32] {
+        std::array::from_fn(|k| i32::from(m.matrix8()[k]))
     }
 
     #[test]
