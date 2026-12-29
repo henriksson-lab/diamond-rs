@@ -1430,9 +1430,9 @@ fn banded_3frame_swipe_targets_with_controls(
 
 /// Run the original target-parallel i16 score-only specialization.
 ///
-/// Returning `None` leaves non-AVX2 machines and unusual penalty ranges on the
-/// existing scalar i32 path. Saturated lanes are returned through `overflow`
-/// and retried by the caller in i32, matching the C++ dispatch.
+/// Returning `None` leaves unusual penalty ranges on the existing scalar i32
+/// path. Saturated lanes are returned through `overflow` and retried by the
+/// caller in i32, matching the C++ dispatch.
 fn banded_3frame_score_only_simd(
     query: [&[Letter]; 3],
     targets: &[DpTarget],
@@ -1442,18 +1442,12 @@ fn banded_3frame_score_only_simd(
     dna_len: i32,
     score_limit: Option<i32>,
 ) -> Option<Vec<Hsp>> {
-    use crate::dp::swipe::banded_3frame_swipe::simd::{
-        native_lane_count, score_batch_simd, Scratch,
-    };
+    use crate::dp::swipe::banded_3frame_swipe::simd::{native_lane_count, score_batch, Scratch};
 
     let mut out = Vec::new();
     let mut scratch = Scratch::default();
-    let lanes = native_lane_count();
-    if lanes == 1 {
-        return None;
-    }
-    for batch in targets.chunks(lanes) {
-        let scores = score_batch_simd(query, batch, score_matrix, &mut scratch)?;
+    for batch in targets.chunks(native_lane_count()) {
+        let scores = score_batch(query, batch, score_matrix, &mut scratch)?;
         for (lane, target) in batch.iter().enumerate() {
             let lane_score = scores.lanes[lane];
             if scores.overflow_mask & (1 << lane) != 0

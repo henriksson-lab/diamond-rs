@@ -4740,3 +4740,135 @@ family uses intrinsics.
   with no warnings in the changed files.
 - Left for later rounds: nothing else in this family. `banded_3frame`
   (round 2) and the `swipe/` kernels keep their own intrinsics.
+
+### SIMD migration round 2
+
+Family: banded 3-frame score-only SWIPE. Inventory: only
+`dp/swipe/banded_3frame_simd.rs` uses intrinsics (AVX2 16 lanes, SSE2 8
+lanes, NEON 8 lanes, three copies of one recurrence);
+`dp/swipe/banded_3frame_swipe.rs` is the scalar facade and
+`dp/banded_3frame.rs` the caller (`banded_3frame_score_only_simd`).
+
+- **`level.rs` ops added:** an `i16` vector (`I16`, `I16_LANES`: 8 on
+  NEON/SSE4.1, 16 on AVX2, `N / 2` for `Portable<N>`, which stores
+  `MAX_I16_LANES` values like `I32`) with `splat/load/store`,
+  saturating `adds/subs`, `max`, `and/or`, bit `select`, `gt/eq` (all ones
+  or zero), `any_negative_i16` and `negative_lanes_i16` (bit k = sign of
+  lane k; `packs` + `movemask` on x86, shift/`vaddv` on NEON), plus
+  `best_i16_lanes()`.
+- **One kernel (`ThreeFrameLanes`)** replaces the three copies; the round 26
+  per-lane band mask (`BatchBand::own_row`, rows above a lane's own band
+  held at H = 0, E = NEG) is unchanged. Entry points: `score_batch` and
+  `native_lane_count` (`pub(crate)`; the old `pub` `score_batch_avx2/sse2/
+  neon/simd` are gone, `LaneScore`/`BatchScores`/`Scratch` are
+  `pub(crate)`). Layout changes that do not change results: one buffer for
+  both columns with H and E interleaved per row (fewer pointer/length
+  registers), query letters pre-coded per row (`NO_LETTER` past a shorter
+  frame), the column buffers fully reset per batch (before, the current
+  column kept the previous batch's values outside the rows it rewrites;
+  they were never read), and end points recorded by iterating the set bits
+  of the improvement mask (a per-lane unrolled loop made LLVM keep the end
+  points in registers and spill the kernel's vectors: +20% on Rosetta).
+- **Levels:** AVX2 16 lanes and NEON 8 as before; SSE4.1 replaces the SSE2
+  tier (8 lanes, same ops; SSE2-only CPUs now use `Portable`); the generic
+  level (`DIAMOND_SIMD=generic`, non-SIMD hosts) now runs the kernel at
+  `Portable<16>` (8 lanes) instead of the scalar `i32` per-target path. The
+  scalar path still serves the `i32` overflow retry and penalties outside
+  the `i16` range. Since round 26 the SIMD and scalar paths give each
+  target the same result, so the switch changes no output (checked below).
+- **`Sse41` trampoline `#[inline(never)]`:** x86_64-apple-darwin's baseline
+  includes SSE4.1, so the trampoline was inlined into the caller next to the
+  `Portable` copy and measured 5-10% slower; on targets with an SSE2
+  baseline (Linux, Windows) it cannot be inlined anyway, so this only makes
+  macOS codegen match them. blastp CLI under Rosetta unchanged (below).
+- Counts (`git show HEAD:...` vs now; non-test = lines before
+  `#[cfg(test)]`):
+
+  | file | lines (non-test) before -> after | `unsafe` before -> after | `#[target_feature]` before -> after |
+  |---|---|---|---|
+  | `dp/swipe/banded_3frame_simd.rs` | 1121 (927) -> 688 (443) | 8 -> 0 | 3 -> 0 |
+  | `dp/swipe/banded_3frame_swipe.rs` | 177 (94) -> 177 (94) | 0 -> 0 | 0 -> 0 |
+  | `dp/banded_3frame.rs` | 2236 (1911) -> 2230 (1905) | 0 -> 0 | 0 -> 0 |
+  | `util/simd/level.rs` | 1021 (788) -> 1510 (1145) | 65 -> 104 | 4 -> 4 |
+
+  `std::arch` references in the kernel file 69 -> 0.
+- Micro-benchmarks (`work/simd2/mb_*`: `banded_3frame_swipe_worker`
+  score-only, query frames of 1200 letters; b64: 64 targets of 300 letters,
+  band 64, 500 calls; b16: band 16, 1000 calls; b400: 32 targets of 600,
+  band 400, 100 calls; user+sys seconds, min / median of 7 alternating runs,
+  5 for generic; machine load 20-40):
+
+  | kernel | arm64 NEON base -> new | arm64 generic | Rosetta SSE4.1 | Rosetta generic |
+  |---|---|---|---|---|
+  | b64 | 1.07 -> 1.01 / 1.12 -> 1.14 | 3.95 -> 1.59 (-60%) | 1.40 -> 1.50 (+7.1%) / 1.44 -> 1.55 | 5.34 -> 1.64 (-69%) |
+  | b16 | 0.81 -> 0.80 / 0.92 -> 0.93 | 2.35 -> 1.29 (-45%) | 1.15 -> 1.19 (+3.5%) / 1.19 -> 1.23 | 3.29 -> 1.38 (-58%) |
+  | b400 | 0.71 -> 0.74 / 0.79 -> 0.81 | 4.27 -> 1.14 (-73%) | 0.96 -> 1.05 (+9.4%) / 1.00 -> 1.10 | 6.18 -> 1.17 (-81%) |
+
+  An earlier, quieter NEON run: b64 0.98 -> 0.99, b16 0.79 -> 0.80, b400
+  0.70 -> 0.69 (min). Generic is the scalar `i32` path before and the
+  `Portable` kernel after.
+- **Open: Rosetta SSE4.1 kernel +3.5-9.4%.** The vector code of the
+  generated loop matches the old SSE2 kernel; the remaining difference is
+  per-row slice bounds checks and register allocation of the out-of-line
+  trampoline. Tried without gain: row iterators (`windows().step_by()`,
+  `chunks_exact` triples; both slower), an out-of-line end-point update.
+  Rosetta is not real x86 hardware and the CLI shows no difference (below);
+  real SSE4.1/AVX2 timing is unverified until measured on x86.
+- CLI (`-p 1`, user+sys min / median; arm64 7 runs, Rosetta 7 runs; long
+  reads: `work/simd2/d/long.fna` 60 reads, `long2.fna` 300 reads of 1-9 kb
+  back-translated from `x86-parity/d/db.faa` proteins with codon
+  substitutions and frameshift indels, generator `work/simd2/gen.py`; db
+  `x86-parity/d/db.dmnd`; upstream = 2.1.24 arm64):
+
+  | case | arm64 base | arm64 new | upstream | Rosetta base -> new |
+  |---|---|---|---|---|
+  | long `-F 15 --sensitive -k 1` | 0.86 / 0.92 | 0.85 / 0.96 | 1.23 / 1.36 | 1.39 -> 1.36 / 1.47 -> 1.53 |
+  | long `-F 15 --ultra-sensitive` | 2.15 / 2.51 | 2.15 / 2.50 | 2.50 / 2.86 | 3.59 -> 3.54 / 4.03 -> 4.06 |
+  | long2 `--long-reads` | 0.48 / 0.55 | 0.49 / 0.56 | 0.48 / 0.54 | 0.84 -> 0.85 / 0.91 -> 0.98 |
+  | long2 `--long-reads --ultra-sensitive` | 5.77 / 6.34 | 5.75 / 6.51 | 6.37 / 7.81 | 10.72 -> 10.43 / 12.35 -> 12.49 |
+  | long2 `--range-culling -F 15 --top 10` | 0.47 / 0.60 | 0.48 / 0.62 | 0.48 / 0.62 | 0.84 -> 0.83 / 0.96 -> 0.97 |
+  | short reads `-F 15 --sensitive -k 1` | 0.57 / 0.64 | 0.57 / 0.70 | 0.78 / 0.90 | 0.92 -> 0.91 / 1.06 -> 1.04 |
+  | blastp default | 0.15 / 0.18 | 0.14 / 0.18 | 0.20 / 0.23 | 0.25 -> 0.24 / 0.29 -> 0.30 |
+  | blastp `--sensitive` | 0.80 / 0.97 | 0.80 / 0.99 | 1.20 / 1.34 | 1.26 -> 1.28 / 1.42 -> 1.50 |
+
+  Minima within +-2% except 0.01 s steps; medians are noise at load 20-40
+  (a first Rosetta run showed long2 ultra +18% min, the rerun -2.7%).
+- Output: a 112-case CLI set (`work/simd2/cases.py`; blastx on the long
+  reads with `-F 15` at all seven sensitivities with and without `-k 1`,
+  `--long-reads` at all sensitivities, `-F` 1/10/15/20/30/100,
+  `--range-culling` with `-k`/`--top`, `--top 5`, `--max-hsps 0`, gap
+  penalties, BLOSUM45, PAM30, CBS 0/1, `--masking 0`, `--query-cover`,
+  `--block-size`; 300-read sets with `--long-reads`/ultra and
+  `--range-culling`; short reads incl. `-F 15`, `--long-reads`, `--ext
+  full`; blastp default/sensitive/full/swipe; cluster; `-p 1` and `-p 2`)
+  is byte-identical (outputs and return codes) between the pre-round build
+  and this round at NEON and `DIAMOND_SIMD=generic`, and under Rosetta at
+  SSE4.1 and generic; NEON = SSE4.1 = generic. A temporary trace build
+  counted the kernel batches per case: 84 of the 112 cases reach the kernel
+  (8-947 batches); the others are blastx without a score-only ranking stage
+  (no `-k`/`--top` below the hit count), blastp and cluster.
+- Tests: `banded_3frame_swipe::simd::tests::every_level_matches_scalar`
+  (400 random batches in four shapes plus a band wider than `i16::MAX`
+  rows, one scratch reused across batches, each lane against the per-target
+  scalar kernel, at `Portable<16>`, `Portable<32>` and every detected
+  level), `dispatch_matches_portable_and_saturates` (every lane reaches
+  `i16::MAX`, overflow mask full, dispatched = portable of the same width),
+  `rejects_batches_wider_than_the_level`; `level::tests` cover the `i16`
+  ops (saturation edges, masks that are not all ones or zero, both
+  `any_negative_i16` outcomes). They replace
+  `randomized_simd_scores_and_endpoints_match_scalar`, `wide_band_matches_scalar`
+  and `rejects_more_than_sixteen_lanes`.
+- **Not verified locally (AVX2 CI only):** the AVX2 `i16` ops (notably
+  `negative_lanes_i16`'s in-half packing) and the kernel at 16 lanes;
+  `Portable<32>` runs the 16-lane layout here and `cargo check`/build
+  compile the AVX2 code.
+- Verification: `cargo test --release -j 4 --no-fail-fast` 2193 passed, 0
+  failed, same with `DIAMOND_SIMD=generic`; Rosetta `cargo test --release
+  --target x86_64-apple-darwin --lib -j 2` 2052 passed (also with
+  `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
+  and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
+  with no warnings in the changed files.
+- Round 3 (byte-compare search kernels) is not small: 21 `#[target_feature]`
+  functions over four files (`search/hamming.rs`, `hamming_filter.rs`,
+  `hamming_all_vs_all.rs`, `sse_dist.rs`), per-pair kernels behind a
+  const-generic dispatch plus AVX-512; left for its own round.

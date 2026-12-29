@@ -92,6 +92,35 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     /// Lane-wise bit select `(mask & a) | (!mask & b)`; with lanes of `mask`
     /// all ones or zero, `a` where set and `b` elsewhere.
     fn select_i32(self, mask: Self::I32, a: Self::I32, b: Self::I32) -> Self::I32;
+
+    /// The level's native vector of `I16_LANES` signed 16-bit lanes.
+    type I16: Copy;
+    const I16_LANES: usize;
+
+    fn splat_i16(self, value: i16) -> Self::I16;
+    /// The first `I16_LANES` values of `src` (panics if shorter).
+    fn load_i16(self, src: &[i16]) -> Self::I16;
+    /// Store all lanes to the first `I16_LANES` elements of `dst` (panics if
+    /// shorter).
+    fn store_i16(self, dst: &mut [i16], value: Self::I16);
+    /// Lane-wise `i16::saturating_add`.
+    fn adds_i16(self, a: Self::I16, b: Self::I16) -> Self::I16;
+    /// Lane-wise `i16::saturating_sub`.
+    fn subs_i16(self, a: Self::I16, b: Self::I16) -> Self::I16;
+    /// Lane-wise signed maximum.
+    fn max_i16(self, a: Self::I16, b: Self::I16) -> Self::I16;
+    fn and_i16(self, a: Self::I16, b: Self::I16) -> Self::I16;
+    fn or_i16(self, a: Self::I16, b: Self::I16) -> Self::I16;
+    /// Lane-wise bit select `(mask & a) | (!mask & b)`.
+    fn select_i16(self, mask: Self::I16, a: Self::I16, b: Self::I16) -> Self::I16;
+    /// Lane-wise `a > b` (signed) as all ones or zero.
+    fn gt_i16(self, a: Self::I16, b: Self::I16) -> Self::I16;
+    /// Lane-wise `a == b` as all ones or zero.
+    fn eq_i16(self, a: Self::I16, b: Self::I16) -> Self::I16;
+    /// Whether any lane is negative (has its sign bit set).
+    fn any_negative_i16(self, value: Self::I16) -> bool;
+    /// Bit `k` set iff lane `k` is negative.
+    fn negative_lanes_i16(self, value: Self::I16) -> u32;
 }
 
 /// Largest `I8_LANES` of any level (AVX2); kernels size stack buffers by it.
@@ -99,6 +128,9 @@ pub(crate) const MAX_I8_LANES: usize = 32;
 
 /// Largest `I32_LANES` of any level (AVX2).
 pub(crate) const MAX_I32_LANES: usize = MAX_I8_LANES / 4;
+
+/// Largest `I16_LANES` of any level (AVX2).
+pub(crate) const MAX_I16_LANES: usize = MAX_I8_LANES / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Best {
@@ -154,6 +186,19 @@ pub(crate) fn best_i32_lanes() -> usize {
         Best::Sse41 => Sse41::I32_LANES,
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Best::Avx2 => Avx2::I32_LANES,
+    }
+}
+
+/// Number of `i16` lanes of the level [`dispatch`] uses.
+pub(crate) fn best_i16_lanes() -> usize {
+    match best() {
+        Best::Portable => Portable::<16>::I16_LANES,
+        #[cfg(target_arch = "aarch64")]
+        Best::Neon => Neon::I16_LANES,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Best::Sse41 => Sse41::I16_LANES,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Best::Avx2 => Avx2::I16_LANES,
     }
 }
 
@@ -298,6 +343,90 @@ impl<const N: usize> SimdLevel for Portable<N> {
         b: [i32; MAX_I32_LANES],
     ) -> [i32; MAX_I32_LANES] {
         std::array::from_fn(|k| (mask[k] & a[k]) | (!mask[k] & b[k]))
+    }
+
+    // `I16` holds `MAX_I16_LANES` values, like `I32`; the lanes past
+    // `I16_LANES` are computed but never loaded, stored or tested.
+    type I16 = [i16; MAX_I16_LANES];
+    const I16_LANES: usize = {
+        assert!(N % 2 == 0 && N / 2 <= MAX_I16_LANES);
+        N / 2
+    };
+
+    #[inline(always)]
+    fn splat_i16(self, value: i16) -> [i16; MAX_I16_LANES] {
+        [value; MAX_I16_LANES]
+    }
+
+    #[inline(always)]
+    fn load_i16(self, src: &[i16]) -> [i16; MAX_I16_LANES] {
+        let mut value = [0; MAX_I16_LANES];
+        value[..Self::I16_LANES].copy_from_slice(&src[..Self::I16_LANES]);
+        value
+    }
+
+    #[inline(always)]
+    fn store_i16(self, dst: &mut [i16], value: [i16; MAX_I16_LANES]) {
+        dst[..Self::I16_LANES].copy_from_slice(&value[..Self::I16_LANES]);
+    }
+
+    #[inline(always)]
+    fn adds_i16(self, a: [i16; MAX_I16_LANES], b: [i16; MAX_I16_LANES]) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| a[k].saturating_add(b[k]))
+    }
+
+    #[inline(always)]
+    fn subs_i16(self, a: [i16; MAX_I16_LANES], b: [i16; MAX_I16_LANES]) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| a[k].saturating_sub(b[k]))
+    }
+
+    #[inline(always)]
+    fn max_i16(self, a: [i16; MAX_I16_LANES], b: [i16; MAX_I16_LANES]) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| a[k].max(b[k]))
+    }
+
+    #[inline(always)]
+    fn and_i16(self, a: [i16; MAX_I16_LANES], b: [i16; MAX_I16_LANES]) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| a[k] & b[k])
+    }
+
+    #[inline(always)]
+    fn or_i16(self, a: [i16; MAX_I16_LANES], b: [i16; MAX_I16_LANES]) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| a[k] | b[k])
+    }
+
+    #[inline(always)]
+    fn select_i16(
+        self,
+        mask: [i16; MAX_I16_LANES],
+        a: [i16; MAX_I16_LANES],
+        b: [i16; MAX_I16_LANES],
+    ) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| (mask[k] & a[k]) | (!mask[k] & b[k]))
+    }
+
+    #[inline(always)]
+    fn gt_i16(self, a: [i16; MAX_I16_LANES], b: [i16; MAX_I16_LANES]) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| -i16::from(a[k] > b[k]))
+    }
+
+    #[inline(always)]
+    fn eq_i16(self, a: [i16; MAX_I16_LANES], b: [i16; MAX_I16_LANES]) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| -i16::from(a[k] == b[k]))
+    }
+
+    #[inline(always)]
+    fn any_negative_i16(self, value: [i16; MAX_I16_LANES]) -> bool {
+        value[..Self::I16_LANES].iter().any(|&lane| lane < 0)
+    }
+
+    #[inline(always)]
+    fn negative_lanes_i16(self, value: [i16; MAX_I16_LANES]) -> u32 {
+        let mut bits = 0;
+        for (k, &lane) in value[..Self::I16_LANES].iter().enumerate() {
+            bits |= u32::from(lane < 0) << k;
+        }
+        bits
     }
 }
 
@@ -471,6 +600,80 @@ mod neon {
         fn select_i32(self, mask: int32x4_t, a: int32x4_t, b: int32x4_t) -> int32x4_t {
             unsafe { vbslq_s32(vreinterpretq_u32_s32(mask), a, b) }
         }
+
+        type I16 = int16x8_t;
+        const I16_LANES: usize = 8;
+
+        #[inline(always)]
+        fn splat_i16(self, value: i16) -> int16x8_t {
+            unsafe { vdupq_n_s16(value) }
+        }
+
+        #[inline(always)]
+        fn load_i16(self, src: &[i16]) -> int16x8_t {
+            assert!(src.len() >= 8);
+            unsafe { vld1q_s16(src.as_ptr()) }
+        }
+
+        #[inline(always)]
+        fn store_i16(self, dst: &mut [i16], value: int16x8_t) {
+            assert!(dst.len() >= 8);
+            unsafe { vst1q_s16(dst.as_mut_ptr(), value) }
+        }
+
+        #[inline(always)]
+        fn adds_i16(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vqaddq_s16(a, b) }
+        }
+
+        #[inline(always)]
+        fn subs_i16(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vqsubq_s16(a, b) }
+        }
+
+        #[inline(always)]
+        fn max_i16(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vmaxq_s16(a, b) }
+        }
+
+        #[inline(always)]
+        fn and_i16(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vandq_s16(a, b) }
+        }
+
+        #[inline(always)]
+        fn or_i16(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vorrq_s16(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i16(self, mask: int16x8_t, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vbslq_s16(vreinterpretq_u16_s16(mask), a, b) }
+        }
+
+        #[inline(always)]
+        fn gt_i16(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vreinterpretq_s16_u16(vcgtq_s16(a, b)) }
+        }
+
+        #[inline(always)]
+        fn eq_i16(self, a: int16x8_t, b: int16x8_t) -> int16x8_t {
+            unsafe { vreinterpretq_s16_u16(vceqq_s16(a, b)) }
+        }
+
+        #[inline(always)]
+        fn any_negative_i16(self, value: int16x8_t) -> bool {
+            unsafe { vminvq_s16(value) < 0 }
+        }
+
+        #[inline(always)]
+        fn negative_lanes_i16(self, value: int16x8_t) -> u32 {
+            unsafe {
+                const SHIFT: [i16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+                let sign = vshrq_n_u16::<15>(vreinterpretq_u16_s16(value));
+                u32::from(vaddvq_u16(vshlq_u16(sign, vld1q_s16(SHIFT.as_ptr()))))
+            }
+        }
     }
 }
 
@@ -511,6 +714,11 @@ mod x86 {
 
         #[inline(always)]
         fn vectorize<K: SimdKernel>(self, kernel: K) -> K::Output {
+            // Out of line as on targets whose baseline lacks SSE4.1 (where
+            // it cannot be inlined): x86_64-apple-darwin's baseline has it,
+            // and the 3-frame kernel inlined there next to its `Portable`
+            // copy measured 5-10% slower (`work/simd2`).
+            #[inline(never)]
             #[target_feature(enable = "sse2,ssse3,sse4.1")]
             unsafe fn trampoline<K: SimdKernel>(level: Sse41, kernel: K) -> K::Output {
                 kernel.run(level)
@@ -627,6 +835,78 @@ mod x86 {
         #[inline(always)]
         fn select_i32(self, mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
             unsafe { _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b)) }
+        }
+
+        type I16 = __m128i;
+        const I16_LANES: usize = 8;
+
+        #[inline(always)]
+        fn splat_i16(self, value: i16) -> __m128i {
+            unsafe { _mm_set1_epi16(value) }
+        }
+
+        #[inline(always)]
+        fn load_i16(self, src: &[i16]) -> __m128i {
+            assert!(src.len() >= 8);
+            unsafe { _mm_loadu_si128(src.as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        fn store_i16(self, dst: &mut [i16], value: __m128i) {
+            assert!(dst.len() >= 8);
+            unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), value) }
+        }
+
+        #[inline(always)]
+        fn adds_i16(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_adds_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn subs_i16(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_subs_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn max_i16(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_max_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn and_i16(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_and_si128(a, b) }
+        }
+
+        #[inline(always)]
+        fn or_i16(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_or_si128(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i16(self, mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b)) }
+        }
+
+        #[inline(always)]
+        fn gt_i16(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_cmpgt_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn eq_i16(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_cmpeq_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn any_negative_i16(self, value: __m128i) -> bool {
+            // The high byte's sign bit of every 16-bit lane.
+            unsafe { _mm_movemask_epi8(value) & 0xaaaa != 0 }
+        }
+
+        #[inline(always)]
+        fn negative_lanes_i16(self, value: __m128i) -> u32 {
+            // Saturating packing keeps each lane's sign.
+            unsafe { _mm_movemask_epi8(_mm_packs_epi16(value, value)) as u32 & 0xff }
         }
     }
 
@@ -783,6 +1063,83 @@ mod x86 {
         fn select_i32(self, mask: __m256i, a: __m256i, b: __m256i) -> __m256i {
             unsafe { _mm256_or_si256(_mm256_and_si256(mask, a), _mm256_andnot_si256(mask, b)) }
         }
+
+        type I16 = __m256i;
+        const I16_LANES: usize = 16;
+
+        #[inline(always)]
+        fn splat_i16(self, value: i16) -> __m256i {
+            unsafe { _mm256_set1_epi16(value) }
+        }
+
+        #[inline(always)]
+        fn load_i16(self, src: &[i16]) -> __m256i {
+            assert!(src.len() >= 16);
+            unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        fn store_i16(self, dst: &mut [i16], value: __m256i) {
+            assert!(dst.len() >= 16);
+            unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), value) }
+        }
+
+        #[inline(always)]
+        fn adds_i16(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_adds_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn subs_i16(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_subs_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn max_i16(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_max_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn and_i16(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_and_si256(a, b) }
+        }
+
+        #[inline(always)]
+        fn or_i16(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_or_si256(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i16(self, mask: __m256i, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_or_si256(_mm256_and_si256(mask, a), _mm256_andnot_si256(mask, b)) }
+        }
+
+        #[inline(always)]
+        fn gt_i16(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_cmpgt_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn eq_i16(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_cmpeq_epi16(a, b) }
+        }
+
+        #[inline(always)]
+        fn any_negative_i16(self, value: __m256i) -> bool {
+            // The high byte's sign bit of every 16-bit lane.
+            unsafe { _mm256_movemask_epi8(value) as u32 & 0xaaaa_aaaa != 0 }
+        }
+
+        #[inline(always)]
+        fn negative_lanes_i16(self, value: __m256i) -> u32 {
+            // Saturating packing keeps each lane's sign; it packs within
+            // 128-bit halves, so bytes 0-7 are lanes 0-7 and bytes 16-23
+            // are lanes 8-15.
+            unsafe {
+                let bits = _mm256_movemask_epi8(_mm256_packs_epi16(value, value)) as u32;
+                (bits & 0xff) | ((bits >> 8) & 0xff00)
+            }
+        }
     }
 }
 
@@ -899,6 +1256,99 @@ mod tests {
         }
     }
 
+    /// The `i16` operations on fixed inputs: the stored `I16_LANES` lanes of
+    /// each result, then `any_negative_i16` of `a`, `b` and the mask.
+    struct Ops16<'a> {
+        a: &'a [i16],
+        b: &'a [i16],
+        mask: &'a [i16],
+    }
+
+    impl SimdKernel for Ops16<'_> {
+        type Output = (Vec<Vec<i16>>, [bool; 3], [u32; 3]);
+
+        #[inline(always)]
+        fn run<L: SimdLevel>(self, level: L) -> Self::Output {
+            let a = level.load_i16(self.a);
+            let b = level.load_i16(self.b);
+            let mask = level.load_i16(self.mask);
+            let results = [
+                level.splat_i16(-12_345),
+                level.adds_i16(a, b),
+                level.subs_i16(a, b),
+                level.max_i16(a, b),
+                level.and_i16(a, b),
+                level.or_i16(a, b),
+                level.select_i16(mask, a, b),
+                level.gt_i16(a, b),
+                level.eq_i16(a, mask),
+            ];
+            let words = results
+                .iter()
+                .map(|&value| {
+                    let mut words = vec![0; L::I16_LANES];
+                    level.store_i16(&mut words, value);
+                    words
+                })
+                .collect();
+            let any = [a, b, mask].map(|value| level.any_negative_i16(value));
+            let bits = [a, b, mask].map(|value| level.negative_lanes_i16(value));
+            (words, any, bits)
+        }
+    }
+
+    fn inputs16(lanes: usize, seed: u32) -> (Vec<i16>, Vec<i16>, Vec<i16>) {
+        let mut x = seed.wrapping_mul(3_266_489_917).wrapping_add(11);
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as i16
+        };
+        let mut a: Vec<i16> = (0..lanes).map(|_| next()).collect();
+        let mut b: Vec<i16> = (0..lanes).map(|_| next()).collect();
+        // Saturation edges, equal lanes, and masks that are not all ones or
+        // zero (lane 1 of `a` equals lane 1 of the mask).
+        a[0] = i16::MAX;
+        b[0] = 7;
+        a[1] = i16::MIN;
+        b[1] = 9;
+        a[2] = b[2];
+        let mut mask: Vec<i16> = (0..lanes)
+            .map(|k| match k % 3 {
+                0 => -1,
+                1 => 0,
+                _ => next(),
+            })
+            .collect();
+        mask[1] = a[1];
+        // Seeds 0 and 1: no negative lane in `b` (seed 0) or only in the
+        // last lane (seed 1), so `any_negative_i16` sees both outcomes.
+        if seed < 2 {
+            for value in &mut b {
+                *value &= i16::MAX;
+            }
+            if seed == 1 {
+                b[lanes - 1] = -1;
+            }
+        }
+        (a, b, mask)
+    }
+
+    fn check_level16<L: SimdLevel>(level: L) {
+        for seed in 0..64 {
+            let (a, b, mask) = inputs16(L::I16_LANES, seed);
+            let ops = || Ops16 { a: &a, b: &b, mask: &mask };
+            let actual = level.vectorize(ops());
+            let expected = match L::I16_LANES {
+                8 => Portable::<16>.vectorize(ops()),
+                16 => Portable::<32>.vectorize(ops()),
+                width => panic!("no portable reference for {width} lanes"),
+            };
+            assert_eq!(actual, expected, "seed {seed}");
+        }
+    }
+
     fn inputs(width: usize, seed: u32) -> (Vec<i8>, Vec<i8>, [i8; 32]) {
         let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         let mut next = move || {
@@ -984,6 +1434,41 @@ mod tests {
             }
             assert!(widened.iter().zip(&bytes).all(|(&w, &b)| w == i16::from(b)));
         }
+
+        for width in [16, 32] {
+            let lanes = width / 2;
+            for seed in 0..2 {
+                let (a, b, mask) = inputs16(lanes, seed);
+                let ops = Ops16 { a: &a, b: &b, mask: &mask };
+                let (words, any, bits) = if width == 16 {
+                    Portable::<16>.vectorize(ops)
+                } else {
+                    Portable::<32>.vectorize(ops)
+                };
+                assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [lanes; 9]);
+                for k in 0..lanes {
+                    assert_eq!(words[0][k], -12_345);
+                    assert_eq!(words[1][k], a[k].saturating_add(b[k]));
+                    assert_eq!(words[2][k], a[k].saturating_sub(b[k]));
+                    assert_eq!(words[3][k], a[k].max(b[k]));
+                    assert_eq!(words[4][k], a[k] & b[k]);
+                    assert_eq!(words[5][k], a[k] | b[k]);
+                    assert_eq!(words[6][k], (mask[k] & a[k]) | (!mask[k] & b[k]));
+                    assert_eq!(words[7][k], if a[k] > b[k] { -1 } else { 0 });
+                    assert_eq!(words[8][k], if a[k] == mask[k] { -1 } else { 0 });
+                }
+                assert_eq!(words[1][0], i16::MAX);
+                assert_eq!(words[2][1], i16::MIN);
+                let expected = [&a, &b, &mask].map(|v| v.iter().any(|&x| x < 0));
+                assert_eq!(any, expected);
+                assert_eq!(any[1], seed == 1);
+                let expected = [&a, &b, &mask].map(|v| {
+                    v.iter().enumerate().fold(0u32, |bits, (k, &x)| bits | (u32::from(x < 0) << k))
+                });
+                assert_eq!(bits, expected);
+                assert_eq!(bits[1], if seed == 1 { 1 << (lanes - 1) } else { 0 });
+            }
+        }
     }
 
     #[test]
@@ -992,6 +1477,7 @@ mod tests {
         if let Some(level) = Neon::detect() {
             check_level(level);
             check_level32(level);
+            check_level16(level);
             check_transpose(level);
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -999,11 +1485,13 @@ mod tests {
             if let Some(level) = Sse41::detect() {
                 check_level(level);
                 check_level32(level);
+                check_level16(level);
                 check_transpose(level);
             }
             if let Some(level) = Avx2::detect() {
                 check_level(level);
                 check_level32(level);
+                check_level16(level);
                 check_transpose(level);
             }
         }
@@ -1017,5 +1505,6 @@ mod tests {
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         assert_eq!(lanes, 16);
         assert_eq!(best_i32_lanes(), lanes / 4);
+        assert_eq!(best_i16_lanes(), lanes / 2);
     }
 }
