@@ -1,5 +1,9 @@
 //! Round 14 audit regressions exercised through the executable.
 
+#[path = "support/source_startup.rs"]
+mod source_startup;
+
+use source_startup::source_file_stdout_text as stdout_text;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -228,7 +232,8 @@ fn frameshift_hsp_length_is_the_same_in_blocked_and_view_output() {
         "qend", "sstart", "send", "evalue", "bitscore",
     ];
     let base = ["blastx", "-q", read, "-d", targets, "-p", "1", "--quiet", "-F", "15"];
-    let expected = "read19_q9_0\tf9_m5\t43.4\t809\t431\t16\t2376\t7\t9\t809\t1.24e-130\t398\n";
+    let expected =
+        stdout_text("read19_q9_0\tf9_m5\t43.4\t809\t431\t16\t2376\t7\t9\t809\t1.24e-130\t398\n");
     let mut single = base.to_vec();
     single.extend_from_slice(&fields);
     assert_eq!(String::from_utf8_lossy(&run_ok(dir.path(), &single).stdout), expected);

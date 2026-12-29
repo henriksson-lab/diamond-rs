@@ -7,6 +7,15 @@ use std::time::Duration;
 
 use super::filestack::FileStack;
 
+/// Host part of the worker identity off Unix (`{host}_{pid}`); also used by
+/// the multiprocessing liveness check to recognise local workers.
+#[cfg(not(unix))]
+pub(crate) fn native_host_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "localhost".to_owned())
+}
+
 #[derive(Debug)]
 pub struct Parallelizer {
     work_directory: PathBuf,
@@ -98,10 +107,7 @@ impl Parallelizer {
         {
             // Pinned Source Windows does not initialize hostname at all.
             // Keep the existing safe native identity; this remains qualified.
-            let hostname = std::env::var("HOSTNAME")
-                .or_else(|_| std::env::var("COMPUTERNAME"))
-                .unwrap_or_else(|_| "localhost".to_owned());
-            self.id = format!("{}_{}", hostname, std::process::id()).into_bytes();
+            self.id = format!("{}_{}", native_host_name(), std::process::id()).into_bytes();
         }
         self.create_stack_bytes(Self::LOG, &self.id.clone())?;
         self.create_stack(Self::COMMAND, "")?;

@@ -684,13 +684,41 @@ fn process_alive(pid: u32) -> bool {
     alive || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-// Liveness is not probed off Unix: every owner counts as running.
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn local_host_name() -> Option<String> {
+    Some(crate::util::parallel::parallelizer::native_host_name())
+}
+
+/// A process that cannot be opened for another reason than an invalid id
+/// (e.g. access denied) counts as running.
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain Win32 calls; the opened handle is closed exactly once.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let queried = GetExitCodeProcess(process, &mut code) != 0;
+        CloseHandle(process);
+        !queried || code == STILL_ACTIVE as u32
+    }
+}
+
+// Liveness is not probed elsewhere: every owner counts as running.
+#[cfg(not(any(unix, windows)))]
 fn local_host_name() -> Option<String> {
     None
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn process_alive(_pid: u32) -> bool {
     true
 }
@@ -865,7 +893,9 @@ mod tests {
         // Block 0: chunk 4 owned by a dead local pid, chunk 5 by nobody.
         std::fs::write(path(STACK_ALIGN_WIP, 0), b"4 0 1\n5 1 1\n").unwrap();
         // Block 1: chunk 2 owned by a live local process (pid 1 always
-        // exists) and chunk 3 by a worker on another host.
+        // exists on Unix, pid 4 is the Windows System process) and chunk 3
+        // by a worker on another host.
+        let live = if cfg!(windows) { 4 } else { 1 };
         std::fs::write(path(STACK_ALIGN_WIP, 1), b"2 0 1\n3 1 1\n").unwrap();
         // Block 2: joined already.
         std::fs::write(path(STACK_ALIGN_WIP, 2), b"0 0 1\n").unwrap();
@@ -878,7 +908,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            root.join("parallelizer").join(format!("log_{host}_1")),
+            root.join("parallelizer").join(format!("log_{host}_{live}")),
             "1 SEARCH BEGIN 1 1\n2 SEARCH END 1 1\n3 SEARCH BEGIN 1 2\n",
         )
         .unwrap();
@@ -889,7 +919,7 @@ mod tests {
         .unwrap();
         let blocks = interrupted_blocks(&root).unwrap();
         let chunks = |query, count| Interrupted::Chunks { query, count };
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             assert_eq!(blocks, vec![chunks(0, 2)]);
         } else {
             assert_eq!(blocks, vec![chunks(0, 1)]);

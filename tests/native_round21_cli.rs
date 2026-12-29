@@ -10,6 +10,10 @@
 //!   tantan soft-masked letters.
 //! - `selfpair.faa`: two sequences sharing a single sensitive-mode seed.
 
+#[path = "support/source_startup.rs"]
+mod source_startup;
+
+use source_startup::source_file_stdout_text as stdout_text;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -95,7 +99,7 @@ fn realign_on_dmnd_ignores_stored_seg_mask_bit() {
         args.extend(fields);
         outputs.push(run(&dir, &args));
     }
-    assert_eq!(outputs[0], "qq\ttt\t1017\t77\t93.0\t1094\n");
+    assert_eq!(outputs[0], stdout_text("qq\ttt\t1017\t77\t93.0\t1094\n"));
     assert_eq!(outputs[0], outputs[1]);
 }
 
@@ -114,7 +118,7 @@ fn realign_rows_with_int32_traceback_keep_upstream_order() {
             "sseqid", "positive", "score",
         ],
     );
-    assert_eq!(out, std::fs::read_to_string(data("long0_upstream.tsv")).unwrap());
+    assert_eq!(out, stdout_text(&std::fs::read_to_string(data("long0_upstream.tsv")).unwrap()));
 }
 
 /// OF2-3: the SEED_MASK extension left of soft-masked spans grows with each
@@ -135,7 +139,7 @@ fn soft_tantan_seed_mask_extension_per_shape() {
         args.extend_from_slice(extra);
         run(&dir, &args)
     };
-    let hit = "f5_m2\tf5_m0\t180\n";
+    let hit = stdout_text("f5_m2\tf5_m0\t180\n");
     assert_eq!(search(&["-c", "1"]), hit);
     assert_eq!(search(&["-c", "1", "--shapes", "2"]), hit);
     assert_eq!(search(&["-c", "1", "--sensitive"]), hit);
@@ -157,5 +161,5 @@ fn self_cluster_ungapped_filter_masks_target_letters() {
         &dir,
         &["cluster", "-d", &input, "-p", "1", "-t", &tmp, "--approx-id", "0", "--cluster-steps", "sensitive"],
     );
-    assert_eq!(out, "f2_m4\tf2_m2\nf2_m4\tf2_m4\n");
+    assert_eq!(out, stdout_text("f2_m4\tf2_m2\nf2_m4\tf2_m4\n"));
 }

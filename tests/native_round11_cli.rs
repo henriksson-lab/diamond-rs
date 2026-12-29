@@ -1,5 +1,9 @@
 //! Round 11 audit regressions exercised through the executable.
 
+#[path = "support/source_startup.rs"]
+mod source_startup;
+
+use source_startup::source_file_stdout_text as stdout_text;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -385,9 +389,13 @@ fn json_output_is_valid_json() {
         "\t\"sskingdoms\":[\"Bacteria\"],\n",
         "\t\"sallseqid\":[\"A1\",\"A2\"],\n",
     ] {
-        assert!(text.contains(line), "{line:?} missing in\n{text}");
+        let line = stdout_text(line);
+        assert!(text.contains(&line), "{line:?} missing in\n{text}");
     }
-    assert!(text.contains("\t\"qtitle\":\"q \\\"t\\\"\\u0009x\\u0002y\\u00ff\",\n"), "{text}");
+    assert!(
+        text.contains(&stdout_text("\t\"qtitle\":\"q \\\"t\\\"\\u0009x\\u0002y\\u00ff\",\n")),
+        "{text}"
+    );
 }
 
 /// OP-1: blocked search with `--unal 1` wrote a tabular line for an

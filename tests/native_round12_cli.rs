@@ -1,5 +1,9 @@
 //! Round 12 audit regressions exercised through the executable.
 
+#[path = "support/source_startup.rs"]
+mod source_startup;
+
+use source_startup::{source_console_text, source_file_stdout_text as stdout_text};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -164,14 +168,14 @@ fn json_writes_null_for_non_finite_values_and_skips_headers() {
         dir.path(),
         &["view", "-a", "d.daa", "--quiet", "-f", "6", "qseqid", "normalized_bitscore"],
     );
-    assert!(String::from_utf8(tabular).unwrap().starts_with("q\tinf\n"));
+    assert!(String::from_utf8(tabular).unwrap().starts_with(&stdout_text("q\tinf\n")));
 
     let base = [
         "blastp", "-q", "q.faa", "-d", "r.faa", "-p", "1", "--quiet", "-f", "104", "qseqid",
         "sseqid", "score",
     ];
     let plain = run_ok(dir.path(), &base);
-    assert!(plain.starts_with(b"[\n"));
+    assert!(plain.starts_with(stdout_text("[\n").as_bytes()));
     for header in ["verbose", "simple"] {
         let mut args = base.to_vec();
         args.extend_from_slice(&["--header", header]);
@@ -180,7 +184,8 @@ fn json_writes_null_for_non_finite_values_and_skips_headers() {
     let mut tab = base.to_vec();
     tab[9] = "6";
     tab.extend_from_slice(&["--header", "simple"]);
-    assert!(run_ok(dir.path(), &tab).starts_with(b"qseqid\tsseqid\tscore\n"));
+    assert!(run_ok(dir.path(), &tab)
+        .starts_with(stdout_text("qseqid\tsseqid\tscore\n").as_bytes()));
 }
 
 /// CP-1: the clustering workflows require --db (upstream
@@ -245,7 +250,11 @@ fn makedb_ends_title_at_nul_byte() {
         std::fs::read(dir.join("cut.dmnd")).unwrap()
     );
     let getseq = run_ok(dir.path(), &["getseq", "-d", "nul.dmnd", "--quiet"]);
-    assert!(getseq.starts_with(b">A nul\n"), "{}", String::from_utf8_lossy(&getseq));
+    assert!(
+        getseq.starts_with(stdout_text(">A nul\n").as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&getseq)
+    );
 }
 
 /// The --ext help line lists upstream's text (config.cpp:261); `none` is
@@ -256,7 +265,10 @@ fn ext_help_line_matches_upstream() {
     let output = diamond(dir.path(), &["blastp"]);
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
-    assert!(text.contains("Extension mode (banded-fast/banded-slow/full)\n"), "{text}");
+    assert!(
+        text.contains(&source_console_text("Extension mode (banded-fast/banded-slow/full)\n")),
+        "{text}"
+    );
     assert!(!text.contains("global/none"), "{text}");
 }
 

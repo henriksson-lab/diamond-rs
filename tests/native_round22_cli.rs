@@ -6,6 +6,10 @@
 //!   occurs at both copies (the copy extended is a tie-order choice).
 //! - `cf2_pair.faa`: two identical sequences ending in a 32-residue poly-R run.
 
+#[path = "support/source_startup.rs"]
+mod source_startup;
+
+use source_startup::source_file_stdout_text as stdout_text;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -94,7 +98,7 @@ fn lin_stage1_sketch_tie_order_keeps_sequence_order() {
                 "qend", "sstart", "send", "bitscore",
             ],
         );
-        assert_eq!(out, "f1_m25\tf1_m18\t10\t70\t1\t61\t107\n");
+        assert_eq!(out, stdout_text("f1_m25\tf1_m18\t10\t70\t1\t61\t107\n"));
         let out = run(
             &dir,
             &[
@@ -102,7 +106,7 @@ fn lin_stage1_sketch_tie_order_keeps_sequence_order() {
                 "faster_lin", "-p", threads,
             ],
         );
-        assert_eq!(out, "f1_m25\tf1_m18\nf1_m25\tf1_m25\n");
+        assert_eq!(out, stdout_text("f1_m25\tf1_m18\nf1_m25\tf1_m25\n"));
     }
 }
 
@@ -115,5 +119,5 @@ fn cluster_masking_seg_keeps_hard_mask_in_self_search() {
     let tmp = dir.str("");
     let pair = data("cf2_pair.faa");
     let out = run(&dir, &["cluster", "-d", &pair, "-t", &tmp, "--masking", "seg", "-p", "1"]);
-    assert_eq!(out, "f1_m12\tf1_m12\nf1_m12_dup\tf1_m12_dup\n");
+    assert_eq!(out, stdout_text("f1_m12\tf1_m12\nf1_m12_dup\tf1_m12_dup\n"));
 }

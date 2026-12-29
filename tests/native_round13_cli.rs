@@ -1,5 +1,9 @@
 //! Round 13 audit regressions exercised through the executable.
 
+#[path = "support/source_startup.rs"]
+mod source_startup;
+
+use source_startup::source_file_stdout_text as stdout_text;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -74,8 +78,10 @@ fn blastx_band_uses_frame_zero_length() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "q9\td261\t50.8\t65\t3\t1\t83\t277\t175\t210\t2.05e-15\t56.2\t\
-         ILAY1TV18L-L-R-R-L-L-L-E-L-L-R-R-R-L-L-E-R-R-R-D-R-D-R-L-L-D-D-D-L-14\n"
+        stdout_text(
+            "q9\td261\t50.8\t65\t3\t1\t83\t277\t175\t210\t2.05e-15\t56.2\t\
+             ILAY1TV18L-L-R-R-L-L-L-E-L-L-R-R-R-L-L-E-R-R-R-D-R-D-R-L-L-D-D-D-L-14\n"
+        )
     );
 }
 
@@ -140,7 +146,7 @@ fn clustering_cleans_blank_and_space_led_titles() {
             let out = run_ok(dir.path(), &[command, "-d", db, "-p", "1"]);
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout),
-                format!("t2\tt1\nt2\tt2\nt2\t{member}\n"),
+                stdout_text(&format!("t2\tt1\nt2\tt2\nt2\t{member}\n")),
                 "{command} {db}"
             );
             let stderr = String::from_utf8_lossy(&out.stderr);

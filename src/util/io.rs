@@ -1766,6 +1766,13 @@ fn stdout_daa_state() -> StdoutDaaState {
         if kind != FILE_TYPE_DISK {
             return StdoutDaaState::NotSeekable;
         }
+        // An append-only handle (FILE_APPEND_DATA without FILE_WRITE_DATA,
+        // e.g. Rust's `OpenOptions::append` or CreateFile with
+        // FILE_APPEND_DATA) writes every byte at the end, so the header
+        // patch would land after the records: the Windows form of O_APPEND.
+        if windows_append_only(&handle) {
+            return StdoutDaaState::Append;
+        }
         // cmd's `>>` opens the file and moves to its end, so an appended
         // non-empty file shows up as a non-zero position.
         match std::fs::File::from(handle).stream_position() {
@@ -1778,4 +1785,33 @@ fn stdout_daa_state() -> StdoutDaaState {
     {
         StdoutDaaState::NotSeekable
     }
+}
+
+/// Whether `handle` was opened for appending only: its granted access holds
+/// FILE_APPEND_DATA but not FILE_WRITE_DATA. A failed query counts as not
+/// append-only (the position check still applies).
+#[cfg(windows)]
+fn windows_append_only(handle: &std::os::windows::io::OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileAccessInformation, NtQueryInformationFile, FILE_ACCESS_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_DATA};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut access = FILE_ACCESS_INFORMATION::default();
+    // SAFETY: the handle is owned and valid; both out-pointers refer to live,
+    // correctly sized locals for the duration of the call.
+    let result = unsafe {
+        NtQueryInformationFile(
+            handle.as_raw_handle() as _,
+            &mut status,
+            (&mut access as *mut FILE_ACCESS_INFORMATION).cast(),
+            std::mem::size_of::<FILE_ACCESS_INFORMATION>() as u32,
+            FileAccessInformation,
+        )
+    };
+    result >= 0
+        && access.AccessFlags & FILE_APPEND_DATA != 0
+        && access.AccessFlags & FILE_WRITE_DATA == 0
 }

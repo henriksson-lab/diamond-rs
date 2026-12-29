@@ -4489,3 +4489,67 @@ the base d093656, upstream 2.1.24 and the work in progress.
   new test). `cargo build --all-targets --all-features -j 2` and `cargo
   check --target x86_64-apple-darwin --all-targets -j 2` succeed with no new
   warnings.
+
+### Windows CI fixes
+The Windows x86-64 (MSVC) job of the CI run of 459ae72 had 18 failing
+tests. `.gitattributes` already keeps `tests/data/**` byte-exact
+(`-text`), so no fixture was converted on checkout; every remaining cause
+is below. Nothing changes on Unix.
+
+- **Already fixed in 0602464** (failed on the other x86 hosts too):
+  `semi_global_i32_trace_matches_narrow_semi_global_tiers` (AVX2 run
+  encoding), `native_realign_matches_upstream_blocks_modes_fields_and_lane_refills`
+  (split-block tie order) and the row order of
+  `realign_rows_with_int32_traceback_keep_upstream_order` (`ORDER_CHANNELS`).
+- **CRLF on standard output: test assumption, not a port bug.** Upstream's
+  `OutputFile`/`FileSink` with an empty name writes to the CRT `stdout`,
+  which MSVC opens in text mode (upstream never calls `_setmode`), so
+  tabular, JSON, `getseq` and clustering output on stdout ends lines with
+  `\r\n`; `cout` help text is the same. The port deliberately reproduces
+  this (`OwnedCstdio::standard_output`, `util/io/console.rs`); named `-o`
+  files ("wb") keep `\n`. The tests now pass their expected text through
+  `tests/support/source_startup.rs` (`source_file_stdout_text` for
+  FileSink stdout, `source_console_text` for help), as the older native
+  suites already did: `json_output_is_valid_json`,
+  `json_writes_null_for_non_finite_values_and_skips_headers`,
+  `makedb_ends_title_at_nul_byte`, `ext_help_line_matches_upstream`,
+  `blastx_band_uses_frame_zero_length`,
+  `clustering_cleans_blank_and_space_led_titles`,
+  `frameshift_hsp_length_is_the_same_in_blocked_and_view_output`,
+  `realign_on_dmnd_ignores_stored_seg_mask_bit`,
+  `realign_rows_with_int32_traceback_keep_upstream_order`,
+  `soft_tantan_seed_mask_extension_per_shape`,
+  `self_cluster_ungapped_filter_masks_target_letters`,
+  `cluster_masking_seg_keeps_hard_mask_in_self_search`,
+  `lin_stage1_sketch_tie_order_keeps_sequence_order`.
+- **`daa_stdout_refuses_append_mode_and_non_zero_offset`: real gap.** On
+  Windows the append check only looked at the position, so an empty file
+  opened append-only (`OpenOptions::append`, FILE_APPEND_DATA without
+  FILE_WRITE_DATA) passed and the DAA header patch would have landed at the
+  end (upstream writes such a corrupt file). `stdout_daa_state` now queries
+  the handle's granted access (`NtQueryInformationFile`,
+  `FileAccessInformation`; windows-sys feature `Wdk_Storage_FileSystem`,
+  no new crate) and reports `Append`. cmd's `>>` (write access, positioned
+  at the end) is still caught by the position check.
+- **`interrupted_join_is_recoverable_and_bad_query_ids_are_errors`: real
+  gap.** Worker liveness was not probed off Unix (every owner counted as
+  running), so the interrupted-join/chunk warnings never appeared on
+  Windows. `run::multiprocessing` now has Windows `local_host_name` (the
+  same `HOSTNAME`/`COMPUTERNAME`/`localhost` host as the worker id, shared
+  as `parallelizer::native_host_name`) and `process_alive` (`OpenProcess`
+  + `GetExitCodeProcess == STILL_ACTIVE`; an id that cannot be opened for
+  another reason than ERROR_INVALID_PARAMETER counts as alive). The unit
+  test uses pid 4 (System) as its live process on Windows. Windows manifest
+  job ids now carry the host name too (an opaque token).
+- **`scale_probabilities_state_and_rng_match_fixture`: libm difference,
+  accepted.** `asymmetric3.transpose` lambda was 2 ULP off: `f64::exp`/`ln`
+  come from the MSVC runtime, and the tantan bisection's final bits follow
+  them. Per the "no C++ library emulation" policy this is not emulated; on
+  Windows only, lambda and probabilities are compared to a relative 1e-10
+  (bad state and RNG continuation stay exact); other targets keep exact
+  bits.
+- **Verification.** `cargo check --target x86_64-pc-windows-msvc
+  --all-targets` type-checks locally (C build scripts stubbed with a no-op
+  compiler, scratch `work/fix44/fakecc.sh`); no new warnings. Runtime
+  behaviour of every Windows fix (CRLF expectations, append-only detection,
+  liveness probe, libm tolerance) is verified only by CI.
