@@ -4917,9 +4917,9 @@ the `ORDER_CHANNELS` decision (one full-matrix order for every level).
   162-case round 1 set incl. the long `e1`/`e2` proteins, which contain
   ambiguous letters, with CBS 0-4 and custom matrices) is byte-identical to
   the round 2 build at NEON, `DIAMOND_SIMD=generic` and Rosetta SSE4.1
-  (NEON = generic = SSE4.1). Rosetta generic runs the same `Portable`
-  profile kernel as arm64 generic; its CLI run (hours under emulation) was
-  not completed before the commit, its lib tests pass.
+  (NEON = generic = SSE4.1), and under Rosetta at generic (blastx `--swipe
+  -p 1` exceeded the 300 s case timeout once; rerun with 1500 s it is
+  identical).
 - Verification: `cargo test --release -j 4 --no-fail-fast` 2194 passed, 0
   failed, same with `DIAMOND_SIMD=generic`; Rosetta `cargo test --release
   --target x86_64-apple-darwin --lib -j 2` 2053 passed (also with
