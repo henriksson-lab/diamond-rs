@@ -2071,7 +2071,20 @@ fn dispatch_swipe_with_scratch(
             for lane in 0..lane_count {
                 subjects[lane] = lanes[lane].subject;
             }
-            let batch = if p.flags.any(Flags::FULL_MATRIX) {
+            // The 32-bit bin (upstream `swipe<int32_t>`) holds the targets
+            // that saturated the word tier or are known to score beyond it:
+            // a word batch would mostly saturate again and every saturated
+            // lane is recomputed below anyway, so local banded targets go
+            // straight to the 32-bit recurrence, whose score equals the word
+            // lane's wherever that does not saturate (round 27). Semi-global
+            // batches keep the word attempt (their scalar fallback differs).
+            let skip_word_tier = !p.flags.any(Flags::FULL_MATRIX)
+                && !p.flags.any(Flags::SEMI_GLOBAL)
+                && p.swipe_bin >= 0
+                && p.swipe_bin as usize % SCORE_BINS == 2;
+            let batch = if skip_word_tier {
+                None
+            } else if p.flags.any(Flags::FULL_MATRIX) {
                 simd_score::score_full_batch_avx2(
                     p.query,
                     &subjects[..lane_count],

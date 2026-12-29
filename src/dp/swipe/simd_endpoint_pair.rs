@@ -109,9 +109,11 @@ pub(super) trait Vector: Copy {
     /// Overwrites one lane in place.
     #[inline(always)]
     fn set_lane(&mut self, lane: usize, value: Self::L) {
-        debug_assert!(lane < Self::LANES);
-        // SAFETY: both vector types are `repr(C)` pairs of 128-bit registers
-        // holding exactly `LANES` contiguous `L` values.
+        // Once per refilled lane, not per cell.
+        assert!(lane < Self::LANES);
+        // SAFETY: every implementor is a `repr(C)` type holding exactly
+        // `LANES` contiguous `L` values (a pair of 128-bit registers, one
+        // register, or an array), and `lane < LANES`.
         unsafe { *(self as *mut Self as *mut Self::L).add(lane) = value }
     }
     /// Standard-matrix profile, built exactly as the AVX2 pshufb profile.
@@ -497,6 +499,313 @@ impl Vector for V16 {
                     arch::_mm_subs_epi16(words_lo, bias),
                     arch::_mm_subs_epi16(words_hi, bias),
                 );
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
+        matrix.matrix16()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i16 {
+        value as i16
+    }
+}
+
+/// One 128-bit register holding 16 signed byte lanes: [`V8`] for batches of
+/// at most 16 targets. Lanes are independent, so a batch gives the same
+/// per-target results in either width; only the batch composition (chosen by
+/// the caller in AVX2-sized chunks, C-2) matters.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct H8(arch::int8x16_t);
+
+/// One 128-bit register holding 8 signed word lanes: [`V16`] for batches of
+/// at most 8 targets.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct H16(arch::int16x8_t);
+
+/// One SSE register holding 16 signed byte lanes (see the NEON `H8`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct H8(arch::__m128i);
+
+/// One SSE register holding 8 signed word lanes (see the NEON `H16`).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct H16(arch::__m128i);
+
+// SAFETY (all intrinsic calls below): NEON is a mandatory AArch64 feature;
+// pointer loads/stores stay inside the fixed-size arrays they are taken from
+// (16 bytes from offset 0 of a 32-entry array).
+#[cfg(target_arch = "aarch64")]
+#[allow(unused_unsafe)]
+impl Vector for H8 {
+    type L = i8;
+    const LANES: usize = 16;
+    #[inline(always)]
+    fn splat(value: i8) -> Self {
+        unsafe { H8(arch::vdupq_n_s8(value)) }
+    }
+    #[inline(always)]
+    fn load(values: &[i8; 32]) -> Self {
+        unsafe { H8(arch::vld1q_s8(values.as_ptr())) }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i8; 32]) {
+        unsafe { arch::vst1q_s8(out.as_mut_ptr(), self.0) }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { H8(arch::vqaddq_s8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { H8(arch::vqsubq_s8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { H8(arch::vmaxq_s8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { H8(arch::vandq_s8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        unsafe { H8(arch::vbslq_s8(arch::vceqq_s8(a.0, b.0), value.0, current.0)) }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.half_score8, &mut scratch.half_hgap8)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        // The first register of the `V8` profile.
+        let low = matrix.matrix8_low();
+        let high = matrix.matrix8_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let idx = arch::vld1q_u8(subject.as_ptr());
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let table = arch::int8x16x2_t(
+                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
+                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
+                );
+                *slot = H8(arch::vqtbl2q_s8(table, idx));
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
+        matrix.matrix8()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i8 {
+        value
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unused_unsafe)]
+impl Vector for H16 {
+    type L = i16;
+    const LANES: usize = 8;
+    #[inline(always)]
+    fn splat(value: i16) -> Self {
+        unsafe { H16(arch::vdupq_n_s16(value)) }
+    }
+    #[inline(always)]
+    fn load(values: &[i16; 32]) -> Self {
+        unsafe { H16(arch::vld1q_s16(values.as_ptr())) }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i16; 32]) {
+        unsafe { arch::vst1q_s16(out.as_mut_ptr(), self.0) }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { H16(arch::vqaddq_s16(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { H16(arch::vqsubq_s16(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { H16(arch::vmaxq_s16(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { H16(arch::vandq_s16(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        unsafe { H16(arch::vbslq_s16(arch::vceqq_s16(a.0, b.0), value.0, current.0)) }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.half_score16, &mut scratch.half_hgap16)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        // The first register of the `V16` profile.
+        let low = matrix.matrix8u_low();
+        let high = matrix.matrix8u_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let bias = arch::vdupq_n_s16(matrix.bias() as i16);
+            let idx = arch::vld1q_u8(subject.as_ptr());
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let table = arch::int8x16x2_t(
+                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
+                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
+                );
+                let unsigned = arch::vreinterpretq_u8_s8(arch::vqtbl2q_s8(table, idx));
+                let lo = arch::vreinterpretq_s16_u16(arch::vmovl_u8(arch::vget_low_u8(unsigned)));
+                *slot = H16(arch::vqsubq_s16(lo, bias));
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
+        matrix.matrix16()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i16 {
+        value as i16
+    }
+}
+
+// SAFETY (all intrinsic calls below): as for `V8`/`V16` on x86, only reached
+// from the `sse4.1` entry points; loads/stores take 16 bytes from offset 0
+// of 32-entry arrays.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl Vector for H8 {
+    type L = i8;
+    const LANES: usize = 16;
+    #[inline(always)]
+    fn splat(value: i8) -> Self {
+        unsafe { H8(arch::_mm_set1_epi8(value)) }
+    }
+    #[inline(always)]
+    fn load(values: &[i8; 32]) -> Self {
+        unsafe { H8(arch::_mm_loadu_si128(values.as_ptr().cast())) }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i8; 32]) {
+        unsafe { arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0) }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { H8(arch::_mm_adds_epi8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { H8(arch::_mm_subs_epi8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { H8(arch::_mm_max_epi8(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { H8(arch::_mm_and_si128(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        unsafe { H8(arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi8(a.0, b.0))) }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.half_score8, &mut scratch.half_hgap8)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        let low = matrix.matrix8_low();
+        let high = matrix.matrix8_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let idx = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
+                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
+                *slot = H8(sse_lookup(lo, hi, idx));
+            }
+        }
+        profile
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
+        matrix.matrix8()[ql * 32 + sl]
+    }
+    #[inline(always)]
+    fn from_i8(value: i8) -> i8 {
+        value
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl Vector for H16 {
+    type L = i16;
+    const LANES: usize = 8;
+    #[inline(always)]
+    fn splat(value: i16) -> Self {
+        unsafe { H16(arch::_mm_set1_epi16(value)) }
+    }
+    #[inline(always)]
+    fn load(values: &[i16; 32]) -> Self {
+        unsafe { H16(arch::_mm_loadu_si128(values.as_ptr().cast())) }
+    }
+    #[inline(always)]
+    fn store(self, out: &mut [i16; 32]) {
+        unsafe { arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0) }
+    }
+    #[inline(always)]
+    fn adds(self, o: Self) -> Self {
+        unsafe { H16(arch::_mm_adds_epi16(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn subs(self, o: Self) -> Self {
+        unsafe { H16(arch::_mm_subs_epi16(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn max(self, o: Self) -> Self {
+        unsafe { H16(arch::_mm_max_epi16(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn and(self, o: Self) -> Self {
+        unsafe { H16(arch::_mm_and_si128(self.0, o.0)) }
+    }
+    #[inline(always)]
+    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
+        unsafe { H16(arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi16(a.0, b.0))) }
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
+        (&mut scratch.half_score16, &mut scratch.half_hgap16)
+    }
+    #[inline(always)]
+    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
+        let low = matrix.matrix8u_low();
+        let high = matrix.matrix8u_high();
+        let mut profile = [Self::splat(0); 32];
+        unsafe {
+            let bias = arch::_mm_set1_epi16(matrix.bias() as i16);
+            let idx = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
+            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
+                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
+                let words = arch::_mm_cvtepu8_epi16(sse_lookup(lo, hi, idx));
+                *slot = H16(arch::_mm_subs_epi16(words, bias));
             }
         }
         profile
@@ -1462,6 +1771,16 @@ pub(super) unsafe fn banded_i8(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
+    if targets.len() <= H8::LANES {
+        return dispatch_banded!(
+            H8,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            true,
+            (query, targets, matrix, cbs, scratch)
+        );
+    }
     dispatch_banded!(
         V8,
         semi_global,
@@ -1485,6 +1804,16 @@ pub(super) unsafe fn banded_i16(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
+    if targets.len() <= H16::LANES {
+        return dispatch_banded!(
+            H16,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            true,
+            (query, targets, matrix, cbs, scratch)
+        );
+    }
     dispatch_banded!(
         V16,
         semi_global,
@@ -1513,6 +1842,28 @@ pub(super) unsafe fn banded_score(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
+    // Batches that fit one register run on it (`H8`/`H16`): the same lanes
+    // and per-lane results at half the work.
+    if wide && targets.len() <= H16::LANES {
+        return dispatch_banded!(
+            H16,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            false,
+            (query, targets, matrix, cbs, scratch)
+        );
+    }
+    if !wide && targets.len() <= H8::LANES {
+        return dispatch_banded!(
+            H8,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            false,
+            (query, targets, matrix, cbs, scratch)
+        );
+    }
     if wide {
         dispatch_banded!(
             V16,
@@ -1548,6 +1899,16 @@ pub(super) unsafe fn full_i8(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
+    if targets.len() <= H8::LANES {
+        return dispatch8!(
+            full_impl,
+            H8,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            (query, targets, matrix, cbs, track_query, scratch)
+        );
+    }
     dispatch8!(
         full_impl,
         V8,
@@ -1572,6 +1933,16 @@ pub(super) unsafe fn full_i16(
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
     let standard = targets.iter().all(|target| target.matrix.is_none());
+    if targets.len() <= H16::LANES {
+        return dispatch8!(
+            full_impl,
+            H16,
+            semi_global,
+            !cbs.is_empty(),
+            standard,
+            (query, targets, matrix, cbs, track_query, scratch)
+        );
+    }
     dispatch8!(
         full_impl,
         V16,
@@ -1685,6 +2056,132 @@ mod stream_tests {
                         }
                     }
                     assert!(seen.iter().all(|&s| s), "case {case}: target not claimed");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+mod half_tests {
+    use super::*;
+
+    fn key(batch: &EndpointBatch) -> (Vec<(i32, i32, i32)>, u32) {
+        (
+            batch.endpoints[..batch.len]
+                .iter()
+                .map(|e| (e.score, e.query_end, e.subject_end))
+                .collect(),
+            batch.overflow_mask,
+        )
+    }
+
+    /// Round 27: a batch that fits one register (`H8`: 16 byte lanes,
+    /// `H16`: 8 word lanes) gives every lane exactly the endpoint and
+    /// saturation of the two-register kernel (`V8`/`V16`), for the banded
+    /// (row-tracking and score-only) and full-matrix kernels, local and
+    /// semi-global, with and without a query bias, adjusted matrices and
+    /// saturating targets.
+    #[test]
+    fn single_register_kernels_match_register_pairs() {
+        if !available() {
+            return;
+        }
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x27_ba1f_u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as u32
+        };
+        let adjusted = TargetMatrix::new(
+            (0..32 * 32).map(|k| ((k * 7 + 3) % 23) as i8 - 11).collect(),
+            -11,
+            11,
+        );
+        for case in 0..120 {
+            let qlen = 1 + next() as usize % 300;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 25) as Letter).collect();
+            let cbs: Vec<i8> = if case % 3 == 0 {
+                Vec::new()
+            } else {
+                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
+            };
+            let count = 1 + next() as usize % 16;
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|i| match i % 5 {
+                    // Query copies saturate the byte (and long ones the
+                    // word) tier.
+                    0 => query.repeat(1 + next() as usize % 3),
+                    _ => (0..1 + next() as usize % 400).map(|_| (next() % 25) as Letter).collect(),
+                })
+                .collect();
+            let targets: Vec<TraceTarget<'_>> = subjects
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let d_begin = -(next() as i32 % (s.len() as i32 + 8)) + 4;
+                    let width = 1 + next() as i32 % 64;
+                    TraceTarget {
+                        subject: s,
+                        d_begin,
+                        d_end: d_begin + width,
+                        matrix: (case % 4 == 1 && i % 2 == 0).then_some(&adjusted),
+                        matrix_scale: 1,
+                    }
+                })
+                .collect();
+            let full: Vec<TraceTarget<'_>> = subjects
+                .iter()
+                .map(|s| TraceTarget {
+                    subject: s,
+                    d_begin: -(s.len() as i32 - 1),
+                    d_end: qlen as i32,
+                    matrix: None,
+                    matrix_scale: 1,
+                })
+                .collect();
+            let standard = targets.iter().all(|t| t.matrix.is_none());
+            let has_cbs = !cbs.is_empty();
+            for semi in [false, true] {
+                let mut a = EndpointScratch::default();
+                let mut b = EndpointScratch::default();
+                let byte = &targets[..count.min(H8::LANES)];
+                let word = &targets[..count.min(H16::LANES)];
+                macro_rules! same_banded {
+                    ($half:ty, $pair:ty, $t:expr, $track:literal) => {{
+                        let x = dispatch_banded!($half, semi, has_cbs, standard, $track,
+                            (&query, $t, &matrix, &cbs, &mut a));
+                        let y = dispatch_banded!($pair, semi, has_cbs, standard, $track,
+                            (&query, $t, &matrix, &cbs, &mut b));
+                        let (x, y) = (key(&x), key(&y));
+                        if $track {
+                            assert_eq!(x, y, "case {case} semi {semi}");
+                        } else {
+                            // Score-only: end rows are not tracked.
+                            let s = |k: &(Vec<(i32, i32, i32)>, u32)| {
+                                (k.0.iter().map(|e| (e.0, e.2)).collect::<Vec<_>>(), k.1)
+                            };
+                            assert_eq!(s(&x), s(&y), "case {case} semi {semi}");
+                        }
+                    }};
+                }
+                same_banded!(H8, V8, byte, true);
+                same_banded!(H8, V8, byte, false);
+                same_banded!(H16, V16, word, true);
+                same_banded!(H16, V16, word, false);
+                let full_byte = &full[..count.min(H8::LANES)];
+                let full_word = &full[..count.min(H16::LANES)];
+                for track in [false, true] {
+                    let x = dispatch8!(full_impl, H8, semi, has_cbs, true,
+                        (&query, full_byte, &matrix, &cbs, track, &mut a));
+                    let y = dispatch8!(full_impl, V8, semi, has_cbs, true,
+                        (&query, full_byte, &matrix, &cbs, track, &mut b));
+                    assert_eq!(key(&x), key(&y), "full byte case {case} semi {semi}");
+                    let x = dispatch8!(full_impl, H16, semi, has_cbs, true,
+                        (&query, full_word, &matrix, &cbs, track, &mut a));
+                    let y = dispatch8!(full_impl, V16, semi, has_cbs, true,
+                        (&query, full_word, &matrix, &cbs, track, &mut b));
+                    assert_eq!(key(&x), key(&y), "full word case {case} semi {semi}");
                 }
             }
         }

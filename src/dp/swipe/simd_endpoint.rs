@@ -68,6 +68,14 @@ pub struct EndpointScratch {
     pair_score16: Vec<pair::V16>,
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     pair_hgap16: Vec<pair::V16>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    half_score8: Vec<pair::H8>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    half_hgap8: Vec<pair::H8>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    half_score16: Vec<pair::H16>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    half_hgap16: Vec<pair::H16>,
     portable_score8: Vec<pair::P8>,
     portable_hgap8: Vec<pair::P8>,
     portable_score16: Vec<pair::P16>,

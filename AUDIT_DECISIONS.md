@@ -4132,3 +4132,114 @@ Findings in `findings26/swipe-parity-fuzz.md` (SWP-1, SWP-2),
   warnings. x86_64 (Rosetta, SSE2/SSE4.1) release run of the 3-frame,
   banded-stat and batch-vs-alone tests: 18 passed.
 - No fixture changes.
+
+### Round 27 performance
+Goal: the two gaps left by round 25 (recluster fam2, long proteins at
+`-p 1`). Profiled with `sample` (1 ms) on the release builds of HEAD
+459ae72, upstream 2.1.24 and the work in progress, plus per-call timers in a
+scratch build (removed). Output is byte-identical to the HEAD build
+(`work/fix41/diamond.ref`) on `work/fix41/cases.txt`, `cases2.txt`,
+`cases3.txt` at `-p 1` and `cases_p2.txt`, `cases3.txt` at `-p 2` (blastp
+at every sensitivity, `--ext full/global`, `--swipe`, all fields, CBS 0-4,
+other matrices/gap penalties, `-f 0/100/101`, long and medium-long
+proteins incl. ind/ind2, blastx default/sensitive/`-F 15`/`--long-reads`/
+`--range-culling`, cluster, deepclust, linclust, recluster, realign); only
+the SAM `@PG CL:` line differs (output path). The `--max-swipe-dp` cases in
+those lists are rejected by both builds (`Invalid option`), as in round 25.
+
+- **PF-1: long proteins ran the word tier twice (fixed).** Per-call timers
+  on ind2 (6 queries x 1 target, 38 kaa x 30 kaa, band ~8.4k): every target
+  ran the score-only word kernel (`pair::banded_score`, 0.45 s) twice, then
+  the scalar 32-bit pass. The score-only branch of
+  `dispatch_swipe_with_scratch` ran the word batch in bin 2 as well; bin 2
+  holds the targets that saturated the word tier (or whose seed score is
+  beyond it), so the batch saturated again and the 32-bit recurrence
+  recomputed every lane. Upstream bin 2 runs `swipe<int32_t>` only (its
+  profile: one `ScoreVector<short>` and one `int` DummyRowCounter pass per
+  target). Local banded bin-2 targets now go straight to
+  `banded_sw_cbs_score`, which gives the word lane's score wherever that
+  does not saturate. Semi-global batches keep the word attempt (their
+  saturated-lane fallback is the local scalar score, unchanged).
+- **PF-2: single-register endpoint kernels (fixed).** The 128-bit endpoint
+  kernels (`simd_endpoint_pair.rs`) run register pairs (32 byte / 16 word
+  lanes) so that batches match AVX2 (C-2). A batch of at most 16 / 8 targets
+  now runs on one register (`H8`/`H16`) in `banded_i8/i16`, `banded_score`
+  and `full_i8/i16`: the same batch (the callers still form AVX2-sized
+  chunks), the same per-lane recurrence and results, half the vector work
+  (ind2: one target per batch). The refilling kernels are unchanged.
+- **PF-3: narrow traceback kernels (fixed).** recluster spends ~85 % of its
+  CPU in `trace_batch_i16` (upstream: `swipe<ScoreVector<short>>` with
+  `TracebackVectorMatrix`). Its DP cell count equals upstream's (a refill
+  simulation over the logged batches: 226.5 M vs 226.1 M vector cells; the
+  calls hold few targets), so the gap was per-cell cost:
+  - columns in which every target lane is live and inside its own band run
+    without lane masks (no selects, no mask loads); lanes without a target
+    compute values that are never read. In `trace_i16_core` the common case
+    (with the profile) is a separate loop `rows_i16_unmasked` that keeps
+    its constants in registers (45 instructions per row on NEON, was ~75
+    with spills and bounds checks);
+  - saturation is taken from the column maximum (`col_best == MAX`, the
+    same lanes as the per-cell test since masked cells hold `zero`);
+  - the trace flags use a bit insert (`vbsl` on NEON) instead of and/or;
+  - the byte tier tracks the last row of the column maximum in two word
+    vectors and merges into the best cell once per column (as the word
+    tier since round 25; same end cell as the per-cell rule, see the
+    comment there) instead of a branch per cell;
+  - the redundant query-range test per row is gone (`live_rows` already
+    restricts the rows);
+  - the trace bytes are recycled per thread (`TRACE_BUFFER`, buffers up to
+    4 MB kept): every cell the walk reads is written by the kernel, so no
+    clearing is needed. A fresh zeroed allocation per batch cost page
+    faults (sys 0.04 s -> 0.01 s on recluster). A 64 MB cap raised the RSS
+    of `--ext global` runs by up to 10 MB, so the cap is 4 MB (a batch of
+    eight 400-residue targets needs 1.3 MB); RSS is now unchanged.
+- **Not changed / remaining gap.** recluster is 0.62 s vs 0.58 s: the word
+  kernel is now at upstream's cost (389 vs 415 samples); the rest is the
+  byte tier (30-44 vs 12 samples), lone-target batches, which the port runs
+  through the scalar traceback recurrence (`banded_sw_table_range`, ~20
+  samples; upstream runs them in an 8-lane vector kernel), and the
+  traceback walk. A `#[inline(never)]` variant of `rows_i16_unmasked` was
+  slower (0.67 s) and was not kept. `long_q --very-sensitive` (1.28 s vs
+  1.07 s) was not investigated in this round.
+- Tests: `simd_endpoint::pair::half_tests::single_register_kernels_match_register_pairs`
+  (H8/H16 vs V8/V16 endpoints and overflow masks: banded row-tracking and
+  score-only, full matrix, local/semi-global, bias, adjusted matrices,
+  saturating targets), `simd_trace_narrow_portable::tests::unmasked_columns_and_column_best_match_scalar`
+  (longer full-matrix and banded batches, partial batches, low-complexity
+  ties, bias, vs the scalar traceback recurrence). Both also pass on
+  x86_64 (Rosetta, SSE2/SSE4.1) together with the existing narrow-trace,
+  saturation-column and banded-stat tests.
+- Measurements (user+sys CPU / max RSS, `-p 1` unless noted; before = HEAD
+  459ae72 build, upstream = the 2.1.24 C++ build, all three on the same
+  quieter machine (load ~2), so "before" is lower than round 25's table;
+  outputs identical in all three; `work/fix41/final.txt`; recluster and
+  ind2 pident repeated 5x/2x with the same result):
+
+  | case | before | after | upstream |
+  |---|---|---|---|
+  | ind2 `-f 6 qseqid sseqid pident` | 11.8 s / 17 MB | 9.3 s / 17 MB | 10.0 s / 13 MB |
+  | ind2 default | 12.3 s / 17 MB | 9.7 s / 17 MB | 10.6 s / 13 MB |
+  | ind2 default `-p 2` | 12.3 s / 21 MB | 9.7 s / 20 MB | 18.3 s / 19 MB |
+  | ind `--very-sensitive` | 1.53 s / 20 MB | 1.42 s / 20 MB | 1.48 s / 20 MB |
+  | long_q default | 0.58 s / 17 MB | 0.55 s / 17 MB | 0.56 s / 16 MB |
+  | long_q `--very-sensitive` | 1.33 s / 25 MB | 1.28 s / 25 MB | 1.07 s / 27 MB |
+  | long_q `--very-sensitive -p 2` | 1.35 s / 27 MB | 1.27 s / 27 MB | 1.80 s / 33 MB |
+  | long_q `--ext full` | 30.9 s / 25 MB | 30.8 s / 25 MB | 42.8 s / 16 MB |
+  | data4/long `--swipe`, score fields | 10.4 s / 15 MB | 10.4 s / 15 MB | 10.4 s / 12 MB |
+  | data4/long `--swipe` default | 16.0 s / 17 MB | 16.0 s / 17 MB | 28.3 s / 13 MB |
+  | data4/long `--ext full`, score fields | 13.6 s / 15 MB | 13.8 s / 15 MB | 13.9 s / 13 MB |
+  | data4/long `--ext full` default | 13.4 s / 16 MB | 13.3 s / 16 MB | 25.8 s / 13 MB |
+  | recluster fam2 | 0.91 s / 21 MB | 0.62 s / 20 MB | 0.58 s / 22 MB |
+
+  Short-protein blastp/blastx, cluster, deepclust and linclust are unchanged
+  (within noise, `work/fix41/diff_p1.txt`, `diff_p2.txt`).
+
+### Round 27 verification (performance)
+- `cargo test --release -j 4 --no-fail-fast`: 2185 passed, 0 failed (two
+  new tests). `cargo build --all-targets --all-features -j 4` and `cargo
+  check --target x86_64-apple-darwin --all-targets -j 2` succeed with no new
+  warnings (one pre-existing `unused_mut` in `trace_i16_core` removed).
+  x86_64 (Rosetta) release run of the two new tests and the narrow-trace,
+  saturation-column and banded-stat tests: 7 passed.
+- Byte diffs against the HEAD build as listed above: identical apart from
+  the SAM `@PG` line; the `-f 100` DAA files are identical.
