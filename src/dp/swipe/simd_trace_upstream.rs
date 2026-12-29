@@ -705,7 +705,7 @@ unsafe fn trace_i16_with_scratch<const SEMI_GLOBAL: bool>(
     scratch: &mut TraceRowScratch,
 ) -> (Vec<SwResult>, u32) {
     if targets.len() <= 6 {
-        if std::arch::is_x86_feature_detected!("bmi2") {
+        if crate::util::simd::bmi2() {
             trace_i16_dispatch::<SEMI_GLOBAL, true, false, true>(
                 query, targets, matrix, query_cbs, scratch,
             )
@@ -715,7 +715,7 @@ unsafe fn trace_i16_with_scratch<const SEMI_GLOBAL: bool>(
             )
         }
     } else if targets.len() <= 8 {
-        if std::arch::is_x86_feature_detected!("bmi2") {
+        if crate::util::simd::bmi2() {
             trace_i16_dispatch::<SEMI_GLOBAL, true, true, true>(
                 query, targets, matrix, query_cbs, scratch,
             )
@@ -1439,7 +1439,7 @@ mod tests {
 
     #[test]
     fn full_matrix_traceback_uses_query_rows_with_long_target_padding() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
@@ -1490,7 +1490,7 @@ mod tests {
 
     #[test]
     fn full_matrix_byte_traceback_promotes_a_query_exceeding_counter_range() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
@@ -1510,7 +1510,7 @@ mod tests {
 
     #[test]
     fn bmi2_trace_packings_match_portable() {
-        if !std::arch::is_x86_feature_detected!("bmi2") {
+        if !crate::util::simd::bmi2() {
             return;
         }
         let mut state = 0x9e37_79b9_u32;

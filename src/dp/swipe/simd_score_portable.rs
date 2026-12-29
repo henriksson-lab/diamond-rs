@@ -75,7 +75,7 @@ pub fn score_batch_portable_i16(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("ssse3") {
+        if crate::util::simd::ssse3() {
             // SAFETY: SSSE3 was detected at runtime. The implementation only
             // accesses slices after checking their bounds.
             return Some(unsafe {
@@ -102,7 +102,7 @@ pub fn score_batch_portable_i16(
                 }
             });
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             // SAFETY: SSE2 was detected at runtime.
             return Some(unsafe {
                 if semi_global {
@@ -133,7 +133,7 @@ pub fn score_batch_portable_i16(
 
     #[cfg(target_arch = "aarch64")]
     {
-        if !std::arch::is_aarch64_feature_detected!("neon") {
+        if !crate::util::simd::neon() {
             return None;
         }
         // SAFETY: NEON was detected at runtime.
@@ -195,7 +195,7 @@ pub fn score_full_batch_portable_i16(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("ssse3") {
+        if crate::util::simd::ssse3() {
             // SAFETY: SSSE3 was detected at runtime.
             return Some(unsafe {
                 if semi_global {
@@ -221,7 +221,7 @@ pub fn score_full_batch_portable_i16(
                 }
             });
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             // SAFETY: SSE2 was detected at runtime.
             return Some(unsafe {
                 if semi_global {
@@ -252,7 +252,7 @@ pub fn score_full_batch_portable_i16(
 
     #[cfg(target_arch = "aarch64")]
     {
-        if !std::arch::is_aarch64_feature_detected!("neon") {
+        if !crate::util::simd::neon() {
             return None;
         }
         // SAFETY: NEON was detected at runtime.
@@ -878,6 +878,10 @@ mod tests {
 
     #[test]
     fn randomized_portable_banded_matches_i32_scalar() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         random_cases(|query, targets, matrix, cbs| {
             let got = score_batch_portable_i16(
                 query,
@@ -894,6 +898,10 @@ mod tests {
 
     #[test]
     fn portable_i16_treats_seed_mask_as_lookup_only_metadata() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let query = vec![17; 12];
         let plain = vec![17; 12];
@@ -931,7 +939,7 @@ mod tests {
     fn randomized_explicit_sse2_and_ssse3_match_i32_scalar() {
         random_cases(|query, targets, matrix, cbs| {
             let subjects: Vec<&[Letter]> = targets.iter().map(|target| target.subject).collect();
-            if std::arch::is_x86_feature_detected!("sse2") {
+            if crate::util::simd::sse2() {
                 let got = unsafe {
                     score_batch_sse2_impl::<false>(
                         query,
@@ -957,7 +965,7 @@ mod tests {
                 };
                 assert_full_batch(query, targets, matrix, cbs, got);
             }
-            if std::arch::is_x86_feature_detected!("ssse3") {
+            if crate::util::simd::ssse3() {
                 let got = unsafe {
                     score_batch_ssse3_impl::<false>(
                         query,
@@ -988,6 +996,10 @@ mod tests {
 
     #[test]
     fn randomized_portable_full_matches_i32_scalar() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         random_cases(|query, targets, matrix, cbs| {
             let subjects: Vec<&[Letter]> = targets.iter().map(|target| target.subject).collect();
             let got = score_full_batch_portable_i16(
@@ -1005,6 +1017,10 @@ mod tests {
 
     #[test]
     fn reports_i16_overflow_per_lane() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let query = vec![17; 7_000];
         let long = vec![17; 7_000];
@@ -1036,6 +1052,10 @@ mod tests {
 
     #[test]
     fn semi_global_does_not_clamp_each_cell_to_zero() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let query: Vec<Letter> = b"011000010110111010111100000101"
             .iter()
@@ -1065,6 +1085,10 @@ mod tests {
 
     #[test]
     fn rejects_invalid_contract_inputs() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let query = [0];
         let target = ScoreTarget {

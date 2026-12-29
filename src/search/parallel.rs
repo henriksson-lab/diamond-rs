@@ -1292,16 +1292,17 @@ where
         // upgrade only the fingerprint sub-kernel to AVX-512: mixing ISA
         // namespaces is not the translated execution path and can also
         // trigger an AVX-512 frequency transition before AVX2 stage 2.
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             dispatch!(crate::search::hamming_filter::FP_AVX2);
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             dispatch!(crate::search::hamming_filter::FP_SSE2);
         }
     }
     #[cfg(target_arch = "aarch64")]
-    dispatch!(crate::search::hamming_filter::FP_NEON);
-    #[cfg(not(target_arch = "aarch64"))]
+    if crate::util::simd::neon() {
+        dispatch!(crate::search::hamming_filter::FP_NEON);
+    }
     dispatch!(crate::search::hamming_filter::FP_SCALAR);
 }
 

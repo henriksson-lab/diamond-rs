@@ -16,12 +16,12 @@ pub(crate) const CONSTRAINTS: usize = 2 * ALPHABET - 1;
 
 #[inline]
 pub(crate) fn available() -> bool {
-    std::is_x86_feature_detected!("sse2")
+    crate::util::simd::sse2()
 }
 
 #[inline]
 pub(crate) unsafe fn multiply_by_a(beta: f64, y: &mut [f64], alpha: f64, x: &[f64]) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         multiply_by_a_avx2(beta, y, alpha, x);
     } else {
         multiply_by_a_sse2(beta, y, alpha, x);
@@ -30,7 +30,7 @@ pub(crate) unsafe fn multiply_by_a(beta: f64, y: &mut [f64], alpha: f64, x: &[f6
 
 #[inline]
 pub(crate) unsafe fn scaled_symmetric_product(w: &mut [Vec<f64>], diagonal: &[f64]) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         scaled_symmetric_product_avx2(w, diagonal);
     } else {
         scaled_symmetric_product_sse2(w, diagonal);
@@ -181,7 +181,7 @@ unsafe fn multiply_by_a_sse2(beta: f64, y: &mut [f64], alpha: f64, x: &[f64]) {
 
 #[inline]
 pub(crate) unsafe fn multiply_by_a_transpose(beta: f64, y: &mut [f64], alpha: f64, x: &[f64]) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         multiply_by_a_transpose_avx2(beta, y, alpha, x);
     } else {
         multiply_by_a_transpose_sse2(beta, y, alpha, x);
@@ -250,7 +250,7 @@ unsafe fn multiply_by_a_transpose_sse2(beta: f64, y: &mut [f64], alpha: f64, x: 
 
 #[inline]
 pub(crate) unsafe fn dual_residuals(resids: &mut [f64], grads0: &[f64], grads1: &[f64], eta: f64) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         dual_residuals_avx2(resids, grads0, grads1, eta);
     } else {
         dual_residuals_sse2(resids, grads0, grads1, eta);
@@ -285,7 +285,7 @@ unsafe fn dual_residuals_sse2(resids: &mut [f64], grads0: &[f64], grads1: &[f64]
 
 #[inline]
 pub(crate) unsafe fn compute_scores(scores: &mut [f64], target: &[f64], row: &[f64], col: &[f64]) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         compute_scores_avx2(scores, target, row, col);
     } else {
         compute_scores_sse2(scores, target, row, col);
@@ -338,7 +338,7 @@ pub(crate) unsafe fn evaluate_re(
     q: &[f64],
     scores: &[f64],
 ) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         evaluate_re_avx2(values, grads0, grads1, x, q, scores);
     } else {
         evaluate_re_sse2(values, grads0, grads1, x, q, scores);
@@ -347,7 +347,7 @@ pub(crate) unsafe fn evaluate_re(
 
 #[inline]
 pub(crate) unsafe fn factor_lower(a: &mut [Vec<f64>]) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         factor_lower_avx2(a);
     } else {
         factor_lower_sse2(a);
@@ -442,7 +442,7 @@ unsafe fn factor_lower_sse2(a: &mut [Vec<f64>]) {
 
 #[inline]
 pub(crate) unsafe fn solve_lower(x: &mut [f64], l: &[Vec<f64>]) {
-    if std::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         solve_lower_avx2(x, l);
     } else {
         solve_lower_sse2(x, l);

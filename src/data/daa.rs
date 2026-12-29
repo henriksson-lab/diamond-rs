@@ -1649,7 +1649,13 @@ pub fn init_daa<W: Write>(writer: &mut W) -> io::Result<()> {
 /// Matches C++ `terminate_aln_block(writer, h2)`.
 pub fn terminate_aln_block<W: Write + Seek>(writer: &mut W, h2: &mut DaaHeader2) -> io::Result<()> {
     writer.write_all(&0u32.to_ne_bytes())?;
-    h2.block_size[0] = writer.stream_position()? - (DAA_HEADER1_SIZE + DAA_HEADER2_SIZE) as u64;
+    // Saturating: a seekable character device such as Linux /dev/null
+    // (accepted for DAA output to stdout, R12-RV-2) always reports position
+    // 0. Upstream's unsigned `tell() - header sizes` wraps there; the header
+    // is discarded by the device either way.
+    h2.block_size[0] = writer
+        .stream_position()?
+        .saturating_sub((DAA_HEADER1_SIZE + DAA_HEADER2_SIZE) as u64);
     Ok(())
 }
 
@@ -1830,6 +1836,32 @@ mod tests {
     use crate::util::interval::Interval;
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Linux /dev/null: every write succeeds and every position is 0.
+    struct PositionlessSink;
+    impl Write for PositionlessSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Seek for PositionlessSink {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn terminating_on_a_positionless_device_does_not_underflow() {
+        // CI (Linux, debug): `daa_stdout_accepts_dev_null` failed with
+        // "attempt to subtract with overflow" in `terminate_aln_block`.
+        let mut h2 = DaaHeader2::new();
+        terminate_aln_block(&mut PositionlessSink, &mut h2).unwrap();
+        assert_eq!(h2.block_size[0], 0);
+        write_header2(&mut PositionlessSink, &h2).unwrap();
+    }
 
     static DAA_TEST_FILE_ID: AtomicUsize = AtomicUsize::new(0);
 

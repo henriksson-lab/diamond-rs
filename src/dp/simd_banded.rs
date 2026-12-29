@@ -25,7 +25,7 @@ pub fn simd_banded_score(
 ) -> SimdBandedResult {
     #[cfg(target_arch = "x86_64")]
     {
-        if band_width >= 0 && is_x86_feature_detected!("sse4.1") {
+        if band_width >= 0 && crate::util::simd::sse41() {
             return unsafe {
                 simd_banded_sse41_i32(
                     query,

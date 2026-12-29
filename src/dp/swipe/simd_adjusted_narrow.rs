@@ -41,7 +41,7 @@ pub fn score_batch_avx2_i8(
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         // SAFETY: AVX2 is runtime detected; fixed arrays cover every lane.
         return Some(unsafe {
             if semi_global {
@@ -69,7 +69,7 @@ pub fn score_batch_avx2_i16(
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         // SAFETY: AVX2 is runtime detected; fixed arrays cover every lane.
         return Some(unsafe {
             if semi_global {
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn adjusted_narrow_tiers_treat_seed_mask_as_lookup_only_metadata() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();

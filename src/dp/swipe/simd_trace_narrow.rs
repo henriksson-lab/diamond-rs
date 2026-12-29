@@ -28,7 +28,7 @@ pub fn trace_batch_i8(
         return None;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         // SAFETY: AVX2 is runtime-detected and the kernel bounds every lane.
         let (results, overflow_mask) = unsafe {
             super::simd_trace_upstream::trace_i8(
@@ -61,7 +61,7 @@ pub fn trace_batch_i16(
         return None;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         // SAFETY: AVX2 is runtime-detected and the kernel bounds every lane.
         let (results, overflow_mask) = unsafe {
             super::simd_trace_upstream::trace_i16(

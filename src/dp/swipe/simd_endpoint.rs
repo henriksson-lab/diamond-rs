@@ -96,7 +96,7 @@ pub struct EndpointScratch {
 pub fn banded_pair_native() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        !std::arch::is_x86_feature_detected!("avx2") && pair::available()
+        !crate::util::simd::avx2() && pair::available()
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -177,7 +177,7 @@ pub fn endpoint_batch_avx2_i8(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             if !pair::available() {
                 return Some(pair::banded_portable_i8(query, targets, matrix, cbs, semi_global, scratch));
             }
@@ -269,7 +269,7 @@ pub fn endpoint_batch_avx2_i16(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             if !pair::available() {
                 return Some(pair::banded_portable_i16(query, targets, matrix, cbs, semi_global, scratch));
             }
@@ -327,6 +327,7 @@ pub fn endpoint_batch_avx2_i16(
 
 /// Upstream `full_swipe.h` no-trace byte tier. Unlike the banded kernel this
 /// walks exactly `query.len()` rows and starts every subject lane at column 0.
+#[cfg(test)]
 pub fn endpoint_full_batch_avx2_i8(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
@@ -378,7 +379,7 @@ pub(super) fn endpoint_full_batch_avx2_i8_with_row_counter(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             if !pair::available() {
                 return None;
             }
@@ -481,6 +482,7 @@ pub(super) fn endpoint_full_batch_avx2_i8_with_row_counter(
     }
 }
 
+#[cfg(test)]
 pub fn endpoint_full_batch_avx2_i16(
     query: &[Letter],
     targets: &[TraceTarget<'_>],
@@ -532,7 +534,7 @@ pub(super) fn endpoint_full_batch_avx2_i16_with_row_counter(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             if !pair::available() {
                 return None;
             }
@@ -661,7 +663,7 @@ pub(super) fn endpoint_full_many(
         // AVX2 hosts use the batched 256-bit kernels (callers replay the
         // refill order); others the 128-bit refilling kernel.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             return false;
         }
         if !pair::available() {
@@ -747,7 +749,7 @@ pub(super) fn endpoint_full_many_stream<'t>(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             return false;
         }
         if !pair::available() {
@@ -1835,8 +1837,7 @@ mod tests {
 
     #[test]
     fn randomized_true_i8_and_i16_match_independent_oracle() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1903,8 +1904,7 @@ mod tests {
 
     #[test]
     fn mixed_adjusted_lanes_keep_profiles_gaps_and_cbs_separate() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1948,8 +1948,7 @@ mod tests {
 
     #[test]
     fn shifted_and_unshifted_tiers_promote_at_upstream_limits() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1978,8 +1977,7 @@ mod tests {
 
     #[test]
     fn semi_global_does_not_add_a_per_cell_zero_clamp() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2009,8 +2007,7 @@ mod tests {
 
     #[test]
     fn shifted_i8_row_counter_wraps_clipped_offset_above_127() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2034,8 +2031,7 @@ mod tests {
 
     #[test]
     fn full_matrix_kernels_use_query_rows_and_match_oracle() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2174,8 +2170,7 @@ mod tests {
     /// that saturate both the byte and the word tier.
     #[test]
     fn full_matrix_kernels_match_scalar_model_on_random_and_saturating_input() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2355,8 +2350,7 @@ mod tests {
     /// score reaches the tier limit and match the oracle everywhere else.
     #[test]
     fn banded_kernels_saturate_at_tier_limits_on_random_input() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") && !pair::available() {
+        if !crate::util::simd::avx2() && !pair::available() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2657,7 +2651,7 @@ mod tests {
                 .map(|subject| ordinary(subject, -(subject.len() as i32 - 1), query.len() as i32))
                 .collect();
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            let refilling = !std::arch::is_x86_feature_detected!("avx2");
+            let refilling = !crate::util::simd::avx2();
             #[cfg(target_arch = "aarch64")]
             let refilling = true;
             assert_eq!(

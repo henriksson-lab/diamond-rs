@@ -204,7 +204,6 @@ pub fn mask_tantan_with_score_matrix(seq: &mut [Letter], score_matrix: &ScoreMat
 }
 
 /// Scalar forward step (generic fallback).
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn forward_step_scalar(
     f: &mut [f32; 50],
     d: &[f32; 50],
@@ -227,7 +226,6 @@ fn forward_step_scalar(
 }
 
 /// Scalar backward step (generic fallback).
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn backward_step_scalar(
     f: &mut [f32; 50],
     d: &[f32; 50],
@@ -293,9 +291,9 @@ fn forward_step(
     }
 
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: Advanced SIMD is mandatory on AArch64.
-        unsafe {
+    if crate::util::simd::neon() {
+        // SAFETY: NEON was detected.
+        return unsafe {
             super::tantan_simd::forward_step_neon(
                 f,
                 d,
@@ -306,12 +304,9 @@ fn forward_step(
                 b2b,
                 f_sum_prev,
             )
-        }
+        };
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        forward_step_scalar(f, d, e_seg, b, f2f, p_repeat_end, b2b, f_sum_prev)
-    }
+    forward_step_scalar(f, d, e_seg, b, f2f, p_repeat_end, b2b, f_sum_prev)
 }
 
 /// Advance the backward probabilities by one residue and return `tsum`.
@@ -345,19 +340,17 @@ fn backward_step(
     }
 
     #[cfg(target_arch = "aarch64")]
-    {
+    if crate::util::simd::neon() {
         // The architecture helper updates `b`; recover C++'s otherwise-unused
         // `tsum` from the defining equation, as in the AVX2 dispatch.
         let b_old = *b;
+        // SAFETY: NEON was detected.
         unsafe {
             super::tantan_simd::backward_step_neon(f, d, e_seg, b, f2f, p_repeat_end, b2b);
         }
-        *b - b2b * b_old
+        return *b - b2b * b_old;
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        backward_step_scalar(f, d, e_seg, b, f2f, p_repeat_end, b2b)
-    }
+    backward_step_scalar(f, d, e_seg, b, f2f, p_repeat_end, b2b)
 }
 
 /// Run the tantan forward-backward masker.
@@ -493,8 +486,11 @@ pub fn mask(
                     X86Backend::Scalar => f.iter_mut().for_each(|v| *v *= s),
                 }
                 #[cfg(target_arch = "aarch64")]
-                unsafe {
-                    super::tantan_simd::scale_neon(&mut f, s);
+                if crate::util::simd::neon() {
+                    // SAFETY: NEON was detected.
+                    unsafe { super::tantan_simd::scale_neon(&mut f, s) };
+                } else {
+                    f.iter_mut().for_each(|v| *v *= s);
                 }
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 for v in f.iter_mut() {
@@ -513,14 +509,16 @@ pub fn mask(
                 X86Backend::Sse => unsafe { super::tantan_simd::sum_sse(&f) },
                 X86Backend::Scalar => f.iter().sum::<f32>(),
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            #[cfg(not(target_arch = "aarch64"))]
-            {
+            #[cfg(target_arch = "aarch64")]
+            if crate::util::simd::neon() {
+                // SAFETY: NEON was detected.
+                unsafe { super::tantan_simd::sum_neon(&f) }
+            } else {
                 f.iter().sum::<f32>()
             }
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                super::tantan_simd::sum_neon(&f)
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                f.iter().sum::<f32>()
             }
         };
         let z = b * b2b + f_total * p_repeat_end;
@@ -544,8 +542,11 @@ pub fn mask(
                     X86Backend::Scalar => f.iter_mut().for_each(|v| *v *= s),
                 }
                 #[cfg(target_arch = "aarch64")]
-                unsafe {
-                    super::tantan_simd::scale_neon(&mut f, s);
+                if crate::util::simd::neon() {
+                    // SAFETY: NEON was detected.
+                    unsafe { super::tantan_simd::scale_neon(&mut f, s) };
+                } else {
+                    f.iter_mut().for_each(|v| *v *= s);
                 }
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 for v in f.iter_mut() {

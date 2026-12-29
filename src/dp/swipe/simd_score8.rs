@@ -10,6 +10,8 @@ use crate::stats::score_matrix::ScoreMatrix;
 pub struct BatchScores8 {
     pub scores: [i32; 32],
     pub overflow_mask: u32,
+    /// Lanes in use (kept for debugging; callers track their own count).
+    #[allow(dead_code)]
     pub len: usize,
 }
 
@@ -34,7 +36,7 @@ pub struct Scratch8 {
 pub fn available() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        return std::arch::is_x86_feature_detected!("avx2");
+        return crate::util::simd::avx2();
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
@@ -60,7 +62,7 @@ pub fn score_batch_avx2_i8(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return None;
         }
         // SAFETY: AVX2 was detected at runtime.
@@ -134,7 +136,7 @@ pub fn score_full_batch_avx2_i8(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return None;
         }
         // SAFETY: guarded by runtime AVX2 detection.
@@ -623,7 +625,7 @@ mod tests {
     #[test]
     fn randomized_i8_matches_scalar_or_marks_overflow() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -696,7 +698,7 @@ mod tests {
     #[test]
     fn randomized_full_i8_matches_scalar_or_marks_overflow() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -748,7 +750,7 @@ mod tests {
 
     #[test]
     fn semi_global_does_not_clamp_each_cell_to_zero() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -781,7 +783,7 @@ mod tests {
 
     #[test]
     fn avx2_profile_matches_matrix_for_every_alphabet_letter() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -814,7 +816,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();

@@ -734,7 +734,16 @@ The DP kernels and search workers use `std::arch` intrinsics with runtime detect
 - **SSE4.1**: 16-way parallel ungapped scoring
 - **AVX2**: 32-way parallel ungapped scoring
 - **AVX-512BW**: Translated/tested seed-search primitives; production uses them only when the whole upstream-equivalent worker selects that ISA
+- **NEON**: 128-bit kernels on AArch64
 - **Scalar fallback**: Works on all platforms
+
+Detection happens once, lazily, inside the library; callers never choose a
+level. For testing, the environment variable `DIAMOND_SIMD` can *lower* the
+level: `generic` (scalar code only), `sse4.1` or `avx2` on x86, `generic` or
+`neon` on ARM. It never enables a feature the CPU lacks, and unknown values
+are ignored. Every level gives the same output (the generic level is much
+slower); the Linux x86-64 CI job runs the test suite at each lower level
+(e.g. `DIAMOND_SIMD=generic cargo test`).
 
 ## Citation
 

@@ -1,5 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
+    /// Upstream's `Arch::None` (never selected by detection).
+    #[allow(dead_code)]
     None,
     Generic,
     Sse4_1,
@@ -15,6 +17,7 @@ pub const AVX2: i32 = 8;
 pub const AVX512: i32 = 16;
 pub const NEON: i32 = 32;
 
+#[cfg(test)]
 pub fn cpuid(info: &mut [i32; 4], info_type: i32) {
     #[cfg(target_arch = "x86")]
     {
@@ -76,6 +79,7 @@ pub fn flags() -> i32 {
     flags
 }
 
+/// The best SIMD level the CPU supports (runtime detection, no override).
 pub fn init_arch() -> Arch {
     let flags = flags();
     if flags & NEON != 0 {
@@ -93,9 +97,178 @@ pub fn init_arch() -> Arch {
     Arch::Generic
 }
 
+/// Upper bound on the SIMD level, from the `DIAMOND_SIMD` environment
+/// variable (a testing knob, read once). It can only lower the level the CPU
+/// supports, never raise it: every kernel still requires its runtime-detected
+/// CPU feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cap {
+    /// `generic`: no SIMD kernels at all (scalar code paths only).
+    Generic,
+    /// `sse4.1` (x86): SSE2/SSSE3/SSE4.1 kernels, no AVX2/BMI2/FMA/AVX-512.
+    Sse4_1,
+    /// `avx2` (x86): everything up to AVX2, no AVX-512.
+    Avx2,
+    /// No override (also `neon` on ARM): what the CPU supports.
+    Native,
+}
+
+fn parse_cap(value: Option<&str>) -> Cap {
+    let Some(value) = value else {
+        return Cap::Native;
+    };
+    let value = value.trim().to_ascii_lowercase();
+    let x86 = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
+    let arm = cfg!(any(target_arch = "aarch64", target_arch = "arm"));
+    match value.as_str() {
+        "generic" | "none" | "scalar" => Cap::Generic,
+        "sse4.1" | "sse4_1" | "sse41" if x86 => Cap::Sse4_1,
+        "avx2" if x86 => Cap::Avx2,
+        "neon" if arm => Cap::Native,
+        // Unknown values (or another architecture's level) are ignored.
+        _ => Cap::Native,
+    }
+}
+
+fn cap() -> Cap {
+    static CAP: std::sync::OnceLock<Cap> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_cap(std::env::var("DIAMOND_SIMD").ok().as_deref()))
+}
+
+fn capped(arch: Arch, cap: Cap) -> Arch {
+    match (cap, arch) {
+        (Cap::Generic, Arch::None) => Arch::None,
+        (Cap::Generic, _) => Arch::Generic,
+        (Cap::Sse4_1, Arch::Avx2 | Arch::Avx512) => Arch::Sse4_1,
+        (Cap::Avx2, Arch::Avx512) => Arch::Avx2,
+        (_, arch) => arch,
+    }
+}
+
+/// The SIMD level used by this process: the CPU's level (`init_arch`),
+/// lowered by `DIAMOND_SIMD` if set. Detected lazily and cached. Every SIMD
+/// dispatch decision in the crate goes through this module (`arch` and the
+/// feature predicates below), so the override reaches all kernels.
 pub fn arch() -> Arch {
     static ARCH: std::sync::OnceLock<Arch> = std::sync::OnceLock::new();
-    *ARCH.get_or_init(init_arch)
+    *ARCH.get_or_init(|| capped(init_arch(), cap()))
+}
+
+// Feature predicates for kernel dispatch. Each is true only if the CPU has
+// the feature (runtime detection) and the level cap allows it, so a kernel
+// compiled with `#[target_feature(enable = ...)]` for that feature is safe to
+// call when its predicate returns true.
+
+/// SSE2 kernels (x86): any level above `generic`.
+#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn sse2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        cap() > Cap::Generic && std::arch::is_x86_feature_detected!("sse2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// SSSE3 kernels (x86): level `sse4.1` or above.
+#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn ssse3() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        cap() >= Cap::Sse4_1 && std::arch::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// SSE4.1 kernels (x86): level `sse4.1` or above.
+#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn sse41() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        cap() >= Cap::Sse4_1 && std::arch::is_x86_feature_detected!("sse4.1")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// AVX2 kernels (x86): level `avx2` or above.
+#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn avx2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        cap() >= Cap::Avx2 && std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// BMI2 helpers of the AVX2 kernels (x86): level `avx2` or above.
+#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn bmi2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        cap() >= Cap::Avx2 && std::arch::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// FMA (x86): level `avx2` or above.
+#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn fma() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        cap() >= Cap::Avx2 && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// AVX-512BW kernels (x86): no override only.
+#[inline]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) fn avx512bw() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        cap() == Cap::Native && std::arch::is_x86_feature_detected!("avx512bw")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// NEON kernels (AArch64): any level above `generic`.
+#[inline]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn neon() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        cap() > Cap::Generic && std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
 }
 
 pub fn features() -> String {
@@ -132,7 +305,7 @@ pub fn transpose(data: &[&[i8]], n: usize, out: &mut [i8], width: usize) {
     assert!(data[..n].iter().all(|row| row.len() >= width));
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
-        if width == 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if width == 32 && avx2() {
             let mut pointers = [std::ptr::null(); 32];
             for (pointer, row) in pointers.iter_mut().zip(data.iter().take(n)) {
                 *pointer = row.as_ptr();
@@ -140,14 +313,14 @@ pub fn transpose(data: &[&[i8]], n: usize, out: &mut [i8], width: usize) {
             transpose_32_avx2(&pointers[..n], n, 0, out);
             return;
         }
-        if width == 16 && std::arch::is_x86_feature_detected!("sse2") {
+        if width == 16 && sse2() {
             transpose_16_sse2(data, n, out);
             return;
         }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        if width == 16 {
+        if width == 16 && neon() {
             transpose_16_neon(data, n, out);
             return;
         }
@@ -431,10 +604,12 @@ pub fn transpose_16(data: &[&[i8]], n: usize, out: &mut [i8]) {
     transpose(data, n, out, 16);
 }
 
+#[cfg(test)]
 pub fn transpose_32(data: &[&[i8]], n: usize, out: &mut [i8]) {
     transpose(data, n, out, 32);
 }
 
+#[cfg(test)]
 pub fn transpose_offset(data: &[&[i8]], n: usize, offset: isize, out: &mut [i8], width: usize) {
     assert!(offset >= 0);
     assert!(width == 16 || width == 32);
@@ -451,6 +626,7 @@ pub fn transpose_offset(data: &[&[i8]], n: usize, offset: isize, out: &mut [i8],
     }
 }
 
+#[cfg(test)]
 pub fn transpose_offset_i16(
     data: &[&[i16]],
     n: usize,
@@ -472,6 +648,7 @@ pub fn transpose_offset_i16(
     }
 }
 
+#[cfg(test)]
 pub fn transpose_offset_8bit_i16(data: &[&[i16]], n: usize, offset: isize, out: &mut [i16]) {
     assert!(offset >= 0);
     assert!(n <= 16);
@@ -482,22 +659,6 @@ pub fn transpose_offset_8bit_i16(data: &[&[i16]], n: usize, offset: isize, out: 
         assert!(data[row].len() >= start + 16);
         for col in 0..16 {
             out[col * 16 + row] = data[row][start + col] & 0xff;
-        }
-    }
-}
-
-pub mod dispatch_arch {
-    pub mod simd {
-        use std::marker::PhantomData;
-
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-        pub struct Vector<T> {
-            _marker: PhantomData<T>,
-        }
-
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-        pub struct Traits<T> {
-            _marker: PhantomData<T>,
         }
     }
 }
@@ -521,6 +682,44 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn simd_override_only_lowers_the_level() {
+        assert_eq!(parse_cap(None), Cap::Native);
+        assert_eq!(parse_cap(Some("generic")), Cap::Generic);
+        assert_eq!(parse_cap(Some(" Generic ")), Cap::Generic);
+        assert_eq!(parse_cap(Some("bogus")), Cap::Native);
+        assert_eq!(parse_cap(Some("")), Cap::Native);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            assert_eq!(parse_cap(Some("sse4.1")), Cap::Sse4_1);
+            assert_eq!(parse_cap(Some("avx2")), Cap::Avx2);
+            assert_eq!(parse_cap(Some("neon")), Cap::Native);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(parse_cap(Some("neon")), Cap::Native);
+            assert_eq!(parse_cap(Some("avx2")), Cap::Native);
+        }
+        for arch in [Arch::None, Arch::Generic, Arch::Sse4_1, Arch::Avx2, Arch::Avx512, Arch::Neon] {
+            assert_eq!(capped(arch, Cap::Native), arch);
+        }
+        assert_eq!(capped(Arch::Avx2, Cap::Generic), Arch::Generic);
+        assert_eq!(capped(Arch::Neon, Cap::Generic), Arch::Generic);
+        assert_eq!(capped(Arch::Avx512, Cap::Sse4_1), Arch::Sse4_1);
+        assert_eq!(capped(Arch::Avx512, Cap::Avx2), Arch::Avx2);
+        // Never raised above the CPU's level.
+        assert_eq!(capped(Arch::Sse4_1, Cap::Avx2), Arch::Sse4_1);
+        assert_eq!(capped(Arch::Generic, Cap::Sse4_1), Arch::Generic);
+        // The predicates follow the process's cap.
+        if cap() == Cap::Generic {
+            assert!(!sse2() && !ssse3() && !sse41() && !avx2() && !bmi2() && !neon());
+            assert!(matches!(arch(), Arch::Generic | Arch::None));
+        }
+        if cap() == Cap::Sse4_1 {
+            assert!(!avx2() && !bmi2() && !fma() && !avx512bw());
+        }
     }
 
     #[test]

@@ -181,7 +181,7 @@ fn contains_fingerprint(window: &[u8], fingerprint: u8) -> bool {
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             // SAFETY: SSE2 support is checked above, and `window` contains at
             // least the 16 bytes loaded by the kernel.
             return unsafe { contains_fingerprint_sse2(window.as_ptr(), fingerprint) };
@@ -189,18 +189,15 @@ fn contains_fingerprint(window: &[u8], fingerprint: u8) -> bool {
     }
 
     #[cfg(target_arch = "aarch64")]
-    {
-        // NEON is mandatory on AArch64. `window` has at least 16 bytes.
+    if crate::util::simd::neon() {
+        // SAFETY: NEON was detected. `window` has at least 16 bytes.
         return unsafe { contains_fingerprint_neon(window.as_ptr(), fingerprint) };
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        if !window.iter().take(16).any(|&x| x == 0) {
-            return true;
-        }
-        window.iter().take(16).any(|&x| x == fingerprint)
+    if !window.iter().take(16).any(|&x| x == 0) {
+        return true;
     }
+    window.iter().take(16).any(|&x| x == fingerprint)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1296,13 +1293,12 @@ impl BitVector {
 
     pub fn one_count(&self) -> usize {
         #[cfg(target_arch = "aarch64")]
-        {
-            // AArch64 guarantees NEON.  Count two words per vector, matching
+        if crate::util::simd::neon() {
+            // SAFETY: NEON was detected.  Count two words per vector, matching
             // DIAMOND's `bit_vector.h` vectorized population-count path.
             return unsafe { bit_vector_one_count_neon(&self.data) };
         }
 
-        #[cfg(not(target_arch = "aarch64"))]
         self.data.iter().map(|x| x.count_ones() as usize).sum()
     }
 

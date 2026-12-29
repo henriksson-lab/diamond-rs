@@ -29,7 +29,7 @@ pub mod scores;
 pub mod search;
 pub mod seed_table;
 pub mod sequence;
-pub mod simd;
+pub(crate) mod simd;
 pub mod string;
 pub mod system;
 pub mod table;

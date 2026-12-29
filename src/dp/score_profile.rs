@@ -536,7 +536,7 @@ mod tests {
                 cbs.push((state >> 40) as i8);
             }
 
-            if std::is_x86_feature_detected!("avx2") {
+            if crate::util::simd::avx2() {
                 let expected8 = make_profile_for_dispatch::<i8>(&seq, Some(&cbs), 3, &sm, true);
                 let expected16 = make_profile_for_dispatch::<i16>(&seq, Some(&cbs), 3, &sm, true);
                 // SAFETY: guarded by runtime feature detection.
@@ -546,7 +546,7 @@ mod tests {
                 assert_eq!(actual16, expected16, "AVX2 i16 length {len}");
             }
 
-            if std::is_x86_feature_detected!("ssse3") {
+            if crate::util::simd::ssse3() {
                 let expected8 = make_profile_for_dispatch::<i8>(&seq, Some(&cbs), 3, &sm, false);
                 let expected16 = make_profile_for_dispatch::<i16>(&seq, Some(&cbs), 3, &sm, false);
                 // SAFETY: guarded by runtime feature detection.

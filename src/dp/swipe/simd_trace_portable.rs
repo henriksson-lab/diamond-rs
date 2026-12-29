@@ -43,15 +43,15 @@ pub fn trace_batch_portable(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("ssse3") {
+        if crate::util::simd::ssse3() {
             return Some(unsafe { trace_ssse3(query, targets, matrix, cbs) });
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             return Some(unsafe { trace_impl(query, targets, matrix, cbs) });
         }
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    if crate::util::simd::neon() {
         return Some(unsafe { trace_impl(query, targets, matrix, cbs) });
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -439,6 +439,10 @@ mod tests {
 
     #[test]
     fn randomized_banded_and_full_match_scalar() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let mut state = 0x51ee_1285_u64;
         let mut next = || {
@@ -533,6 +537,10 @@ mod tests {
 
     #[test]
     fn adjusted_score_matches_scalar_and_ignores_cbs() {
+        // Kernel test: nothing to test without the SIMD kernels.
+        if !(crate::util::simd::sse2() || crate::util::simd::neon()) {
+            return;
+        }
         use crate::stats::cbs::TargetMatrix;
         use std::sync::Arc;
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();

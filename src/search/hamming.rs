@@ -188,23 +188,22 @@ impl FingerPrint {
     pub fn match_count(&self, rhs: &FingerPrint) -> u32 {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if std::arch::is_x86_feature_detected!("avx2") {
+            if crate::util::simd::avx2() {
                 // SAFETY: AVX2 was detected and both arrays contain 48 bytes.
                 return unsafe { fingerprint_match_count_avx2(&self.r, &rhs.r) };
             }
-            if std::arch::is_x86_feature_detected!("sse2") {
+            if crate::util::simd::sse2() {
                 // SAFETY: SSE2 was detected and both arrays contain 48 bytes.
                 return unsafe { fingerprint_match_count_sse2(&self.r, &rhs.r) };
             }
         }
 
         #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: Advanced SIMD is mandatory on AArch64 and both arrays
-            // contain the three complete vectors loaded by the kernel.
+        if crate::util::simd::neon() {
+            // SAFETY: NEON was detected and both arrays contain the three
+            // complete vectors loaded by the kernel.
             return unsafe { fingerprint_match_count_neon(&self.r, &rhs.r) };
         }
-        #[cfg(not(target_arch = "aarch64"))]
         self.r
             .iter()
             .zip(&rhs.r)
@@ -220,7 +219,7 @@ impl FingerPrint {
 pub fn match_centers(a: &[Letter], b: &[Letter], center: usize) -> u32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             if center >= 16 && center + 32 <= a.len() && center + 32 <= b.len() {
                 // SAFETY: the bounds above cover all 48 bytes and AVX2 was
                 // detected at runtime.
@@ -246,7 +245,7 @@ pub fn match_centers(a: &[Letter], b: &[Letter], center: usize) -> u32 {
 #[inline]
 pub fn match_positions(a: &[Letter], a_center: usize, b: &[Letter], b_center: usize) -> u32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2")
+    if crate::util::simd::avx2()
         && a_center >= 16
         && b_center >= 16
         && a_center + 32 <= a.len()
@@ -332,25 +331,24 @@ fn fingerprint_load_masked(src: &[Letter], dst: &mut [Letter; 48]) {
     debug_assert!(src.len() >= 48);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             // SAFETY: AVX2 was detected and both slices contain 48 bytes.
             unsafe { fingerprint_load_masked_avx2(src, dst) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             // SAFETY: SSE2 was detected and both slices contain 48 bytes.
             unsafe { fingerprint_load_masked_sse2(src, dst) };
             return;
         }
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: Advanced SIMD is mandatory on AArch64 and both slices
-        // contain the three complete vectors loaded and stored below.
+    if crate::util::simd::neon() {
+        // SAFETY: NEON was detected and both slices contain the three
+        // complete vectors loaded and stored below.
         unsafe { fingerprint_load_masked_neon(src, dst) };
         return;
     }
-    #[cfg(not(target_arch = "aarch64"))]
     for (out, &letter) in dst.iter_mut().zip(src) {
         *out = letter_mask(letter) & LETTER_MASK;
     }
@@ -1056,7 +1054,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn partial_avx2_centers_match_padded_fingerprint_reference() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         for len in 1..=96usize {
@@ -1091,13 +1089,13 @@ mod tests {
             );
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             unsafe {
-                if std::arch::is_x86_feature_detected!("sse2") {
+                if crate::util::simd::sse2() {
                     assert_eq!(fingerprint_match_count_sse2(&a, &b), expected);
                     let mut loaded = [0; 48];
                     fingerprint_load_masked_sse2(&a, &mut loaded);
                     assert_eq!(loaded, a.map(|letter| letter_mask(letter) & LETTER_MASK));
                 }
-                if std::arch::is_x86_feature_detected!("avx2") {
+                if crate::util::simd::avx2() {
                     assert_eq!(fingerprint_match_count_avx2(&a, &b), expected);
                     let mut loaded = [0; 48];
                     fingerprint_load_masked_avx2(&a, &mut loaded);

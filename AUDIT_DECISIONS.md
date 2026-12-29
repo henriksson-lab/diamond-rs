@@ -4243,3 +4243,157 @@ those lists are rejected by both builds (`Invalid option`), as in round 25.
   saturation-column and banded-stat tests: 7 passed.
 - Byte diffs against the HEAD build as listed above: identical apart from
   the SAM `@PG` line; the `-f 100` DAA files are identical.
+
+## CI fixes (2026-12-29)
+
+### CI fixes and SIMD level override
+
+CI run of 459ae72 (Linux x86-64, musl, macOS Intel, Windows: AVX2 runners;
+debug `cargo test --locked --all-targets`) failed four tests on x86 and the
+macOS ARM64 job was cancelled after 15 minutes.
+
+- **Central SIMD level (`src/util/simd.rs`).** `arch()` and the new
+  crate-private predicates `sse2()`, `ssse3()`, `sse41()`, `avx2()`,
+  `bmi2()`, `fma()`, `avx512bw()`, `neon()` are the only SIMD dispatch
+  decisions in the crate: every `is_x86_feature_detected!` /
+  `is_aarch64_feature_detected!` outside `simd.rs` (29 files) now calls them,
+  and the AArch64 paths that called NEON kernels unconditionally ("NEON is
+  mandatory") now check `neon()` and fall through to their scalar code
+  (`data_structures`, `hamming`, `hamming_filter`, `parallel`, `sse_dist`,
+  `ungapped_simd`, `scan_diags`, `banded_3frame_simd`, `tantan`,
+  `simd::transpose`). Detection is lazy and cached (`OnceLock`); there is no
+  init call and no level parameter anywhere.
+  - **`DIAMOND_SIMD`** (testing knob, read once): `generic` | `sse4.1` |
+    `avx2` on x86, `generic` | `neon` on ARM. It only lowers the level: each
+    predicate is "CPU has the feature (runtime detection) AND the cap allows
+    it", so a `#[target_feature]` kernel is still only called when the CPU
+    has the feature. `avx2` also disables AVX-512; unknown values and other
+    architectures' names are ignored. README "SIMD Support" documents it.
+  - Compile-time baseline SIMD (the SSE2/NEON `I4` lane type of
+    `stat_full.rs`, `cfg!(target_feature)` choices) is not runtime
+    dispatched and stays on at `generic`; it is integer arithmetic with the
+    same results.
+  - Unit tests that exercise one specific kernel keep calling it when its
+    predicate holds (they now also skip at a lowered level).
+- **Public surface narrowed, nothing added.** `util::simd`,
+  `masking::tantan_simd` (public `unsafe` `#[target_feature]` functions),
+  `dp::swipe::{simd_score, simd_score8, simd_score8_portable,
+  simd_score_portable, simd_endpoint, simd_trace, simd_trace_portable}` and
+  `dp::swipe::banded_3frame_swipe::simd` are now `pub(crate)` (no user in
+  `tests/`, `examples/`). Items only used by tests became `#[cfg(test)]`
+  (`cpuid`, `transpose_32`, `transpose_offset*`,
+  `endpoint_full_batch_avx2_i8/_i16`); the empty `dispatch_arch` stub was
+  removed. Remaining public SIMD-named items are safe, arch-neutral APIs
+  (`dp::simd_banded`, `dp::ungapped_simd`/`simd_ungapped`,
+  `anchored::smith_waterman_simd`, benchmark tools).
+
+Failures:
+
+1. **`semi_global_i32_trace_matches_narrow_semi_global_tiers`** (all x86):
+   the AVX2 tier merges runs of equal operations ((Match, 3)); the portable
+   walk emits one entry per diagonal cell ((Match, 1) x 3). Same alignment;
+   `traceback_hsp` expands Match/Substitution runs cell by cell, so the
+   output is unaffected. The test now compares coalesced operations.
+   *Not verified locally* (needs AVX2); by reading, the only difference in
+   the CI message is the run encoding.
+2. **`native_realign_..._lane_refills` "compact cbs0 1K default: bytes
+   differ"** (AVX2 hosts): not an AVX2 bug. With several member blocks the
+   port's `BinaryHeap` merge (round 23 "no C++ library emulation") keeps
+   rows of one centroid that tie on the key in block order; upstream gives
+   libc++ heap order. arm64 Rust differs from arm64 upstream identically; the
+   non-AVX2 branch of the test compared sorted rows, hiding it. Split-block
+   runs (`-M 1K`/`16K`) now compare sorted rows on every host (the accepted
+   round-23 difference); single-block runs compare exact bytes on every host.
+3. **`realign_rows_with_int32_traceback_keep_upstream_order`** (AVX2 hosts):
+   upstream's full-matrix output order is the completion order of its
+   refilling lanes, which depends on its build's vector width (32/16 lanes
+   with AVX2, 16/8 with SSE4.1/NEON); the port replayed the width of the
+   host. The snapshot is from upstream arm64. **Decision:** the order model
+   is now fixed at the 128-bit lane counts (`ORDER_CHANNELS = [16, 8, 1]`
+   in `dp/swipe.rs`, used by `full_matrix_output_order` and by the
+   non-PARALLEL task ranges of `swipe_threads_with_config`), so output no
+   longer depends on the host CPU or `DIAMOND_SIMD`. Output changes only on
+   AVX2 hosts (member/target order of full-matrix runs, i.e. realign and
+   `--ext full`, now equals upstream SSE4.1/NEON order instead of upstream
+   AVX2 order); arm64 and SSE4.1 hosts are unchanged. The kernels stay as
+   wide as before (results do not depend on lane assignment); the PARALLEL
+   fetch size on AVX2 keeps one 32/16-lane batch per fetch.
+   `tests/data/realign/dynamic.cbs{0,1}.16G.*` were regenerated with the
+   pinned upstream built for arm64 (the AVX2 snapshots differed only in
+   member order; compact 16G and all split-block snapshots are identical for
+   both builds). The AVX2 order logic is gone, so by construction AVX2 hosts
+   give the arm64 bytes; *verified* at the SSE4.1 (Rosetta) and NEON levels,
+   AVX2 itself *needs CI*.
+4. **`daa_stdout_accepts_dev_null`** (Linux debug): "attempt to subtract
+   with overflow" in `data/daa.rs::terminate_aln_block`: Linux /dev/null
+   reports position 0 (macOS keeps an offset), so `tell() - header sizes`
+   underflowed (upstream's unsigned arithmetic wraps; the device discards
+   the header). Now `saturating_sub`. Regression test
+   `terminating_on_a_positionless_device_does_not_underflow` (a Write+Seek
+   sink that always reports 0) fails before the fix on every host. The
+   Linux CLI test itself *needs CI*.
+
+- **Generic level gives the same output.** With no SWIPE kernel (generic
+  level, or architectures without kernels), the scalar fallbacks of
+  `dp/swipe.rs` used to be local-only and never promoted, so
+  `DIAMOND_SIMD=generic` gave local alignments for `--ext global`, other
+  realign `stats` orders and failing tests. Now:
+  - `fallback_sw_range` / `fallback_sw_score`: semi-global targets take
+    `simd_trace_narrow_portable::trace_semi_global_i32` (the exact 32-bit
+    semi-global recurrence that the narrow semi-global tiers reproduce), and
+    local targets the local recurrence as before.
+  - `fallback_saturates`: a fallback score at or above the lane limit
+    (255/65535 local, 127/32767 semi-global) sends the target to the next
+    bin, as a saturated kernel lane does. This applies only when no SWIPE
+    kernel exists (`no_swipe_kernels`); SIMD hosts are unchanged.
+  - `portable_narrow_kernel_selected` is also true when no narrow trace
+    kernel exists, and traceback chunks then take the scalar lane plan
+    (`scalar_lane_plan`, the model of the portable kernel's tier rules), so
+    full-matrix lanes are promoted, and statistics are computed, as on
+    SSE4.1/NEON hosts.
+  - Kernel unit tests return early (or skip their "kernel ran N times"
+    assertions) when their kernel is unavailable at the current level.
+  - Generic is a test level: it is much slower (e.g. 143 s vs 3 s for a
+    `--swipe` run).
+- **Verification (arm64 host, Rosetta for x86_64):**
+  - `cargo test --release -j 4 --no-fail-fast`: 2187 passed, 0 failed at the
+    default (NEON) level and with `DIAMOND_SIMD=generic` (before the fallback
+    work, generic had 26 failures).
+  - `cargo build --all-targets --all-features -j 4` and
+    `cargo check --target x86_64-apple-darwin --all-targets -j 2` are clean
+    (no new warnings).
+  - Level diff (release binary, `-p 4`): 76 CLI cases from the earlier
+    performance and fix rounds (blastp, all sensitivities, `--ext full` and
+    `global`, `--swipe`, long queries, cbs modes 0-4, blastx, clustering,
+    realign, tantan soft-masking), at `neon` and `generic`. All outputs are
+    byte-identical (SAM apart from `@PG`; the DAA file too). The 9 remaining
+    cases use a removed experimental option and fail the same way at both
+    levels. The same 76 cases with the new binary against a HEAD (d093656)
+    build at the default NEON level are byte-identical, so SIMD hosts other
+    than AVX2 see no output change.
+  - x86_64 release under Rosetta (SSE4.1, no AVX2), final code: 2221
+    passed, 0 failed at the default level and with `DIAMOND_SIMD=generic`.
+  - Debug `cargo test -j 4` on arm64, final code: 2188 passed, 0 failed at
+    the default level and with `DIAMOND_SIMD=generic`.
+  - Debug `cargo test` on arm64 found one more latent overflow, in the test
+    `banded_stat_target_matches_narrow_traceback_tiers`:
+    `(next() % 241) as i8 - 120` overflows in debug builds when the cast
+    wraps. It is now `((next() % 241) as i32 - 120) as i8`, which gives the
+    same values the release build computed. CI never saw it because the test
+    returns early on AVX2 hosts; the new `DIAMOND_SIMD=sse4.1` CI level would
+    have hit it.
+- **macOS ARM64 cancelled after 15 min:** the debug suite with opt-level 0
+  is slow. CI sets `CARGO_PROFILE_DEV_OPT_LEVEL=1` /
+  `CARGO_PROFILE_TEST_OPT_LEVEL=1` (debug assertions and overflow checks
+  stay on) and an explicit `timeout-minutes` per job (180 native, 120 musl).
+  Cargo.toml profiles are unchanged (local builds unaffected).
+- **CI levels:** the Linux x86-64 job runs the whole suite again with
+  `DIAMOND_SIMD=sse4.1` and `generic` (plus `avx2` when the runner has
+  AVX-512), and once with `--release` (LTO off, 16 codegen units, for build
+  time). musl now uses `--no-fail-fast`.
+- **Windows x86-64** (same run, not part of this task): 18 integration tests
+  fail, mostly on CRLF line ends in text output compared with `\n`
+  snapshots (e.g. `blastx_band_uses_frame_zero_length`,
+  `clustering_cleans_blank_and_space_led_titles`), plus
+  `daa_stdout_refuses_append_mode_and_non_zero_offset` and help-text
+  checks. Open.

@@ -92,7 +92,7 @@ pub fn trace_batch_avx2(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             // SAFETY: guarded by runtime AVX2 detection.
             return Some(unsafe { trace_batch_avx2_impl(query, targets, score_matrix, query_cbs) });
         }
@@ -121,7 +121,7 @@ pub fn score_adjusted_batch_avx2(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return None;
         }
         // SAFETY: guarded by runtime AVX2 detection.
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn randomized_traceback_matches_scalar() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn avx2_trace_treats_seed_mask_as_lookup_only_metadata() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -622,7 +622,7 @@ mod tests {
 
     #[test]
     fn randomized_narrow_traceback_matches_scalar() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn narrow_overflow_promotes_to_exact_next_tier() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn narrow_traceback_preserves_equal_score_tie_coordinates() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn adjusted_score_avx2_matches_scalar_with_lane_scales() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn adjusted_narrow_mixed_lanes_match_scalar_score_and_trace() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -1085,7 +1085,7 @@ mod tests {
 
     #[test]
     fn adjusted_score_saturation_promotes_through_both_bins() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 100_000).unwrap();
@@ -1136,7 +1136,7 @@ mod tests {
 
     #[test]
     fn semi_global_narrow_trace_and_adjusted_score_use_delta_zero() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -1258,7 +1258,7 @@ mod tests {
 
     #[test]
     fn local_narrow_trace_stops_at_nonzero_alignment_start() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();

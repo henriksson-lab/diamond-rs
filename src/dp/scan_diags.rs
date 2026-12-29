@@ -127,7 +127,7 @@ fn scan_diags_fixed_from<const LANES: usize>(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if arithmetic == ScanArithmetic::Saturating8
         && LANES % 32 == 0
-        && std::arch::is_x86_feature_detected!("avx2")
+        && crate::util::simd::avx2()
     {
         // SAFETY: AVX2 was detected above. LongScoreProfile guarantees the
         // padding required for each unaligned LANES-byte profile read.
@@ -138,8 +138,8 @@ fn scan_diags_fixed_from<const LANES: usize>(
     }
 
     #[cfg(target_arch = "aarch64")]
-    if arithmetic == ScanArithmetic::Saturating8 && LANES % 16 == 0 {
-        // SAFETY: Advanced SIMD is mandatory in AArch64 and the profile owns
+    if arithmetic == ScanArithmetic::Saturating8 && LANES % 16 == 0 && crate::util::simd::neon() {
+        // SAFETY: NEON was detected and the profile owns
         // the padding needed by each unaligned 16-byte load.
         unsafe {
             scan_diags_neon::<LANES>(qp, subject, i0, j0, j1, out);
@@ -150,7 +150,7 @@ fn scan_diags_fixed_from<const LANES: usize>(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if arithmetic == ScanArithmetic::Saturating8
         && LANES % 16 == 0
-        && std::arch::is_x86_feature_detected!("sse4.1")
+        && crate::util::simd::sse41()
     {
         // SAFETY: SSE4.1 was detected above. LongScoreProfile guarantees the
         // padding required for each unaligned LANES-byte profile read.
@@ -479,7 +479,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn avx2_scans_match_saturating_reference() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let sm = ScoreMatrix::new("BLOSUM62", -1, -1, -1, 1, 0).unwrap();
@@ -512,7 +512,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn sse41_scans_match_saturating_reference() {
-        if !std::arch::is_x86_feature_detected!("sse4.1") {
+        if !crate::util::simd::sse41() {
             return;
         }
         let sm = ScoreMatrix::new("BLOSUM62", -1, -1, -1, 1, 0).unwrap();

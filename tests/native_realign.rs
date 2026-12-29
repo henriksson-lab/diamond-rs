@@ -95,16 +95,19 @@ fn native_realign_matches_upstream_blocks_modes_fields_and_lane_refills() {
                         )
                         .unwrap();
                         let actual = std::fs::read(&output).unwrap();
-                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                        let avx2 = std::arch::is_x86_feature_detected!("avx2");
-                        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-                        let avx2 = false;
-                        if avx2 {
+                        if memory == "16G" {
+                            // One block: the member order is upstream's lane
+                            // completion order, which the port models with
+                            // 128-bit SSE4.1/NEON lane counts on every host
+                            // and SIMD level (`ORDER_CHANNELS` in
+                            // dp/swipe.rs; snapshots from that upstream).
                             assert!(actual == expected, "{label}: bytes differ");
                         } else {
-                            // Upstream's dynamic lane completion order depends
-                            // on SIMD width. These snapshots use AVX2; other
-                            // hosts still check every complete output row.
+                            // Several member blocks: rows of one centroid that
+                            // tie on the merge key come out in block order
+                            // (BinaryHeap merge, round 23 "no C++ library
+                            // emulation"), not in libc++ heap order; every
+                            // complete row must still match.
                             let mut actual = actual.split(|b| *b == b'\n').collect::<Vec<_>>();
                             let mut expected = expected.split(|b| *b == b'\n').collect::<Vec<_>>();
                             actual.sort_unstable();

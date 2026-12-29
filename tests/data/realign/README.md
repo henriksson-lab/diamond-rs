@@ -18,16 +18,23 @@ database loading. Upstream accepts 2–5 but its realignment DP enables Hauser
 correction only for code 1, so the compact test also checks those codes against
 the mode-0 snapshots.
 
-AVX2 hosts compare exact bytes, including member ordering. Other hosts compare
-complete rows: upstream's asynchronous subject lanes have different widths
-on SSE/NEON and therefore can finish in a different order. These fixtures do
-not establish exact output-order parity against an ARM upstream executable.
+Single-block runs (`-M 16G`) compare exact bytes, including member ordering,
+on every host. Upstream's asynchronous subject lanes finish in an order that
+depends on its build's vector width (32/16 lanes with AVX2, 16/8 with
+SSE4.1/NEON); the port models the 128-bit lane counts on every host and
+`DIAMOND_SIMD` level (`ORDER_CHANNELS` in `src/dp/swipe.rs`). The
+`dynamic.cbs{0,1}.16G.*` snapshots were therefore regenerated (2026-12-29)
+with the same pinned upstream built for arm64 (NEON); the AVX2 snapshots
+differed from them only in member order. The compact 16G snapshots are
+identical for both upstream builds.
 
-The upstream file-merging comparator treats equal centroid keys as less than
-each other. Rust deliberately uses explicit heap operations matching the
-pinned Linux executable, with a separate five-stream equal-key regression.
-This fixes the otherwise different split-block ordering; it is not a claim
-that an invalid comparator has portable ordering across C++ standard libraries.
+Split-block runs (`-M 1K`/`16K`) compare complete rows (sorted). The upstream
+file-merging comparator treats equal centroid keys as less than each other,
+so rows of one centroid that tie on the key come out in libc++ heap order;
+the port merges with a `BinaryHeap` and keeps such rows in block order
+(round 23 policy: no C++ standard-library emulation). The split-block
+snapshots are the original Linux AVX2 ones (arm64 upstream gives the same
+bytes for the compact case).
 
 Extra-field snapshots omit the input/output header and request signed ordinal
 ID offsets, full titles, coverage, corrected bitscores, and normalized identity.

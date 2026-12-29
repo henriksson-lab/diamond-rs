@@ -13,7 +13,7 @@ const SCORE_BIAS: i8 = i8::MIN;
 #[inline]
 pub fn preferred_lane_count() -> usize {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         return 32;
     }
     16
@@ -42,7 +42,7 @@ pub fn window_ungapped_into(
     validate_buffers(query, subjects, window, out);
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if subjects.len() <= 32 && std::arch::is_x86_feature_detected!("avx2") {
+    if subjects.len() <= 32 && crate::util::simd::avx2() {
         // SAFETY: AVX2 was detected above and validate_buffers established
         // that every input has at least `window` accessible letters.
         unsafe {
@@ -53,8 +53,8 @@ pub fn window_ungapped_into(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if subjects.len() <= 16
-        && std::arch::is_x86_feature_detected!("ssse3")
-        && std::arch::is_x86_feature_detected!("sse4.1")
+        && crate::util::simd::ssse3()
+        && crate::util::simd::sse41()
     {
         // SAFETY: SSSE3 and SSE4.1 were detected above and validate_buffers
         // established that every input has `window` accessible letters.
@@ -65,8 +65,8 @@ pub fn window_ungapped_into(
     }
 
     #[cfg(target_arch = "aarch64")]
-    if subjects.len() <= 16 {
-        // SAFETY: NEON is mandatory on AArch64; validate_buffers established
+    if subjects.len() <= 16 && crate::util::simd::neon() {
+        // SAFETY: NEON was detected; validate_buffers established
         // that all reads are in bounds.
         unsafe {
             window_ungapped_neon(query, subjects, window, score_matrix, out);
@@ -608,7 +608,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn avx2_matches_scalar_for_all_batch_sizes_and_masked_letters() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let score_matrix = matrix();
@@ -643,7 +643,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn avx2_padded_tail_matches_exact_length_tail() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let score_matrix = matrix();
@@ -669,8 +669,8 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn sse41_matches_scalar_for_all_batch_sizes_and_masked_letters() {
-        if !std::arch::is_x86_feature_detected!("ssse3")
-            || !std::arch::is_x86_feature_detected!("sse4.1")
+        if !crate::util::simd::ssse3()
+            || !crate::util::simd::sse41()
         {
             return;
         }

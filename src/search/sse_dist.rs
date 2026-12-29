@@ -15,20 +15,17 @@ pub fn reduce_seq(seq: &[Letter], map: &[Letter]) -> [Letter; 16] {
     assert!(seq.len() >= 16);
     assert!(map.len() >= 32);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("ssse3") {
+    if crate::util::simd::ssse3() {
         // SAFETY: SSSE3 was detected and the lengths were checked above.
         return unsafe { reduce_seq_ssse3(seq, map) };
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: Advanced SIMD is mandatory on AArch64 and both 16-byte
-        // sequence/map table reads were checked above.
-        unsafe { reduce_seq_neon(seq, map) }
+    if crate::util::simd::neon() {
+        // SAFETY: NEON was detected and both 16-byte sequence/map table
+        // reads were checked above.
+        return unsafe { reduce_seq_neon(seq, map) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        reduce_seq_generic(seq, map)
-    }
+    reduce_seq_generic(seq, map)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -76,20 +73,17 @@ unsafe fn reduce_seq_neon(seq: &[Letter], map: &[Letter]) -> [Letter; 16] {
 pub fn match_block_reduced(x: &[Letter], y: &[Letter], reduction: &Reduction) -> u32 {
     assert!(x.len() >= 16 && y.len() >= 16);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("ssse3") {
+    if crate::util::simd::ssse3() {
         // SAFETY: SSSE3 was detected and both 16-byte reads are in bounds.
         return unsafe { match_block_reduced_ssse3(x, y, reduction) };
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: Advanced SIMD is mandatory on AArch64 and the input lengths
-        // guarantee both vector loads are in bounds.
-        unsafe { match_block_reduced_neon(x, y, reduction) }
+    if crate::util::simd::neon() {
+        // SAFETY: NEON was detected and the input lengths guarantee both
+        // vector loads are in bounds.
+        return unsafe { match_block_reduced_neon(x, y, reduction) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        match_block_reduced_partial(x, y, 16, reduction)
-    }
+    match_block_reduced_partial(x, y, 16, reduction)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -221,7 +215,7 @@ pub fn reduced_match_padded(q: &[Letter], s: &[Letter], len: i32, reduction: &Re
     assert!(q.len() >= padded_len && s.len() >= padded_len);
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("ssse3") {
+    if crate::util::simd::ssse3() {
         // SAFETY: SSSE3 was detected and both slices cover every complete
         // 16-byte load, including the masked final block.
         return unsafe { reduced_match_padded_ssse3(q, s, len, reduction) };
@@ -298,26 +292,23 @@ pub fn seed_mask(s: &[Letter], len: i32) -> u64 {
     assert!(len <= 64);
     assert!(len >= 0 && s.len() >= len as usize);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("sse2") {
+    if crate::util::simd::sse2() {
         // SAFETY: SSE2 is present and the kernel loads only complete chunks.
         return unsafe { seed_mask_sse2(s, len as usize) };
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: Advanced SIMD is mandatory on AArch64; the kernel handles
-        // only complete vector chunks and uses scalar code for the tail.
+    if crate::util::simd::neon() {
+        // SAFETY: NEON was detected; the kernel handles only complete vector
+        // chunks and uses scalar code for the tail.
         return unsafe { seed_mask_neon(s, len as usize) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let mut mask = 0u64;
-        for i in 0..len as usize {
-            if (s[i] & SEED_MASK) != 0 {
-                mask |= 1u64 << i;
-            }
+    let mut mask = 0u64;
+    for i in 0..len as usize {
+        if (s[i] & SEED_MASK) != 0 {
+            mask |= 1u64 << i;
         }
-        mask
     }
+    mask
 }
 
 /// Pointer-backed variant of C++ `seed_mask` that performs the final full
@@ -333,7 +324,7 @@ pub fn seed_mask_padded(s: &[Letter], len: i32) -> u64 {
     assert!(s.len() >= padded_len);
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let mask = if std::arch::is_x86_feature_detected!("sse2") {
+    let mask = if crate::util::simd::sse2() {
         // SAFETY: SSE2 was detected and the padded slice covers every full
         // vector load made by the kernel.
         unsafe { seed_mask_sse2(s, padded_len) }
@@ -341,10 +332,12 @@ pub fn seed_mask_padded(s: &[Letter], len: i32) -> u64 {
         seed_mask(s, padded_len as i32)
     };
     #[cfg(target_arch = "aarch64")]
-    let mask = {
-        // SAFETY: Advanced SIMD is mandatory on AArch64 and the padded slice
-        // covers every full vector load made by the kernel.
+    let mask = if crate::util::simd::neon() {
+        // SAFETY: NEON was detected and the padded slice covers every full
+        // vector load made by the kernel.
         unsafe { seed_mask_neon(s, padded_len) }
+    } else {
+        seed_mask(s, padded_len as i32)
     };
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     let mask = seed_mask(s, padded_len as i32);
@@ -499,7 +492,7 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn x86_kernels_match_scalar_for_all_letter_codes() {
-        if !std::arch::is_x86_feature_detected!("ssse3") {
+        if !crate::util::simd::ssse3() {
             return;
         }
         let reduction = Reduction::default_reduction();
@@ -520,7 +513,7 @@ mod tests {
             );
         }
 
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             let letters: Vec<Letter> = (0..64)
                 .map(|i| {
                     if i % 3 == 0 || i % 11 == 0 {

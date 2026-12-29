@@ -262,7 +262,7 @@ pub(crate) fn smith_waterman_simd_profiled(
 ) -> Stats {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             // SAFETY: AVX2 was detected at runtime. The implementation only
             // accesses slices after explicit bounds checks.
             return unsafe {

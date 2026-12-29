@@ -35,25 +35,25 @@ pub mod anchored_wrapper;
 pub mod swipe_wrapper;
 
 #[path = "swipe/simd_score.rs"]
-pub mod simd_score;
+pub(crate) mod simd_score;
 
 #[path = "swipe/simd_score8.rs"]
-pub mod simd_score8;
+pub(crate) mod simd_score8;
 
 #[path = "swipe/simd_score8_portable.rs"]
-pub mod simd_score8_portable;
+pub(crate) mod simd_score8_portable;
 
 #[path = "swipe/simd_score_portable.rs"]
-pub mod simd_score_portable;
+pub(crate) mod simd_score_portable;
 
 #[path = "swipe/simd_endpoint.rs"]
-pub mod simd_endpoint;
+pub(crate) mod simd_endpoint;
 
 #[path = "swipe/simd_adjusted_narrow.rs"]
 mod simd_adjusted_narrow;
 
 #[path = "swipe/simd_trace.rs"]
-pub mod simd_trace;
+pub(crate) mod simd_trace;
 
 #[path = "swipe/simd_trace_narrow.rs"]
 mod simd_trace_narrow;
@@ -64,7 +64,7 @@ mod simd_trace_upstream;
 mod simd_trace_narrow_portable;
 
 #[path = "swipe/simd_trace_portable.rs"]
-pub mod simd_trace_portable;
+pub(crate) mod simd_trace_portable;
 
 #[path = "swipe/stat_full.rs"]
 mod stat_full;
@@ -1359,6 +1359,17 @@ fn record_saturation_column(
     }
 }
 
+/// Upstream SWIPE lane counts (`ScoreTraits<Sv>::CHANNELS`) per score bin
+/// that the full-matrix output order (`full_matrix_output_order`) and the
+/// task ranges of `swipe_threads_with_config` model: the 128-bit SSE4.1/NEON
+/// configuration (16 byte lanes, 8 word lanes; bins 2/5 run
+/// `swipe_threads<int32_t>` with CHANNELS = 1, one target at a time in input
+/// order). Upstream's order follows its build's vector width (an AVX2 build
+/// has 32/16 lanes); the port uses one model everywhere, so the output does
+/// not depend on the host CPU or on `DIAMOND_SIMD`. The kernels themselves
+/// may be wider; their results do not depend on lane assignment.
+const ORDER_CHANNELS: [usize; SCORE_BINS] = [16, 8, 1];
+
 /// `AsyncTargetBuffer` refills a lane as soon as its subject ends or its score
 /// saturates. Batched kernels compute the same alignments independently; replay
 /// those completion events to retain the upstream output and promotion order.
@@ -1376,25 +1387,11 @@ fn full_matrix_output_order(
 ) {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap, HashSet};
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    let avx2 = false;
     let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
-    // Source bins 2/5 run `swipe_threads<int32_t>`, whose ScoreTraits has
-    // CHANNELS = 1 (dp/score_vector.h): one target at a time, input order.
-    let channels = if avx2 {
-        [32, 16, 1][score_bin]
-    } else if cfg!(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "arm"
-    )) {
-        [16, 8, 1][score_bin]
-    } else {
-        1
-    };
+    // The replayed lane count is a fixed model, not the host's SIMD width
+    // (see `ORDER_CHANNELS`), so the output order is the same on every host
+    // and SIMD level.
+    let channels = ORDER_CHANNELS[score_bin];
     let overflow_ids: HashSet<_> = overflow.as_slice().iter().map(|t| t.target_idx).collect();
     let known: HashMap<i64, usize> = saturation_columns.iter().copied().collect();
     let mut durations = Vec::with_capacity(targets.len());
@@ -1729,7 +1726,7 @@ fn dispatch_swipe_with_scratch(
     {
         let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let avx2 = crate::util::simd::avx2();
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         let avx2 = false;
         let lane_width = match (avx2, score_bin) {
@@ -1844,18 +1841,22 @@ fn dispatch_swipe_with_scratch(
                     .as_ref()
                     .map(|scores| scores[lane])
                     .unwrap_or_else(|| {
-                        banded_sw_cbs_score(
+                        fallback_sw_score(
                             p.query,
                             score_target.subject,
                             score_target.d_begin,
                             score_target.d_end,
-                            p.score_matrix,
+                            p,
                             bias,
                             target.matrix.as_deref(),
                             target.matrix_scale(),
                             &mut scratch.score,
                         )
                     });
+                if scores.is_none() && fallback_saturates(p, score) {
+                    overflow.push_back(target.clone());
+                    continue;
+                }
                 if let Some(hsp) =
                     score_only_hsp(target, score, score_target.d_begin, score_target.d_end, p)
                 {
@@ -1976,17 +1977,21 @@ fn dispatch_swipe_with_scratch(
                     } else {
                         (target.d_begin, target.d_end)
                     };
-                    let score = banded_sw_cbs_score(
+                    let score = fallback_sw_score(
                         p.query,
                         target.seq.as_ref(),
                         d_begin,
                         d_end,
-                        p.score_matrix,
+                        p,
                         bias,
                         None,
                         1,
                         &mut scratch.score,
                     );
+                    if fallback_saturates(p, score) {
+                        overflow.push_back(target.clone());
+                        continue;
+                    }
                     if p.flags.any(Flags::FULL_MATRIX)
                         && p.swipe_bin >= 0
                         && p.swipe_bin as usize % SCORE_BINS < 2
@@ -2029,7 +2034,7 @@ fn dispatch_swipe_with_scratch(
             .all(|target| target.blank() || target.seq.is_empty() || !target.adjusted_matrix())
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let lane_width = if std::arch::is_x86_feature_detected!("avx2") {
+        let lane_width = if crate::util::simd::avx2() {
             16
         } else {
             8
@@ -2149,17 +2154,21 @@ fn dispatch_swipe_with_scratch(
                     } else {
                         (target.d_begin, target.d_end)
                     };
-                    let score = banded_sw_cbs_score(
+                    let score = fallback_sw_score(
                         p.query,
                         target.seq.as_ref(),
                         d_begin,
                         d_end,
-                        p.score_matrix,
+                        p,
                         bias,
                         None,
                         1,
                         &mut scratch.score,
                     );
+                    if fallback_saturates(p, score) {
+                        overflow.push_back(target.clone());
+                        continue;
+                    }
                     if let Some(hsp) = score_only_hsp(target, score, d_begin, d_end, p) {
                         out.push(hsp);
                     }
@@ -2505,7 +2514,7 @@ fn dispatch_swipe_with_scratch(
     if p.v != HspValues::NONE {
         let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let avx2 = crate::util::simd::avx2();
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         let avx2 = false;
         let lane_width = if !avx2 && simd_trace_narrow_portable::available() {
@@ -2574,7 +2583,11 @@ fn dispatch_swipe_with_scratch(
             // scalar recurrence. Upstream runs its i32 tier on one channel too.
             // The scalar recurrence gives the same results and the same
             // narrow-tier promotions; see `scalar_trace_lane`.
-            if lane_count == 1 || score_bin == 2 {
+            // Without any narrow trace kernel (no SIMD level), the scalar
+            // model of the portable kernel's rules covers every batch it can.
+            let no_trace_kernel =
+                !crate::util::simd::avx2() && !simd_trace_narrow_portable::available();
+            if lane_count == 1 || score_bin == 2 || no_trace_kernel {
                 let semi_global = p.flags.any(Flags::SEMI_GLOBAL);
                 let plans: Option<Vec<ScalarLane>> = trace_targets
                     .iter()
@@ -2689,17 +2702,21 @@ fn dispatch_swipe_with_scratch(
                 // Runtime fallback is handled by the scalar loop below. This
                 // only occurs on a non-AVX2 host or unsupported input.
                 for (&target, trace_target) in lane_targets.iter().zip(trace_targets) {
-                    let sw = banded_sw_cbs_range(
+                    let sw = fallback_sw_range(
                         p.query,
                         trace_target.subject,
                         trace_target.d_begin,
                         trace_target.d_end,
-                        p.score_matrix,
+                        p,
                         bias,
                         target.matrix.as_deref(),
                         target.matrix_scale(),
                         &mut scratch.traceback,
                     );
+                    if fallback_saturates(p, sw.score) {
+                        overflow.push_back(target.clone());
+                        continue;
+                    }
                     if let Some(hsp) = traceback_hsp(
                         target,
                         trace_target.subject,
@@ -2773,33 +2790,41 @@ fn dispatch_swipe_with_scratch(
             (target.d_begin, target.d_end)
         };
         if p.v == HspValues::NONE {
-            let sw_score = banded_sw_cbs_score(
+            let sw_score = fallback_sw_score(
                 p.query,
                 target_seq,
                 d_begin,
                 d_end,
-                p.score_matrix,
+                p,
                 bias,
                 target.matrix.as_deref(),
                 target.matrix_scale(),
                 &mut scratch.score,
             );
+            if fallback_saturates(p, sw_score) {
+                overflow.push_back(target.clone());
+                continue;
+            }
             if let Some(hsp) = score_only_hsp(target, sw_score, d_begin, d_end, p) {
                 out.push(hsp);
             }
             continue;
         }
-        let sw = banded_sw_cbs_range(
+        let sw = fallback_sw_range(
             p.query,
             target_seq,
             d_begin,
             d_end,
-            p.score_matrix,
+            p,
             bias,
             target.matrix.as_deref(),
             target.matrix_scale(),
             &mut scratch.traceback,
         );
+        if fallback_saturates(p, sw.score) {
+            overflow.push_back(target.clone());
+            continue;
+        }
         if let Some(hsp) = traceback_hsp(target, target_seq, d_begin, d_end, sw, p) {
             out.push(hsp);
         }
@@ -2841,22 +2866,10 @@ pub fn swipe_threads_with_config(
     // Non-PARALLEL Source calls use the actual parent pool pointer, or
     // dispatch directly when it is null. Explicit Rayon callers adapt their
     // existing execution pool; foreign worker threads never start global Rayon.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    let avx2 = false;
-    let channels = if avx2 {
-        [32, 16, 8][bin % SCORE_BINS]
-    } else if cfg!(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "arm"
-    )) {
-        [16, 8, 4][bin % SCORE_BINS]
-    } else {
-        1
-    };
+    let avx2 = crate::util::simd::avx2();
+    // Lanes per upstream SWIPE call (the order model `ORDER_CHANNELS`; bins
+    // 2/5 only use it as the PARALLEL fetch size below).
+    let channels = [ORDER_CHANNELS[0], ORDER_CHANNELS[1], 4][bin % SCORE_BINS];
     if p.flags.any(Flags::PARALLEL) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let mut timer = crate::util::log_stream::TaskTimer::with_msg(
@@ -2876,11 +2889,14 @@ pub fn swipe_threads_with_config(
         // `channels` (16/8) targets per call half the byte lanes stayed idle.
         // Worker merge order is scheduling-dependent here anyway, as
         // upstream's; callers order the results.
-        let fetch = if !avx2
+        // AVX2 hosts run 32/16/8-lane batched kernels: one batch per fetch.
+        let refilling = !avx2
             && cfg!(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
-            && bin % SCORE_BINS < 2
-        {
+            && bin % SCORE_BINS < 2;
+        let fetch = if refilling {
             channels * 4
+        } else if avx2 {
+            channels * 2
         } else {
             channels
         };
@@ -2888,7 +2904,7 @@ pub fn swipe_threads_with_config(
         // Ranges of the refilling score-only kernel: compute the kernel
         // results as one stream per worker first (see `full_many_stream`),
         // then post-process the same ranges as before.
-        let stream = fetch != channels && full_many_streamable(p);
+        let stream = refilling && full_many_streamable(p);
         let work = || STREAM_RESULTS.with(|cell| {
             // The stream results are reused across calls (one slot per
             // target); a nested call on this thread (work stealing) gets its
@@ -3898,29 +3914,142 @@ fn scalar_lane_plan(
     Some(ScalarLane::Run(ScalarTable::Byte))
 }
 
-/// Whether the narrow SWIPE traceback tiers dispatch to the portable
-/// SSE4.1/NEON kernel (`simd_trace_narrow_portable`) on this host, i.e. the
-/// AVX2 kernel (`simd_trace_narrow`, x86_64 only) is not taken first.
+/// Whether the narrow SWIPE traceback tiers follow the portable SSE4.1/NEON
+/// kernel's rules (`simd_trace_narrow_portable`): that kernel runs on this
+/// host, i.e. the AVX2 kernel (`simd_trace_narrow`, x86_64 only) is not taken
+/// first, or no narrow kernel runs at all (no SIMD level, e.g.
+/// `DIAMOND_SIMD=generic`), where the scalar model of those rules
+/// (`scalar_lane_plan`) stands in for it.
 fn portable_narrow_kernel_selected() -> bool {
+    let no_kernel = !simd_trace_narrow_portable::available();
     #[cfg(target_arch = "x86_64")]
     {
-        !std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("sse4.1")
-            && std::arch::is_x86_feature_detected!("ssse3")
+        !crate::util::simd::avx2()
+            && ((crate::util::simd::sse41() && crate::util::simd::ssse3()) || no_kernel)
     }
     #[cfg(target_arch = "x86")]
     {
-        std::arch::is_x86_feature_detected!("sse4.1")
-            && std::arch::is_x86_feature_detected!("ssse3")
+        (crate::util::simd::sse41() && crate::util::simd::ssse3()) || no_kernel
     }
     #[cfg(target_arch = "aarch64")]
     {
-        std::arch::is_aarch64_feature_detected!("neon")
+        crate::util::simd::neon() || no_kernel
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        false
+        no_kernel
     }
+}
+
+/// Whether no SWIPE kernel can run on this host (no SIMD level, e.g.
+/// `DIAMOND_SIMD=generic`, or an architecture without kernels).
+fn no_swipe_kernels() -> bool {
+    !crate::util::simd::avx2() && !crate::util::simd::sse2() && !crate::util::simd::neon()
+}
+
+/// Promotion of a scalar fallback result where no SWIPE kernel runs: a local
+/// byte/word lane saturates exactly when some cell, hence the best cell,
+/// reaches 255/65535, so the kernels would have promoted the target to the
+/// next score bin. A semi-global lane (signed lanes without the local shift)
+/// saturates at 127/32767; a best score there implies saturation, but a cell
+/// above the final score that saturates is not modelled (that target keeps
+/// its exact 32-bit result in this bin, which the next bin would give too).
+fn fallback_saturates(p: &Params<'_>, score: i32) -> bool {
+    let bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
+    if !no_swipe_kernels() || bin >= 2 {
+        return false;
+    }
+    let limit = if p.flags.any(Flags::SEMI_GLOBAL) {
+        [i8::MAX as i32, i16::MAX as i32][bin]
+    } else {
+        [255, 65535][bin]
+    };
+    score >= limit
+}
+
+/// Scalar replacement of a SWIPE kernel that did not run (no SIMD level,
+/// e.g. `DIAMOND_SIMD=generic`, or an architecture without kernels):
+/// semi-global targets take the 32-bit semi-global recurrence
+/// (`trace_semi_global_i32`, the narrow semi-global tiers' result wherever
+/// they do not saturate), local targets (or a semi-global walk that cannot
+/// reproduce its score, as on the i32 tier) the local recurrence.
+#[allow(clippy::too_many_arguments)]
+fn fallback_sw_range(
+    query: &[Letter],
+    subject: &[Letter],
+    d_begin: i32,
+    d_end: i32,
+    p: &Params<'_>,
+    query_cbs: &[i8],
+    target_matrix: Option<&TargetMatrix>,
+    matrix_scale: i32,
+    scratch: &mut TracebackScratch,
+) -> SwResult {
+    if p.flags.any(Flags::SEMI_GLOBAL) {
+        let target = simd_trace::TraceTarget {
+            subject,
+            d_begin,
+            d_end,
+            matrix: target_matrix,
+            matrix_scale,
+        };
+        if let Some(sw) =
+            simd_trace_narrow_portable::trace_semi_global_i32(query, &target, p.score_matrix, query_cbs)
+        {
+            return sw;
+        }
+    }
+    banded_sw_cbs_range(
+        query,
+        subject,
+        d_begin,
+        d_end,
+        p.score_matrix,
+        query_cbs,
+        target_matrix,
+        matrix_scale,
+        scratch,
+    )
+}
+
+/// Score of [`fallback_sw_range`] (score-only passes).
+#[allow(clippy::too_many_arguments)]
+fn fallback_sw_score(
+    query: &[Letter],
+    subject: &[Letter],
+    d_begin: i32,
+    d_end: i32,
+    p: &Params<'_>,
+    query_cbs: &[i8],
+    target_matrix: Option<&TargetMatrix>,
+    matrix_scale: i32,
+    scratch: &mut ScoreScratch,
+) -> i32 {
+    if p.flags.any(Flags::SEMI_GLOBAL) {
+        let target = simd_trace::TraceTarget {
+            subject,
+            d_begin,
+            d_end,
+            matrix: target_matrix,
+            matrix_scale,
+        };
+        if let Some(sw) =
+            simd_trace_narrow_portable::trace_semi_global_i32(query, &target, p.score_matrix, query_cbs)
+        {
+            return sw.score;
+        }
+    }
+    banded_sw_cbs_score(
+        query,
+        subject,
+        d_begin,
+        d_end,
+        p.score_matrix,
+        query_cbs,
+        target_matrix,
+        matrix_scale,
+        scratch,
+    )
 }
 
 fn banded_sw_cbs_range(
@@ -4674,6 +4803,19 @@ mod tests {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (state >> 33) as u32
         };
+        // The AVX2 tier merges runs of equal operations ((Match, 3)); the
+        // portable walk emits one entry per diagonal cell ((Match, 1) x 3).
+        // Both describe the same transcript (`traceback_hsp` expands runs).
+        let coalesced = |operations: &[(EditOperation, i32)]| {
+            let mut out: Vec<(EditOperation, i32)> = Vec::new();
+            for &(op, count) in operations {
+                match out.last_mut() {
+                    Some((last, total)) if *last == op => *total += count,
+                    _ => out.push((op, count)),
+                }
+            }
+            out
+        };
         let summary = |r: &SwResult| {
             (
                 r.score,
@@ -4686,7 +4828,7 @@ mod tests {
                 r.gap_openings,
                 r.gaps,
                 r.length,
-                r.operations.clone(),
+                coalesced(&r.operations),
             )
         };
         let mut compared = 0usize;
@@ -4749,7 +4891,10 @@ mod tests {
                 boundary += 1;
             }
         }
-        assert!(compared > 300, "compared {compared}");
+        // Without narrow kernels (no SIMD level) there is nothing to compare.
+        if crate::util::simd::avx2() || simd_trace_narrow_portable::available() {
+            assert!(compared > 300, "compared {compared}");
+        }
         assert!(boundary > 0);
 
         // Above the 16-bit range: a long identical pair. The semi-global
@@ -5046,6 +5191,10 @@ mod tests {
     /// COORDS endpoint, adjusted-matrix and traceback families agree.
     #[test]
     fn semi_global_kernels_score_targets_as_if_alone_and_agree() {
+        // Kernel test: nothing to compare without the SIMD kernels.
+        if !crate::util::simd::avx2() && !simd_trace_narrow_portable::available() {
+            return;
+        }
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
         let mut state = 0x5e31_a10e_u64;
         let mut next = || {
@@ -5210,6 +5359,10 @@ mod tests {
     /// band below a lane's own band are masked (upstream STRICT_BAND).
     #[test]
     fn local_kernels_score_targets_as_if_alone() {
+        // Kernel test: nothing to compare without the SIMD kernels.
+        if !crate::util::simd::avx2() && !simd_trace_narrow_portable::available() {
+            return;
+        }
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
         let mut state = 0x10ca_1b0d_u64;
         let mut next = || {
@@ -5459,6 +5612,10 @@ mod tests {
     /// bands, adjusted matrices and composition bias.
     #[test]
     fn banded_stat_target_matches_narrow_traceback_tiers() {
+        // Kernel test: nothing to compare without the narrow kernels.
+        if !simd_trace_narrow_portable::available() {
+            return;
+        }
         if !portable_narrow_kernel_selected() {
             return;
         }
@@ -5486,7 +5643,7 @@ mod tests {
             let cbs: Vec<i8> = match case % 3 {
                 0 => Vec::new(),
                 1 => (0..qlen).map(|_| (next() % 7) as i8 - 3).collect(),
-                _ => (0..qlen).map(|_| (next() % 241) as i8 - 120).collect(),
+                _ => (0..qlen).map(|_| ((next() % 241) as i32 - 120) as i8).collect(),
             };
             let lanes = 1 + next() as usize % [16, 8][score_bin];
             let subjects: Vec<Vec<Letter>> = (0..lanes)
@@ -5662,6 +5819,10 @@ mod tests {
 
     #[test]
     fn scalar_single_target_matches_narrow_tiers() {
+        // Kernel test: nothing to compare without the narrow kernels.
+        if !simd_trace_narrow_portable::available() {
+            return;
+        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         if !portable_narrow_kernel_selected() {
             // Round 4 R4-3: on AVX2 hosts the narrow tiers run the AVX2 port,
@@ -6082,9 +6243,12 @@ mod tests {
                     assert!(scratch.saturation_columns.len() <= overflow.size() as usize);
                 }
             }
-            // Hosts without a refilling kernel (AVX2) give no hints.
+            // Hosts without a refilling kernel (AVX2, or no SIMD level) give
+            // no hints.
             #[cfg(any(target_arch = "aarch64"))]
-            assert!(checked > [100, 8][bin], "bin {bin}: {checked}");
+            if crate::util::simd::neon() {
+                assert!(checked > [100, 8][bin], "bin {bin}: {checked}");
+            }
             let _ = checked;
         }
     }
@@ -6396,7 +6560,7 @@ mod tests {
     #[test]
     fn test_coords_endpoint_i8_saturation_promotes_to_i16_bin() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -6435,7 +6599,7 @@ mod tests {
     #[test]
     fn test_coords_endpoint_i16_saturation_promotes_to_i32_bin() {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]

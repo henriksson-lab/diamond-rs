@@ -42,7 +42,7 @@ fn all_vs_all_pass_masks(
     }
 
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx512bw") {
+    if crate::util::simd::avx512bw() {
         // SAFETY: AVX-512BW is runtime-detected and masked loads consume only
         // the 48 initialized fingerprint bytes.
         unsafe { all_vs_all_pass_masks_avx512bw(query, target, threshold, pass_masks) };
@@ -50,7 +50,7 @@ fn all_vs_all_pass_masks(
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::util::simd::avx2() {
         // SAFETY: AVX2 is runtime-detected. Every load consumes exactly the
         // 48 initialized bytes in an `AlignedFingerprint48`.
         unsafe { all_vs_all_pass_masks_avx2(query, target, threshold, pass_masks) };
@@ -362,7 +362,7 @@ mod tests {
                     assert_eq!(dispatched, expected);
 
                     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                    if std::arch::is_x86_feature_detected!("avx2") {
+                    if crate::util::simd::avx2() {
                         let mut avx2 = vec![u64::MAX; query_count];
                         unsafe {
                             all_vs_all_pass_masks_avx2(&query, &target, threshold, &mut avx2)
@@ -370,7 +370,7 @@ mod tests {
                         assert_eq!(avx2, expected);
                     }
                     #[cfg(target_arch = "x86_64")]
-                    if std::arch::is_x86_feature_detected!("avx512bw") {
+                    if crate::util::simd::avx512bw() {
                         let mut avx512 = vec![u64::MAX; query_count];
                         unsafe {
                             all_vs_all_pass_masks_avx512bw(&query, &target, threshold, &mut avx512)

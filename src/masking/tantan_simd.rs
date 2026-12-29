@@ -8,13 +8,14 @@ use std::arch::x86_64::*;
 
 /// Match Source's compile-time `__FMA__ || _MSC_VER` choice. AVX2 alone
 /// does not enable FMA in the default GNU/Clang CMake dispatch object.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub const fn uses_fma() -> bool {
     cfg!(any(target_feature = "fma", target_env = "msvc"))
 }
 
 #[cfg(target_arch = "x86_64")]
 pub fn has_avx2() -> bool {
-    is_x86_feature_detected!("avx2") && (!uses_fma() || is_x86_feature_detected!("fma"))
+    crate::util::simd::avx2() && (!uses_fma() || crate::util::simd::fma())
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -28,10 +29,11 @@ pub fn has_avx2() -> bool {
 /// upstream exactly.
 #[cfg(target_arch = "x86_64")]
 pub fn has_sse41_ssse3() -> bool {
-    is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3")
+    crate::util::simd::sse41() && crate::util::simd::ssse3()
 }
 
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 pub fn has_sse41_ssse3() -> bool {
     false
 }

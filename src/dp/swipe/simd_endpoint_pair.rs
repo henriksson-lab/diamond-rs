@@ -1704,12 +1704,12 @@ macro_rules! dispatch_banded {
 pub(super) fn available() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        std::arch::is_aarch64_feature_detected!("neon")
+        crate::util::simd::neon()
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        std::arch::is_x86_feature_detected!("sse4.1")
-            && std::arch::is_x86_feature_detected!("ssse3")
+        crate::util::simd::sse41()
+            && crate::util::simd::ssse3()
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {

@@ -106,7 +106,7 @@ pub fn score_batch_avx2(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return None;
         }
         // SAFETY: runtime AVX2 detection above guards the implementation.
@@ -150,17 +150,21 @@ pub fn score_batch_simd(
 pub fn native_lane_count() -> usize {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             return 16;
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             return 8;
         }
         return 1;
     }
     #[cfg(target_arch = "aarch64")]
     {
-        8
+        if crate::util::simd::neon() {
+            8
+        } else {
+            1
+        }
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -190,7 +194,7 @@ pub fn score_batch_sse2(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("sse2") {
+        if !crate::util::simd::sse2() {
             return None;
         }
         // SAFETY: runtime SSE2 detection above guards the implementation.
@@ -237,7 +241,10 @@ pub fn score_batch_neon(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // NEON is mandatory in the AArch64 architecture.
+        if !crate::util::simd::neon() {
+            return None;
+        }
+        // SAFETY: NEON was detected.
         return Some(unsafe {
             score_batch_neon_impl(
                 query,

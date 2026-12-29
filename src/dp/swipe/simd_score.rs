@@ -88,7 +88,7 @@ pub fn score_batch_avx2(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return None;
         }
         // SAFETY: guarded by runtime AVX2 detection; all memory accesses in
@@ -189,7 +189,7 @@ pub fn score_full_batch_avx2(
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return None;
         }
         // SAFETY: guarded by runtime AVX2 detection.
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn randomized_avx2_matches_i32_scalar_with_strict_bands() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn avx2_score_treats_seed_mask_as_lookup_only_metadata() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn reports_i16_score_overflow_per_lane() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -812,7 +812,7 @@ mod tests {
 
     #[test]
     fn semi_global_does_not_clamp_each_cell_to_zero() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn rejects_query_codes_outside_the_amino_acid_profile() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn randomized_full_matrix_avx2_matches_scalar() {
-        if !std::arch::is_x86_feature_detected!("avx2") {
+        if !crate::util::simd::avx2() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();

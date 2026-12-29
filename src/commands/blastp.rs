@@ -5299,10 +5299,10 @@ fn run_impl(
         // CPU-feature branches out of the batch loop without cloning the much
         // larger partition worker for every ISA.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let use_avx2_ungapped = std::arch::is_x86_feature_detected!("avx2");
+        let use_avx2_ungapped = crate::util::simd::avx2();
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let use_sse41_ungapped = std::arch::is_x86_feature_detected!("ssse3")
-            && std::arch::is_x86_feature_detected!("sse4.1");
+        let use_sse41_ungapped = crate::util::simd::ssse3()
+            && crate::util::simd::sse41();
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         let use_avx2_ungapped = false;
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -5319,7 +5319,7 @@ fn run_impl(
         // CPU-feature branch.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let subject_index_partition_filter: SubjectIndexPartitionFilter =
-            if std::arch::is_x86_feature_detected!("avx2") {
+            if crate::util::simd::avx2() {
                 filter_subject_indices_partition_to_hits_avx2
             } else {
                 filter_subject_indices_partition_to_hits_baseline
@@ -5329,7 +5329,7 @@ fn run_impl(
             filter_subject_indices_partition_to_hits_baseline;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let borrowed_partition_filter: BorrowedPartitionFilter =
-            if std::arch::is_x86_feature_detected!("avx2") {
+            if crate::util::simd::avx2() {
                 filter_borrowed_partition_to_hits_avx2
             } else {
                 filter_borrowed_partition_to_hits_baseline

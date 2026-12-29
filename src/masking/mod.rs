@@ -2,7 +2,7 @@ pub mod blast_seg;
 pub mod lambda;
 pub mod motifs;
 pub mod tantan;
-pub mod tantan_simd;
+pub(crate) mod tantan_simd;
 
 use crate::basic::value::{Letter, LETTER_MASK, MASK_LETTER, SEED_MASK};
 use crate::data::sequence_set::SequenceSet;

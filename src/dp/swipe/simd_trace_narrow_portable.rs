@@ -59,8 +59,8 @@ pub fn lane_width(score_bin: usize) -> usize {
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if score_bin == 0
-        && !(std::arch::is_x86_feature_detected!("sse4.1")
-            && std::arch::is_x86_feature_detected!("ssse3"))
+        && !(crate::util::simd::sse41()
+            && crate::util::simd::ssse3())
     {
         // The byte tier is unavailable, but an eight-lane chunk still fits
         // the exact SSE2 i32 fallback later in the dispatch chain.
@@ -76,11 +76,11 @@ pub fn lane_width(score_bin: usize) -> usize {
 pub fn available() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        return std::arch::is_x86_feature_detected!("sse2");
+        return crate::util::simd::sse2();
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return std::arch::is_aarch64_feature_detected!("neon");
+        return crate::util::simd::neon();
     }
     #[allow(unreachable_code)]
     false
@@ -108,7 +108,7 @@ pub fn trace_batch_i8(
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("sse4.1") && std::arch::is_x86_feature_detected!("ssse3")
+    if crate::util::simd::sse41() && crate::util::simd::ssse3()
     {
         return Some(unsafe {
             if semi_global {
@@ -119,7 +119,7 @@ pub fn trace_batch_i8(
         });
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    if crate::util::simd::neon() {
         return Some(unsafe {
             if semi_global {
                 trace_i8_core::<true>(query, targets, matrix, cbs)
@@ -146,7 +146,7 @@ pub fn trace_batch_i16(
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("sse2") {
+    if crate::util::simd::sse2() {
         return Some(unsafe {
             if semi_global {
                 trace_i16_core::<true>(query, targets, matrix, cbs)
@@ -156,7 +156,7 @@ pub fn trace_batch_i16(
         });
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    if crate::util::simd::neon() {
         return Some(unsafe {
             if semi_global {
                 trace_i16_core::<true>(query, targets, matrix, cbs)
@@ -184,7 +184,7 @@ pub fn score_batch_i8(
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("sse4.1") && std::arch::is_x86_feature_detected!("ssse3")
+    if crate::util::simd::sse41() && crate::util::simd::ssse3()
     {
         return Some(unsafe {
             if semi_global {
@@ -195,7 +195,7 @@ pub fn score_batch_i8(
         });
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    if crate::util::simd::neon() {
         return Some(unsafe {
             if semi_global {
                 score_i8_core::<true>(query, targets, matrix, cbs)
@@ -223,7 +223,7 @@ pub fn score_batch_i16(
         return None;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("sse2") {
+    if crate::util::simd::sse2() {
         return Some(unsafe {
             if semi_global {
                 score_i16_core::<true>(query, targets, matrix, cbs)
@@ -233,7 +233,7 @@ pub fn score_batch_i16(
         });
     }
     #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
+    if crate::util::simd::neon() {
         return Some(unsafe {
             if semi_global {
                 score_i16_core::<true>(query, targets, matrix, cbs)
@@ -2464,12 +2464,12 @@ mod tests {
     fn byte_tier_available() -> bool {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            std::arch::is_x86_feature_detected!("sse4.1")
-                && std::arch::is_x86_feature_detected!("ssse3")
+            crate::util::simd::sse41()
+                && crate::util::simd::ssse3()
         }
         #[cfg(target_arch = "aarch64")]
         {
-            std::arch::is_aarch64_feature_detected!("neon")
+            crate::util::simd::neon()
         }
     }
     use crate::dp::swipe::{banded_sw_cbs_range, TracebackScratch};

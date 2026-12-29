@@ -65,38 +65,35 @@ thread_local! {
 #[inline]
 fn fingerprint_equal_count(query: &[Letter; FP_LEN], target: &[Letter; FP_LEN]) -> u32 {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx512bw") {
+    if crate::util::simd::avx512bw() {
         // SAFETY: AVX-512BW was detected; the masked loads touch exactly
         // the 48 initialized bytes in each fingerprint.
         return unsafe { fingerprint_equal_count_avx512(query, target) };
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             // SAFETY: AVX2 was detected and both fixed arrays contain all 48
             // bytes loaded by the kernel.
             return unsafe { fingerprint_equal_count_avx2(query, target) };
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             // SAFETY: SSE2 was detected and both fixed arrays contain all 48
             // bytes loaded by the kernel.
             return unsafe { fingerprint_equal_count_sse2(query, target) };
         }
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        // NEON is mandatory for AArch64, and both arrays contain all 48 bytes
+    if crate::util::simd::neon() {
+        // SAFETY: NEON was detected, and both arrays contain all 48 bytes
         // consumed by the three vector loads.
         return unsafe { fingerprint_equal_count_neon(query, target) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        query
-            .iter()
-            .zip(target)
-            .map(|(&q, &t)| u32::from(q == t))
-            .sum()
-    }
+    query
+        .iter()
+        .zip(target)
+        .map(|(&q, &t)| u32::from(q == t))
+        .sum()
 }
 
 /// Compile-time-selected fingerprint comparator. Runtime CPU dispatch happens
@@ -135,7 +132,8 @@ fn fingerprint_equal_count_for<const KERNEL: u8>(
         }
         FP_NEON => {
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is mandatory on AArch64.
+            // SAFETY: this instantiation is selected only after NEON
+            // detection at the group boundary.
             unsafe {
                 return fingerprint_equal_count_neon(query, target);
             }
@@ -429,7 +427,7 @@ pub(crate) fn visit_hamming_group<F>(
         // whole. The AVX-512 kernel remains directly testable, but selecting
         // it for this one sub-kernel creates an ISA mixture upstream does not
         // execute on the benchmark host.
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if crate::util::simd::avx2() {
             return visit_hamming_group_for::<FP_AVX2, F>(
                 query_locs,
                 target_locs,
@@ -439,7 +437,7 @@ pub(crate) fn visit_hamming_group<F>(
                 visit,
             );
         }
-        if std::arch::is_x86_feature_detected!("sse2") {
+        if crate::util::simd::sse2() {
             return visit_hamming_group_for::<FP_SSE2, F>(
                 query_locs,
                 target_locs,
@@ -451,15 +449,16 @@ pub(crate) fn visit_hamming_group<F>(
         }
     }
     #[cfg(target_arch = "aarch64")]
-    return visit_hamming_group_for::<FP_NEON, F>(
-        query_locs,
-        target_locs,
-        query_seqs,
-        ref_seqs,
-        hamming_filter_id,
-        visit,
-    );
-    #[cfg(not(target_arch = "aarch64"))]
+    if crate::util::simd::neon() {
+        return visit_hamming_group_for::<FP_NEON, F>(
+            query_locs,
+            target_locs,
+            query_seqs,
+            ref_seqs,
+            hamming_filter_id,
+            visit,
+        );
+    }
     visit_hamming_group_for::<FP_SCALAR, F>(
         query_locs,
         target_locs,
