@@ -69,10 +69,36 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     /// and leaves `out` unchanged if a row has fewer than `offset +
     /// I8_LANES` bytes. Panics if `out` is shorter than `I8_LANES²`.
     fn transpose_i8(self, rows: &[&[i8]], offset: usize, out: &mut [i8]) -> bool;
+    /// Store every lane sign-extended to `i16` in the first `I8_LANES`
+    /// elements of `dst` (panics if shorter).
+    fn store_i8_as_i16(self, dst: &mut [i16], value: Self::I8);
+
+    /// The level's native vector of `I32_LANES` signed 32-bit lanes.
+    type I32: Copy;
+    const I32_LANES: usize;
+
+    fn splat_i32(self, value: i32) -> Self::I32;
+    /// The first `I32_LANES` values of `src` (panics if shorter).
+    fn load_i32(self, src: &[i32]) -> Self::I32;
+    /// Store all lanes to the first `I32_LANES` elements of `dst` (panics if
+    /// shorter).
+    fn store_i32(self, dst: &mut [i32], value: Self::I32);
+    /// Lane-wise `i32::wrapping_add`.
+    fn add_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
+    /// Lane-wise `i32::wrapping_sub`.
+    fn sub_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
+    /// Lane-wise signed maximum.
+    fn max_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
+    /// Lane-wise bit select `(mask & a) | (!mask & b)`; with lanes of `mask`
+    /// all ones or zero, `a` where set and `b` elsewhere.
+    fn select_i32(self, mask: Self::I32, a: Self::I32, b: Self::I32) -> Self::I32;
 }
 
 /// Largest `I8_LANES` of any level (AVX2); kernels size stack buffers by it.
 pub(crate) const MAX_I8_LANES: usize = 32;
+
+/// Largest `I32_LANES` of any level (AVX2).
+pub(crate) const MAX_I32_LANES: usize = MAX_I8_LANES / 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Best {
@@ -115,6 +141,19 @@ pub(crate) fn best_i8_lanes() -> usize {
         Best::Sse41 => Sse41::I8_LANES,
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Best::Avx2 => Avx2::I8_LANES,
+    }
+}
+
+/// Number of `i32` lanes of the level [`dispatch`] uses.
+pub(crate) fn best_i32_lanes() -> usize {
+    match best() {
+        Best::Portable => Portable::<16>::I32_LANES,
+        #[cfg(target_arch = "aarch64")]
+        Best::Neon => Neon::I32_LANES,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Best::Sse41 => Sse41::I32_LANES,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Best::Avx2 => Avx2::I32_LANES,
     }
 }
 
@@ -201,6 +240,64 @@ impl<const N: usize> SimdLevel for Portable<N> {
 
     fn transpose_i8(self, rows: &[&[i8]], offset: usize, out: &mut [i8]) -> bool {
         transpose_scalar(N, rows, offset, out)
+    }
+
+    #[inline(always)]
+    fn store_i8_as_i16(self, dst: &mut [i16], value: [i8; N]) {
+        for (dst, &value) in dst[..N].iter_mut().zip(&value) {
+            *dst = i16::from(value);
+        }
+    }
+
+    // `I32` holds `MAX_I32_LANES` values (a length of `N / 4` would need
+    // generic const expressions); only the first `I32_LANES` are loaded and
+    // stored, the others stay inert.
+    type I32 = [i32; MAX_I32_LANES];
+    const I32_LANES: usize = {
+        assert!(N % 4 == 0 && N / 4 <= MAX_I32_LANES);
+        N / 4
+    };
+
+    #[inline(always)]
+    fn splat_i32(self, value: i32) -> [i32; MAX_I32_LANES] {
+        [value; MAX_I32_LANES]
+    }
+
+    #[inline(always)]
+    fn load_i32(self, src: &[i32]) -> [i32; MAX_I32_LANES] {
+        let mut value = [0; MAX_I32_LANES];
+        value[..Self::I32_LANES].copy_from_slice(&src[..Self::I32_LANES]);
+        value
+    }
+
+    #[inline(always)]
+    fn store_i32(self, dst: &mut [i32], value: [i32; MAX_I32_LANES]) {
+        dst[..Self::I32_LANES].copy_from_slice(&value[..Self::I32_LANES]);
+    }
+
+    #[inline(always)]
+    fn add_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| a[k].wrapping_add(b[k]))
+    }
+
+    #[inline(always)]
+    fn sub_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| a[k].wrapping_sub(b[k]))
+    }
+
+    #[inline(always)]
+    fn max_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| a[k].max(b[k]))
+    }
+
+    #[inline(always)]
+    fn select_i32(
+        self,
+        mask: [i32; MAX_I32_LANES],
+        a: [i32; MAX_I32_LANES],
+        b: [i32; MAX_I32_LANES],
+    ) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| (mask[k] & a[k]) | (!mask[k] & b[k]))
     }
 }
 
@@ -325,6 +422,55 @@ mod neon {
             unsafe { crate::util::simd::transpose_16_neon(rows, rows.len(), offset, out) };
             true
         }
+
+        #[inline(always)]
+        fn store_i8_as_i16(self, dst: &mut [i16], value: int8x16_t) {
+            assert!(dst.len() >= 16);
+            unsafe {
+                vst1q_s16(dst.as_mut_ptr(), vmovl_s8(vget_low_s8(value)));
+                vst1q_s16(dst.as_mut_ptr().add(8), vmovl_high_s8(value));
+            }
+        }
+
+        type I32 = int32x4_t;
+        const I32_LANES: usize = 4;
+
+        #[inline(always)]
+        fn splat_i32(self, value: i32) -> int32x4_t {
+            unsafe { vdupq_n_s32(value) }
+        }
+
+        #[inline(always)]
+        fn load_i32(self, src: &[i32]) -> int32x4_t {
+            assert!(src.len() >= 4);
+            unsafe { vld1q_s32(src.as_ptr()) }
+        }
+
+        #[inline(always)]
+        fn store_i32(self, dst: &mut [i32], value: int32x4_t) {
+            assert!(dst.len() >= 4);
+            unsafe { vst1q_s32(dst.as_mut_ptr(), value) }
+        }
+
+        #[inline(always)]
+        fn add_i32(self, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vaddq_s32(a, b) }
+        }
+
+        #[inline(always)]
+        fn sub_i32(self, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vsubq_s32(a, b) }
+        }
+
+        #[inline(always)]
+        fn max_i32(self, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vmaxq_s32(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i32(self, mask: int32x4_t, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vbslq_s32(vreinterpretq_u32_s32(mask), a, b) }
+        }
     }
 }
 
@@ -432,6 +578,56 @@ mod x86 {
             unsafe { crate::util::simd::transpose_16_sse2(rows, rows.len(), offset, out) };
             true
         }
+
+        #[inline(always)]
+        fn store_i8_as_i16(self, dst: &mut [i16], value: __m128i) {
+            assert!(dst.len() >= 16);
+            unsafe {
+                let dst = dst.as_mut_ptr();
+                _mm_storeu_si128(dst.cast(), _mm_cvtepi8_epi16(value));
+                _mm_storeu_si128(dst.add(8).cast(), _mm_cvtepi8_epi16(_mm_srli_si128(value, 8)));
+            }
+        }
+
+        type I32 = __m128i;
+        const I32_LANES: usize = 4;
+
+        #[inline(always)]
+        fn splat_i32(self, value: i32) -> __m128i {
+            unsafe { _mm_set1_epi32(value) }
+        }
+
+        #[inline(always)]
+        fn load_i32(self, src: &[i32]) -> __m128i {
+            assert!(src.len() >= 4);
+            unsafe { _mm_loadu_si128(src.as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        fn store_i32(self, dst: &mut [i32], value: __m128i) {
+            assert!(dst.len() >= 4);
+            unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), value) }
+        }
+
+        #[inline(always)]
+        fn add_i32(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_add_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn sub_i32(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_sub_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn max_i32(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_max_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i32(self, mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b)) }
+        }
     }
 
     // SAFETY (every `unsafe` block below): an `Avx2` value exists only if
@@ -535,6 +731,58 @@ mod x86 {
             };
             true
         }
+
+        #[inline(always)]
+        fn store_i8_as_i16(self, dst: &mut [i16], value: __m256i) {
+            assert!(dst.len() >= 32);
+            unsafe {
+                let dst = dst.as_mut_ptr();
+                let low = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(value));
+                let high = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(value, 1));
+                _mm256_storeu_si256(dst.cast(), low);
+                _mm256_storeu_si256(dst.add(16).cast(), high);
+            }
+        }
+
+        type I32 = __m256i;
+        const I32_LANES: usize = 8;
+
+        #[inline(always)]
+        fn splat_i32(self, value: i32) -> __m256i {
+            unsafe { _mm256_set1_epi32(value) }
+        }
+
+        #[inline(always)]
+        fn load_i32(self, src: &[i32]) -> __m256i {
+            assert!(src.len() >= 8);
+            unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        fn store_i32(self, dst: &mut [i32], value: __m256i) {
+            assert!(dst.len() >= 8);
+            unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), value) }
+        }
+
+        #[inline(always)]
+        fn add_i32(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_add_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn sub_i32(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_sub_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn max_i32(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_max_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i32(self, mask: __m256i, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_or_si256(_mm256_and_si256(mask, a), _mm256_andnot_si256(mask, b)) }
+        }
     }
 }
 
@@ -572,6 +820,82 @@ mod tests {
                     bytes
                 })
                 .collect()
+        }
+    }
+
+    /// The `i32` operations and the widening store on fixed inputs: the
+    /// stored `I32_LANES` lanes of each result, then the widened `a`.
+    struct Ops32<'a> {
+        a: &'a [i32],
+        b: &'a [i32],
+        mask: &'a [i32],
+        bytes: &'a [i8],
+    }
+
+    impl SimdKernel for Ops32<'_> {
+        type Output = (Vec<Vec<i32>>, Vec<i16>);
+
+        #[inline(always)]
+        fn run<L: SimdLevel>(self, level: L) -> Self::Output {
+            let a = level.load_i32(self.a);
+            let b = level.load_i32(self.b);
+            let mask = level.load_i32(self.mask);
+            let results = [
+                level.splat_i32(-123_456),
+                level.add_i32(a, b),
+                level.sub_i32(a, b),
+                level.max_i32(a, b),
+                level.select_i32(mask, a, b),
+            ];
+            let words = results
+                .iter()
+                .map(|&value| {
+                    let mut words = vec![0; L::I32_LANES];
+                    level.store_i32(&mut words, value);
+                    words
+                })
+                .collect();
+            let mut widened = vec![0; L::I8_LANES];
+            level.store_i8_as_i16(&mut widened, level.load_i8(self.bytes));
+            (words, widened)
+        }
+    }
+
+    fn inputs32(lanes: usize, seed: u32) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+        let mut x = seed.wrapping_mul(2_246_822_519).wrapping_add(7);
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as i32
+        };
+        let mut a: Vec<i32> = (0..lanes).map(|_| next()).collect();
+        let b: Vec<i32> = (0..lanes).map(|_| next()).collect();
+        // Wrapping edges, and masks that are not all ones or zero.
+        a[0] = i32::MAX;
+        a[1] = i32::MIN;
+        let mask = (0..lanes)
+            .map(|k| match k % 3 {
+                0 => -1,
+                1 => 0,
+                _ => next(),
+            })
+            .collect();
+        (a, b, mask)
+    }
+
+    fn check_level32<L: SimdLevel>(level: L) {
+        for seed in 0..64 {
+            let (a, b, mask) = inputs32(L::I32_LANES, seed);
+            let (bytes, _, _) = inputs(L::I8_LANES, seed);
+            let ops = || Ops32 { a: &a, b: &b, mask: &mask, bytes: &bytes };
+            let actual = level.vectorize(ops());
+            let expected = match L::I8_LANES {
+                16 => Portable::<16>.vectorize(ops()),
+                32 => Portable::<32>.vectorize(ops()),
+                width => panic!("no portable reference for {width} lanes"),
+            };
+            assert_eq!(actual, expected, "seed {seed}");
         }
     }
 
@@ -640,6 +964,26 @@ mod tests {
         }
         check_transpose(Portable::<16>);
         check_transpose(Portable::<32>);
+
+        for width in [16, 32] {
+            let (a, b, mask) = inputs32(width / 4, 3);
+            let (bytes, _, _) = inputs(width, 3);
+            let ops = Ops32 { a: &a, b: &b, mask: &mask, bytes: &bytes };
+            let (words, widened) = if width == 16 {
+                Portable::<16>.vectorize(ops)
+            } else {
+                Portable::<32>.vectorize(ops)
+            };
+            assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [width / 4; 5]);
+            for k in 0..width / 4 {
+                assert_eq!(words[0][k], -123_456);
+                assert_eq!(words[1][k], a[k].wrapping_add(b[k]));
+                assert_eq!(words[2][k], a[k].wrapping_sub(b[k]));
+                assert_eq!(words[3][k], a[k].max(b[k]));
+                assert_eq!(words[4][k], (mask[k] & a[k]) | (!mask[k] & b[k]));
+            }
+            assert!(widened.iter().zip(&bytes).all(|(&w, &b)| w == i16::from(b)));
+        }
     }
 
     #[test]
@@ -647,16 +991,19 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         if let Some(level) = Neon::detect() {
             check_level(level);
+            check_level32(level);
             check_transpose(level);
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             if let Some(level) = Sse41::detect() {
                 check_level(level);
+                check_level32(level);
                 check_transpose(level);
             }
             if let Some(level) = Avx2::detect() {
                 check_level(level);
+                check_level32(level);
                 check_transpose(level);
             }
         }
@@ -669,5 +1016,6 @@ mod tests {
         assert_eq!(lanes, if crate::util::simd::avx2() { 32 } else { 16 });
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         assert_eq!(lanes, 16);
+        assert_eq!(best_i32_lanes(), lanes / 4);
     }
 }

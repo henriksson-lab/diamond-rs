@@ -1,14 +1,16 @@
-//! Scalar anchored SWIPE scoring.
+//! Anchored SWIPE scoring.
 //!
-//! This ports the score-only recurrence from `dp/swipe/anchored.h` into a
-//! straightforward scalar implementation. The C++ version batches targets into
-//! SIMD lanes and consumes subject sequence in blocks; this version keeps the
-//! same anchored band semantics per target.
+//! This ports the score-only recurrence from `dp/swipe/anchored.h`: a scalar
+//! recurrence per target, and one target per SIMD lane (written once for
+//! every level, used with eight or more lanes). The C++ version consumes
+//! subject sequence in blocks; this version keeps the same anchored band
+//! semantics per target.
 
 use crate::basic::value::{Letter, LETTER_MASK};
 use crate::dp::score_profile::LongScoreProfile;
 use crate::stats::cbs::TargetMatrix;
 use crate::stats::score_matrix::ScoreMatrix;
+use crate::util::simd::level::{self, SimdKernel, SimdLevel};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -239,12 +241,14 @@ pub(crate) fn smith_waterman_profiled(
     stats
 }
 
-/// Score anchored extensions in eight AVX2 lanes using the moving diagonal
-/// band from C++ `dp/swipe/anchored.h`.
+/// Score anchored extensions in SIMD lanes, one target per `i32` lane, using
+/// the moving diagonal band from C++ `dp/swipe/anchored.h`. Levels with
+/// fewer than eight `i32` lanes use the scalar recurrence.
 ///
 /// `i32` lanes intentionally replace DIAMOND's `i16` lanes here.  This keeps
-/// the same recurrence while avoiding a second overflow/recompute path.  The
-/// scalar implementation remains the runtime fallback on non-AVX2 hosts.
+/// the same recurrence while avoiding a second overflow/recompute path.  Each
+/// lane computes exactly [`smith_waterman_profiled`] for its target, so the
+/// result does not depend on the lane count.
 pub fn smith_waterman_simd(
     query: &[Letter],
     targets: &mut [Target],
@@ -260,163 +264,187 @@ pub(crate) fn smith_waterman_simd_profiled(
     profile: Option<&LongScoreProfile<i16>>,
     profile_reverse: Option<&LongScoreProfile<i16>>,
 ) -> Stats {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if crate::util::simd::avx2() {
-            // SAFETY: AVX2 was detected at runtime. The implementation only
-            // accesses slices after explicit bounds checks.
-            return unsafe {
-                smith_waterman_avx2(query, targets, score_matrix, profile, profile_reverse)
-            };
-        }
+    // With four `i32` lanes (NEON, SSE4.1, generic) the per-lane substitution
+    // gather costs more than the vector recurrence saves (11% slower than the
+    // scalar recurrence on NEON), so those levels keep the scalar recurrence.
+    if level::best_i32_lanes() < 8 {
+        return smith_waterman_profiled(query, targets, score_matrix, profile, profile_reverse);
     }
-    smith_waterman_profiled(query, targets, score_matrix, profile, profile_reverse)
-}
-
-#[cfg(target_arch = "x86")]
-use std::arch::x86 as arch;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64 as arch;
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn smith_waterman_avx2(
-    query: &[Letter],
-    targets: &mut [Target],
-    score_matrix: &ScoreMatrix,
-    profile: Option<&LongScoreProfile<i16>>,
-    profile_reverse: Option<&LongScoreProfile<i16>>,
-) -> Stats {
-    const LANES: usize = 8;
-    // Low enough that subtracting ordinary protein gap penalties stays well
-    // away from i32 underflow, but lower than every reachable score.
-    const NEG: i32 = i32::MIN / 4;
-
     let mut stats = Stats::default();
     for target in targets.iter() {
         let (gross, net) = target.cells();
         stats.gross_cells += gross;
         stats.net_cells += net;
     }
+    level::dispatch(AnchoredLanes {
+        query,
+        targets,
+        score_matrix,
+        profile,
+        profile_reverse,
+    });
+    stats
+}
 
-    for chunk in targets.chunks_mut(LANES) {
-        let band = chunk
-            .iter()
-            .filter(|target| !target.blank())
-            .map(Target::band)
-            .max()
-            .unwrap_or(0)
-            .max(0) as usize;
-        if band == 0 {
-            continue;
-        }
-        let max_subject_len = chunk
-            .iter()
-            .map(|target| target.seq.len())
-            .max()
-            .unwrap_or(0);
-        let neg = arch::_mm256_set1_epi32(NEG);
-        let mut prev_h = vec![neg; band];
-        let mut curr_h = vec![neg; band];
-        let mut prev_gap = vec![neg; band + 1];
-        let mut curr_gap = vec![neg; band + 1];
+/// The lane kernel of [`smith_waterman_simd_profiled`].
+struct AnchoredLanes<'a> {
+    query: &'a [Letter],
+    targets: &'a mut [Target],
+    score_matrix: &'a ScoreMatrix,
+    profile: Option<&'a LongScoreProfile<i16>>,
+    profile_reverse: Option<&'a LongScoreProfile<i16>>,
+}
 
-        // C++ Matrix::init_channel_nw places the sole reachable origin at
-        // -d_begin in the moving band and leaves all gap states unreachable.
-        for (lane, target) in chunk.iter().enumerate() {
-            if target.blank() || target.band() <= 0 {
+impl SimdKernel for AnchoredLanes<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) {
+        const LANES: usize = level::MAX_I32_LANES;
+        // Low enough that subtracting ordinary protein gap penalties stays well
+        // away from i32 underflow, but lower than every reachable score.
+        const NEG: i32 = i32::MIN / 4;
+
+        let neg = level.splat_i32(NEG);
+        let mut prev_h = Vec::new();
+        let mut curr_h = Vec::new();
+        let mut prev_gap = Vec::new();
+        let mut curr_gap = Vec::new();
+        for chunk in self.targets.chunks_mut(L::I32_LANES) {
+            let band = chunk
+                .iter()
+                .filter(|target| !target.blank())
+                .map(Target::band)
+                .max()
+                .unwrap_or(0)
+                .max(0) as usize;
+            if band == 0 {
                 continue;
             }
-            let origin = -target.d_begin;
-            if origin >= 0 && (origin as usize) < band {
-                let mut values = [NEG; LANES];
-                arch::_mm256_storeu_si256(values.as_mut_ptr().cast(), prev_h[origin as usize]);
-                values[lane] = 0;
-                prev_h[origin as usize] = arch::_mm256_loadu_si256(values.as_ptr().cast());
+            let max_subject_len = chunk
+                .iter()
+                .map(|target| target.seq.len())
+                .max()
+                .unwrap_or(0);
+
+            // Per-lane geometry and gap penalties. A blank target has no
+            // columns, so its lane is never in the band.
+            let mut columns = [0usize; LANES];
+            let mut bands = [0usize; LANES];
+            let mut gap_open = [0i32; LANES];
+            let mut gap_extend = [0i32; LANES];
+            for (lane, target) in chunk.iter().enumerate() {
+                if target.blank() {
+                    continue;
+                }
+                columns[lane] = (target.seq.len() + 1).div_ceil(13) * 13;
+                bands[lane] = target.band().max(0) as usize;
+                let scale = target.matrix_scale.max(1);
+                gap_open[lane] =
+                    (self.score_matrix.gap_open() + self.score_matrix.gap_extend()) * scale;
+                gap_extend[lane] = self.score_matrix.gap_extend() * scale;
             }
-        }
+            let go = level.load_i32(&gap_open);
+            let ge = level.load_i32(&gap_extend);
 
-        let mut best = [-1i32; LANES];
-        let mut best_i = [0i32; LANES];
-        let mut best_j = [0i32; LANES];
+            prev_h.clear();
+            prev_h.resize(band, neg);
+            curr_h.clear();
+            curr_h.resize(band, neg);
+            prev_gap.clear();
+            prev_gap.resize(band + 1, neg);
+            curr_gap.clear();
+            curr_gap.resize(band + 1, neg);
 
-        for j in 0..(max_subject_len + 1).div_ceil(13) * 13 {
-            curr_h.fill(neg);
-            curr_gap.fill(neg);
-            let mut vertical = neg;
-            for r in 0..band {
-                let mut subst = [0i32; LANES];
-                let mut valid = [0i32; LANES];
-                let mut gap_open = [0i32; LANES];
-                let mut gap_extend = [0i32; LANES];
-                let mut q_positions = [0i32; LANES];
+            // C++ Matrix::init_channel_nw places the sole reachable origin at
+            // -d_begin in the moving band and leaves all gap states unreachable.
+            for (lane, target) in chunk.iter().enumerate() {
+                if target.blank() || target.band() <= 0 {
+                    continue;
+                }
+                let origin = -target.d_begin;
+                if origin >= 0 && (origin as usize) < band {
+                    let mut values = [NEG; LANES];
+                    level.store_i32(&mut values, prev_h[origin as usize]);
+                    values[lane] = 0;
+                    prev_h[origin as usize] = level.load_i32(&values);
+                }
+            }
+
+            let mut best = [-1i32; LANES];
+            let mut best_i = [0i32; LANES];
+            let mut best_j = [0i32; LANES];
+
+            for j in 0..(max_subject_len + 1).div_ceil(13) * 13 {
+                let mut letters = [0 as Letter; LANES];
                 for (lane, target) in chunk.iter().enumerate() {
-                    let qrel = target.d_begin + j as i32 + r as i32 - 1;
-                    let in_band = !target.blank()
-                        && j < (target.seq.len() + 1).div_ceil(13) * 13
-                        && (r as i32) < target.band();
-                    if !in_band {
-                        continue;
-                    }
-                    valid[lane] = -1;
-                    q_positions[lane] = qrel;
-                    subst[lane] = padded_substitution(
-                        query,
-                        target,
-                        padded_subject_letter(target, j),
-                        target.query_start + qrel,
-                        score_matrix,
-                        profile,
-                        profile_reverse,
-                    );
-                    let scale = target.matrix_scale.max(1);
-                    gap_open[lane] = (score_matrix.gap_open() + score_matrix.gap_extend()) * scale;
-                    gap_extend[lane] = score_matrix.gap_extend() * scale;
-                }
-
-                let mask = arch::_mm256_loadu_si256(valid.as_ptr().cast());
-                let substitution = arch::_mm256_loadu_si256(subst.as_ptr().cast());
-                let go = arch::_mm256_loadu_si256(gap_open.as_ptr().cast());
-                let ge = arch::_mm256_loadu_si256(gap_extend.as_ptr().cast());
-                let diag = arch::_mm256_add_epi32(prev_h[r], substitution);
-                // The horizontal gap state moves one row up when the diagonal
-                // band advances to the next subject column. Vertical is the
-                // running state within this column.
-                let horizontal = prev_gap[r + 1];
-                let score =
-                    arch::_mm256_max_epi32(diag, arch::_mm256_max_epi32(horizontal, vertical));
-                let score = arch::_mm256_blendv_epi8(neg, score, mask);
-                curr_h[r] = score;
-                let open = arch::_mm256_sub_epi32(score, go);
-                let next_horizontal =
-                    arch::_mm256_max_epi32(arch::_mm256_sub_epi32(horizontal, ge), open);
-                vertical = arch::_mm256_max_epi32(arch::_mm256_sub_epi32(vertical, ge), open);
-                curr_gap[r] = arch::_mm256_blendv_epi8(neg, next_horizontal, mask);
-                vertical = arch::_mm256_blendv_epi8(neg, vertical, mask);
-
-                let mut values = [NEG; LANES];
-                arch::_mm256_storeu_si256(values.as_mut_ptr().cast(), score);
-                for lane in 0..chunk.len() {
-                    if valid[lane] != 0 && values[lane] > best[lane] {
-                        best[lane] = values[lane];
-                        best_i[lane] = q_positions[lane] + 1;
-                        best_j[lane] = j as i32;
+                    if j < columns[lane] {
+                        letters[lane] = padded_subject_letter(target, j);
                     }
                 }
+                // Every row of `curr_h` and `curr_gap` below `band` is
+                // written; row `band` of the gap states stays unreachable.
+                let mut vertical = neg;
+                for r in 0..band {
+                    let mut subst = [0i32; LANES];
+                    let mut valid = [0i32; LANES];
+                    let mut q_positions = [0i32; LANES];
+                    for (lane, target) in chunk.iter().enumerate() {
+                        if j >= columns[lane] || r >= bands[lane] {
+                            continue;
+                        }
+                        let qrel = target.d_begin + j as i32 + r as i32 - 1;
+                        valid[lane] = -1;
+                        q_positions[lane] = qrel;
+                        subst[lane] = padded_substitution(
+                            self.query,
+                            target,
+                            letters[lane],
+                            target.query_start + qrel,
+                            self.score_matrix,
+                            self.profile,
+                            self.profile_reverse,
+                        );
+                    }
+
+                    let mask = level.load_i32(&valid);
+                    let diag = level.add_i32(prev_h[r], level.load_i32(&subst));
+                    // The horizontal gap state moves one row up when the
+                    // diagonal band advances to the next subject column.
+                    // Vertical is the running state within this column.
+                    let horizontal = prev_gap[r + 1];
+                    let score = level.max_i32(diag, level.max_i32(horizontal, vertical));
+                    let score = level.select_i32(mask, score, neg);
+                    curr_h[r] = score;
+                    let open = level.sub_i32(score, go);
+                    let next_horizontal = level.max_i32(level.sub_i32(horizontal, ge), open);
+                    vertical = level.max_i32(level.sub_i32(vertical, ge), open);
+                    curr_gap[r] = level.select_i32(mask, next_horizontal, neg);
+                    vertical = level.select_i32(mask, vertical, neg);
+
+                    let mut values = [NEG; LANES];
+                    level.store_i32(&mut values, score);
+                    for lane in 0..chunk.len() {
+                        if valid[lane] != 0 && values[lane] > best[lane] {
+                            best[lane] = values[lane];
+                            best_i[lane] = q_positions[lane] + 1;
+                            best_j[lane] = j as i32;
+                        }
+                    }
+                }
+                std::mem::swap(&mut prev_h, &mut curr_h);
+                std::mem::swap(&mut prev_gap, &mut curr_gap);
             }
-            std::mem::swap(&mut prev_h, &mut curr_h);
-            std::mem::swap(&mut prev_gap, &mut curr_gap);
-        }
 
-        for lane in 0..chunk.len() {
-            if best[lane] >= 0 {
-                chunk[lane].score = best[lane] + 1;
-                chunk[lane].query_end = best_i[lane];
-                chunk[lane].target_end = best_j[lane];
+            for (lane, target) in chunk.iter_mut().enumerate() {
+                if best[lane] >= 0 {
+                    target.score = best[lane] + 1;
+                    target.query_end = best_i[lane];
+                    target.target_end = best_j[lane];
+                }
             }
         }
     }
-    stats
 }
 
 pub fn anchored_swipe_score(
@@ -467,24 +495,29 @@ mod tests {
         assert_eq!(targets[0].target_end, query.len() as i32);
     }
 
-    #[test]
-    fn anchored_simd_matches_scalar_across_batches_and_bands() {
+    /// Random batches (blank targets, empty and negative bands, reverse
+    /// targets, with and without query profiles) through `level` against
+    /// the scalar recurrence.
+    fn check_level<L: SimdLevel>(level: L) {
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
         let mut state = 0x9e37_79b9u32;
-        let mut next_letter = || {
+        let mut next = move || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 16) % 20) as Letter
+            state >> 16
         };
         for count in 1..=19 {
-            let query: Vec<Letter> = (0..73).map(|_| next_letter()).collect();
+            let query: Vec<Letter> = (0..73).map(|_| (next() % 20) as Letter).collect();
+            let cbs: Vec<i8> = (0..query.len()).map(|_| (next() % 7) as i8 - 3).collect();
+            let profile = make_profile16(&query, Some(&cbs), 0, &matrix);
+            let profile_reverse = profile.reverse();
             let mut expected = Vec::new();
             for lane in 0..count {
-                let len = 9 + lane * 3 % 31;
-                let seq = (0..len).map(|_| next_letter()).collect();
+                let len = if lane % 7 == 5 { 0 } else { 9 + lane * 3 % 31 };
+                let seq = (0..len).map(|_| (next() % 25) as Letter).collect();
                 let query_start = (lane * 2 % 13) as i32;
                 let query_length = (query.len() as i32 - query_start).min(17 + lane as i32);
                 let d_begin = -((lane * 3 % 7) as i32);
-                let width = 2 + (lane * 5 % 15) as i32;
+                let width = if lane % 11 == 4 { -1 } else { 2 + (lane * 5 % 15) as i32 };
                 expected.push(Target::new(
                     seq,
                     d_begin,
@@ -495,22 +528,54 @@ mod tests {
                     lane % 3 == 0,
                 ));
             }
-            let mut actual = expected.clone();
-            let expected_stats = smith_waterman(&query, &mut expected, &matrix);
-            let actual_stats = smith_waterman_simd(&query, &mut actual, &matrix);
-            assert_eq!(actual_stats, expected_stats, "count={count}");
-            for lane in 0..count {
-                assert_eq!(
-                    actual[lane].score, expected[lane].score,
-                    "count={count} lane={lane}"
-                );
-                assert_eq!(
-                    (actual[lane].query_end, actual[lane].target_end),
-                    (expected[lane].query_end, expected[lane].target_end),
-                    "count={count} lane={lane}"
-                );
+            for profiled in [false, true] {
+                let (profile, profile_reverse) = if profiled {
+                    (Some(&profile), Some(&profile_reverse))
+                } else {
+                    (None, None)
+                };
+                let mut expected = expected.clone();
+                let mut actual = expected.clone();
+                smith_waterman_profiled(&query, &mut expected, &matrix, profile, profile_reverse);
+                level.vectorize(AnchoredLanes {
+                    query: &query,
+                    targets: &mut actual,
+                    score_matrix: &matrix,
+                    profile,
+                    profile_reverse,
+                });
+                assert_eq!(actual, expected, "count={count} profiled={profiled}");
             }
         }
+    }
+
+    #[test]
+    fn every_level_matches_scalar_across_batches_and_bands() {
+        check_level(level::Portable::<16>);
+        check_level(level::Portable::<32>);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(neon) = level::Neon::detect() {
+            check_level(neon);
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if let Some(sse41) = level::Sse41::detect() {
+                check_level(sse41);
+            }
+            if let Some(avx2) = level::Avx2::detect() {
+                check_level(avx2);
+            }
+        }
+
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let query: Vec<Letter> = (0..40).map(|i| (i * 7 % 20) as Letter).collect();
+        let mut expected: Vec<Target> = (0..9)
+            .map(|k| Target::new(query[k..].to_vec(), -2, 3 + k as i32, 0, 40, k as i64, false))
+            .collect();
+        let mut actual = expected.clone();
+        let expected_stats = smith_waterman(&query, &mut expected, &matrix);
+        let actual_stats = smith_waterman_simd(&query, &mut actual, &matrix);
+        assert_eq!((actual_stats, actual), (expected_stats, expected));
     }
 
     #[test]

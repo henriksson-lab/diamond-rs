@@ -4622,3 +4622,121 @@ kernel family, fearless_simd evaluation, migration order, risks, benchmarks):
   2051 passed; `DIAMOND_SIMD=generic` subsets pass on both;
   `cargo build --all-targets --all-features -j 2` and `cargo check --target
   x86_64-apple-darwin --all-targets -j 2` succeed with no new warnings.
+
+### SIMD migration round 1
+
+Family: small DP kernels and the score profile (`src/dp/` outside `swipe/`).
+Inventory (`#[target_feature]` / `std::arch` under `src/dp/`, excluding
+`swipe/` and the converted prototype): `score_profile.rs` (AVX2 and SSSE3
+`make_profile8/16`), `anchored.rs` (AVX2 eight-lane anchored recurrence),
+`simd_banded.rs` (x86_64 SSE4.1 anti-diagonal kernel). No other file in the
+family uses intrinsics.
+
+- **`level.rs` ops added:** `store_i8_as_i16` (sign-extending store) and an
+  `i32` vector (`I32`, `I32_LANES`: 4 on NEON/SSE4.1, 8 on AVX2, `N / 4` for
+  `Portable<N>`) with `splat/load/store/add/sub/max/select_i32`
+  (wrapping add/sub; `select_i32` is a bit select, `and/andnot/or` on x86 so
+  it is defined for every mask), plus `best_i32_lanes()`. `Portable<N>`
+  stores `MAX_I32_LANES` values and uses the first `N / 4` (a `[i32; N / 4]`
+  type needs generic const expressions).
+- **Score profile:** one `ProfileRows` kernel (`lookup32_i8` of the
+  `matrix8` row, saturating CBS, final partial vector from zero-padded
+  copies) replaces the AVX2 and SSSE3 copies; NEON and generic used the
+  scalar loop before and now run the kernel. `i16` profiles are widened per
+  vector instead of built as `i8` and converted. The upstream AVX2 rule
+  that CBS skips the ambiguous rows (`l >= TRUE_AA`) is unchanged: it still
+  follows `arch()` (the host's upstream build tier), passed to the kernel as
+  `skip_ambiguous_cbs`, so every SIMD level builds the same profile for a
+  given host and output is unchanged at every `DIAMOND_SIMD` setting. This
+  is the remaining host-dependent behaviour of this family (inherited from
+  upstream, see the `make_profile` comment); unifying it would change
+  AVX2 or non-AVX2 output and is left to the owner.
+- **Anchored recurrence:** one `AnchoredLanes` kernel (one target per `i32`
+  lane, per-lane gap penalties and subject letters hoisted out of the cell
+  loop, redundant per-column fills dropped) replaces the AVX2 code. With
+  four lanes it measured 11% slower than the scalar recurrence on NEON (the
+  per-lane substitution gather dominates; a column-buffer variant was 17%
+  slower), so `smith_waterman_simd_profiled` uses the kernel only when the
+  best level has eight `i32` lanes (AVX2, as before) and the scalar
+  recurrence otherwise (as before). The CLI reaches it only on AVX2
+  (`--anchored-swipe` requires AVX2, as upstream).
+- **`simd_banded_score`:** the SSE4.1 anti-diagonal kernel was slower than
+  the scalar `banded_smith_waterman` it reproduced (Rosetta SSE4.1 66 vs
+  49 us per 300 x 280 band of width 16; the level-generic version on NEON
+  66 vs 35 us), so the kernel is removed and every level uses the scalar
+  recurrence (same scores; the function has no callers in the crate).
+- Counts (`git show HEAD:...` vs now; non-test = lines before
+  `#[cfg(test)]`):
+
+  | file | lines (non-test) before -> after | `unsafe` before -> after | `#[target_feature]` before -> after |
+  |---|---|---|---|
+  | `dp/score_profile.rs` | 561 (417) -> 485 (294) | 14 -> 0 | 6 -> 0 |
+  | `dp/anchored.rs` | 546 (436) -> 611 (464) | 2 -> 0 | 1 -> 0 |
+  | `dp/simd_banded.rs` | 242 (171) -> 109 (38) | 2 -> 0 | 1 -> 0 |
+  | `util/simd/level.rs` | 673 (540) -> 1021 (788) | 41 -> 65 | 4 -> 4 |
+
+  Kernel files: non-test 1024 -> 796 lines, `unsafe` 18 -> 0,
+  `#[target_feature]` 8 -> 0; `level.rs` +248 non-test lines (eight ops at
+  three vector levels plus `Portable`), its trampolines unchanged.
+- Micro-benchmarks (user+sys seconds, min / median of 7 alternating runs, 5
+  for generic; p8/p16: `make_profile8/16` of a 300-letter query with CBS,
+  400k/300k calls; anch: `smith_waterman_simd` 16 targets 128 x 64 band,
+  4000 calls; band: `simd_banded_score` 300 x 280 width 16, 30k calls;
+  machine load 17-30):
+
+  | kernel | arm64 NEON base -> new | arm64 generic | Rosetta SSE4.1 | Rosetta generic |
+  |---|---|---|---|---|
+  | p8 | 2.84 -> 0.51 (-82%) | 2.82 -> 1.13 (-60%) | 1.25 -> 1.27 (+1.6% min, -0.8% median) | 5.47 -> 2.23 (-59%) |
+  | p16 | 2.14 -> 0.40 (-81%) | 2.13 -> 0.84 (-61%) | 1.73 -> 0.93 (-46%) | 4.06 -> 1.63 (-60%) |
+  | anch | 1.51 -> 1.52 (+0.7%, same scalar code) | 1.42 -> 1.40 | 4.06 -> 4.08 (scalar both) | 4.08 -> 4.15 (scalar both) |
+  | band | 1.24 -> 1.24 (scalar both) | 1.17 -> 1.18 | 2.44 -> 1.86 (-24%) | 1.87 -> 1.90 (scalar both) |
+
+- CLI (`-p 1`, user+sys min / median of 7 alternating runs, x86-parity
+  data: `clu.faa` vs `db.dmnd`, long `e1q` vs `e1db`, blastx `reads.fna`;
+  upstream = 2.1.24 arm64):
+
+  | case | arm64 base | arm64 new | upstream | Rosetta base -> new (5 runs) |
+  |---|---|---|---|---|
+  | default | 0.16 / 0.18 | 0.16 / 0.18 | 0.23 / 0.24 | 0.22 -> 0.23 / 0.25 -> 0.24 |
+  | `--sensitive` | 0.94 / 0.99 | 0.93 / 0.99 | 1.35 / 1.39 | 1.16 -> 1.11 / 1.24 -> 1.21 |
+  | `--very-sensitive` | 0.55 / 0.61 | 0.56 / 0.58 | 0.63 / 0.66 | 0.72 -> 0.72 / 0.79 -> 0.79 |
+  | `--ultra-sensitive` | 2.32 / 2.43 | 2.30 / 2.42 | 2.70 / 2.81 | 2.93 -> 2.94 / 3.50 -> 3.88 |
+  | long `--ultra-sensitive` | 0.61 / 0.66 | 0.61 / 0.70 | 0.96 / 0.98 | 0.81 -> 0.80 / 0.91 -> 0.91 |
+  | blastx `-F 15 --sensitive` | 0.66 / 0.74 | 0.66 / 0.73 | 0.89 / 0.90 | 0.89 -> 0.85 / 0.94 -> 0.94 |
+
+  Profile construction is a small share of a search, so the CLI is flat
+  (min within +-2% on arm64; the Rosetta medians are noise, minima within
+  +-1.5% except the 0.2 s default case).
+- Output: a 162-case CLI set (blastp fast..ultra-sensitive, `--ext
+  full/global`, `--swipe`, `--anchored-swipe`, CBS 0-4, matrices, gaps,
+  long 14-15k proteins with CBS and custom matrices, blastx incl. `-F 15`,
+  cluster/linclust/deepclust, `-p 1` and `-p 2`) is byte-identical (outputs,
+  stdout, return codes) between the pre-round build and this round at NEON
+  and `DIAMOND_SIMD=generic`, and under Rosetta at SSE4.1 and generic; NEON
+  = SSE4.1 = generic. (`--anchored-swipe` cases stop with the upstream
+  "requires AVX2" error on these hosts. Rosetta generic blastx `--swipe -p 1`
+  exceeds the 300 s case timeout; rerun with 1500 s it is identical in both
+  builds and equal to NEON.)
+- Tests: `score_profile::tests::every_level_matches_scalar_reference` (i8
+  and i16, both CBS rules, all letter codes with the seed mask, lengths
+  0-257) and `anchored::tests::every_level_matches_scalar_across_batches_and_bands`
+  (blank targets, empty/negative bands, reverse targets, with and without
+  profiles) run the kernels at `Portable<16>`, `Portable<32>` and every
+  detected level; `level::tests` cover the new ops. They replace
+  `randomized_x86_profiles_match_scalar_dispatch_semantics` and
+  `anchored_simd_matches_scalar_across_batches_and_bands`.
+- **Not verified locally (AVX2 CI only):** the AVX2 implementations of the
+  new ops (`store_i8_as_i16`, the `i32` ops), the AVX2 profile kernel
+  (previously `matrix8_low/high`, now the `matrix8` row through
+  `lookup32_i8`, equal since the stop-score fix), and the anchored kernel at
+  eight lanes, which is the only level where it runs. `cargo check`/build
+  for x86_64 compile them; the level tests above exercise them on AVX2 CI,
+  and `Portable<32>` runs the eight-lane layout here.
+- Verification: `cargo test --release -j 4 --no-fail-fast` 2193 passed, 0
+  failed, and the same with `DIAMOND_SIMD=generic`; Rosetta `cargo test
+  --release --target x86_64-apple-darwin --lib -j 2` 2051 passed (also with
+  `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
+  and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
+  with no warnings in the changed files.
+- Left for later rounds: nothing else in this family. `banded_3frame`
+  (round 2) and the `swipe/` kernels keep their own intrinsics.
