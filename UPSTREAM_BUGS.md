@@ -211,6 +211,12 @@ for v in 127 128 -129; do diamond blastp -q s_q.faa -d s_db -o out_$v.tsv -p 1 -
 - Expected: reject values outside the supported range.
 - Suggested fix: validate `-128 <= stop_match_score <= 127` (or the narrowest kernel range) at startup.
 
+### `--stop-match-score` lands in the wrong slot of the split (`vpshufb`) score tables
+- Affects: `--stop-match-score` other than 1 with `*` in query and target, in kernels that use `matrix8_low/high` or `matrix8u_low/high` (upstream AVX2: the 8-bit SWIPE score vector, `score_vector_int8.h:264`, `score_profile.cpp:58`; the 16-bit one, `score_vector_int16.h:67-68`). Severity: wrong output (alignment scores differ from the 32-bit matrix and from the other builds)
+- Upstream location: `src/stats/score_matrix.h:45-46`. `Scores(..., bias, modulo = 16, offset)` builds tables whose column `j` holds letter `j % 16 + offset`, but the stop/stop override always writes column 24, and writes it without `bias`. In the low table column 24 is letter 8 of the upper 128-bit half, so a `*` query letter against target `I` in lanes 16-31 scores the stop-match score; in the high table letter 24 sits at columns 8 and 24, so `*`/`*` in lanes 0-15 keeps the matrix score (1); and the biased (`u`) tables get the unbiased value, i.e. the stop score minus the bias.
+- Reproduction: upstream needs an AVX2 host (not available on the arm64 audit machine). The port inherited the tables, and its NEON/SSE4.1 SWIPE kernels read them like AVX2 `vpshufb` does, which shows the effect on arm64: `work/simd-eval/stop/run.sh` (40 queries with a `*` every 9 residues, targets derived from them, `--stop-match-score 10 -f 6 qseqid sseqid score`): upstream arm64, and the port with `DIAMOND_SIMD=generic`, report q0/t0_1 score 977; the port's NEON build before the fix 806.
+- Port: `build_i8_scores` writes the biased override to every column that holds letter 24 (audit round 28, SIMD structure evaluation), so all levels use the same entries as the 32-bit matrix.
+
 ### Custom matrix scores are silently truncated to `int8_t`; short rows use uninitialised values
 - Affects: `--custom-matrix`. Severity: wrong output
 - Upstream location: `src/stats/score_matrix.cpp:141-145`. `int score; ss >> score; scores[...] = score;` narrows to `int8_t` without checking. When a row has fewer values than the header, `ss >> score` fails and the uninitialised `score` is stored.

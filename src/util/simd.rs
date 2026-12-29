@@ -1,3 +1,5 @@
+pub(crate) mod level;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     /// Upstream's `Arch::None` (never selected by detection).
@@ -314,14 +316,14 @@ pub fn transpose(data: &[&[i8]], n: usize, out: &mut [i8], width: usize) {
             return;
         }
         if width == 16 && sse2() {
-            transpose_16_sse2(data, n, out);
+            transpose_16_sse2(data, n, 0, out);
             return;
         }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
         if width == 16 && neon() {
-            transpose_16_neon(data, n, out);
+            transpose_16_neon(data, n, 0, out);
             return;
         }
     }
@@ -343,7 +345,7 @@ fn bit_reverse(value: usize, bits: u32) -> usize {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse2")]
-unsafe fn transpose_16_sse2(data: &[&[i8]], n: usize, out: &mut [i8]) {
+unsafe fn transpose_16_sse2(data: &[&[i8]], n: usize, offset: usize, out: &mut [i8]) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -353,8 +355,8 @@ unsafe fn transpose_16_sse2(data: &[&[i8]], n: usize, out: &mut [i8]) {
     let mut rows = [zero; 16];
     let row0 = 16 - n;
     for (dst, src) in rows[row0..].iter_mut().zip(data.iter().take(n)) {
-        debug_assert!(src.len() >= 16);
-        *dst = _mm_loadu_si128(src.as_ptr().cast());
+        debug_assert!(src.len() >= offset + 16);
+        *dst = _mm_loadu_si128(src.as_ptr().add(offset).cast());
     }
     for group in (0..16).step_by(2) {
         let a = rows[group];
@@ -554,15 +556,15 @@ pub(crate) unsafe fn transpose_32_avx2(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn transpose_16_neon(data: &[&[i8]], n: usize, out: &mut [i8]) {
+unsafe fn transpose_16_neon(data: &[&[i8]], n: usize, offset: usize, out: &mut [i8]) {
     use std::arch::aarch64::*;
 
     let zero = vdupq_n_s8(0);
     let mut rows = [zero; 16];
     let row0 = 16 - n;
     for (dst, src) in rows[row0..].iter_mut().zip(data.iter().take(n)) {
-        debug_assert!(src.len() >= 16);
-        *dst = vld1q_s8(src.as_ptr());
+        debug_assert!(src.len() >= offset + 16);
+        *dst = vld1q_s8(src.as_ptr().add(offset));
     }
     for group in (0..16).step_by(2) {
         let pair = vtrnq_s8(rows[group], rows[group + 1]);
@@ -600,6 +602,7 @@ unsafe fn transpose_16_neon(data: &[&[i8]], n: usize, out: &mut [i8]) {
     }
 }
 
+#[cfg(test)]
 pub fn transpose_16(data: &[&[i8]], n: usize, out: &mut [i8]) {
     transpose(data, n, out, 16);
 }

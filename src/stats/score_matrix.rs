@@ -45,10 +45,16 @@ fn build_i8_scores(
             if i < AMINO_ACID_COUNT && j2 < AMINO_ACID_COUNT {
                 data[i * 32 + j] = (scores[i * AMINO_ACID_COUNT + j2] as i16 + bias as i16) as i8;
             }
+            // The stop/stop score goes to every slot that holds letter 24,
+            // biased like the other entries. Upstream (score_matrix.h:45-46)
+            // always writes the unbiased score to slot 24*32+24, which in the
+            // 16-column `vpshufb` tables (`modulo` 16) is letter 8 of the low
+            // table, and leaves letter 24 of the high table at the matrix
+            // score, so those kernels disagreed with the 32-bit matrix.
+            if stop_match_score != 1 && i == 24 && j2 == 24 {
+                data[i * 32 + j] = (stop_match_score as i16 + bias as i16) as i8;
+            }
         }
-    }
-    if stop_match_score != 1 {
-        data[24 * 32 + 24] = stop_match_score as i8;
     }
     data
 }
@@ -1365,6 +1371,32 @@ mod tests {
         assert_eq!(sm.joint_probs().unwrap().len(), 400);
         assert_eq!(sm.background_freqs(), &BLOSUM62_BACKGROUND_FREQS);
         assert!((sm.freq_ratios().unwrap()[1][1] - 3.90294070).abs() < 1e-8);
+    }
+
+    #[test]
+    fn stop_match_score_reaches_every_stop_slot_of_the_split_tables() {
+        let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 7, 0).unwrap();
+        let plain = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        assert_eq!(sm.matrix8()[24 * 32 + 24], 7);
+        // `vpshufb` halves (and NEON's two-register lookup) read letter 24
+        // from the high table at columns 8 and 24; the low table never holds
+        // it and must equal the plain matrix.
+        assert_eq!(sm.matrix8_high()[24 * 32 + 8], 7);
+        assert_eq!(sm.matrix8_high()[24 * 32 + 24], 7);
+        assert_eq!(sm.matrix8_low()[..], plain.matrix8_low()[..]);
+        assert_eq!(sm.matrix8u_high()[24 * 32 + 8] as u8, sm.matrix8u()[24 * 32 + 24]);
+        assert_eq!(sm.matrix8u_high()[24 * 32 + 24] as u8, sm.matrix8u()[24 * 32 + 24]);
+        assert_eq!(sm.matrix8u()[24 * 32 + 24], (7 + sm.bias()) as u8);
+        assert_eq!(sm.matrix8u_low()[..], plain.matrix8u_low()[..]);
+        // Every column of the split tables is the full table's entry.
+        for letter in 0..32 {
+            for column in 0..32 {
+                let full = sm.matrix8()[letter * 32 + (column % 16)];
+                assert_eq!(sm.matrix8_low()[letter * 32 + column], full);
+                let full = sm.matrix8()[letter * 32 + 16 + (column % 16)];
+                assert_eq!(sm.matrix8_high()[letter * 32 + column], full);
+            }
+        }
     }
 
     #[test]

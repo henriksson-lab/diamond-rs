@@ -4553,3 +4553,72 @@ is below. Nothing changes on Unix.
   compiler, scratch `work/fix44/fakecc.sh`); no new warnings. Runtime
   behaviour of every Windows fix (CRLF expectations, append-only detection,
   liveness probe, libm tolerance) is verified only by CI.
+
+### SIMD structure evaluation
+
+Owner requirements: runtime detection in one binary, `fearless_simd` if suited
+or else kernels generic over a level, no SIMD in public APIs, minimal public
+surface, identical output at every level. Full write-up (op inventory per
+kernel family, fearless_simd evaluation, migration order, risks, benchmarks):
+`work/simd-eval/RECOMMENDATION.md`.
+
+- **Decision: crate-private level tokens, not `fearless_simd`.**
+  `src/util/simd/level.rs`: `SimdLevel` (zero-sized `Neon`, `Sse41`, `Avx2`
+  tokens that exist only after detection through the `util::simd`
+  predicates, so `DIAMOND_SIMD` applies; `Portable<N>` scalar reference) with
+  `#[inline(always)]` lane-wise ops, one `#[target_feature]` trampoline per
+  level (`vectorize`), and `dispatch` (cached best level). Kernels implement
+  `SimdKernel::run<L>` once. fearless_simd 1.4.0 covers nearly all ops and
+  matched raw NEON codegen (+3%), but its levels differ from DIAMOND's
+  (SSE4.2+POPCNT tier, AVX-512 tier, no aarch64 fallback without a feature;
+  SSE4.1-only CPUs drop to SSE2 with scalar byte shuffles), its fast ops are
+  implementation-defined outside their domain (identical output needs the
+  `*_precise` variants: +8-10% on the SSE 32-entry lookup), and the
+  DIAMOND-specific instruction tricks would need its `kernel!` escape hatch,
+  i.e. per-level code again.
+- **Prototype: `dp/ungapped_simd.rs` and `dp/scan_diags.rs`.** Their AVX2,
+  SSE4.1 and NEON copies are one generic kernel each; blastp's
+  `UNGAPPED_*` const dispatch became `run_ungapped_kernel_at::<Avx2/Sse41>`
+  (token via `assume_supported`, selected once per run as before). The
+  `pub(crate) unsafe` `window_ungapped_best_into_{avx2,sse41}` are replaced
+  by the safe `window_ungapped_best_into_level`. Non-test lines:
+  ungapped 496 -> 263, scan_diags 366 -> 252; `unsafe` in both files 23 -> 0;
+  `level.rs` adds 538. The generic level now runs the same kernel
+  (`Portable<16>`), same results. The 16-lane transposes read from an offset
+  (no per-block row-slice array; it cost 15% cycles). The final partial
+  block is transposed whenever the slices are long enough (upstream's
+  padded behaviour), also on SSE4.1/NEON.
+- **Fixed: `--stop-match-score` in the split score tables.**
+  `build_i8_scores` wrote the stop/stop override to slot 24*32+24 in the
+  16-column `matrix8_low/high` and `matrix8u_low/high` tables (upstream
+  score_matrix.h:45-46): the wrong letter (letter 8 of the low table's upper
+  half; letter 24 of the high table left at the matrix score) and unbiased in
+  the biased tables. The AVX2 kernels and the NEON/SSE4.1 SWIPE pair kernels
+  (which mirror the AVX2 profile) read them, so `*`/`*` scored differently
+  from the 32-bit matrix: arm64 `--stop-match-score 10`, q0/t0_1 score 806
+  (NEON) vs 977 (`DIAMOND_SIMD=generic`, upstream 2.1.24 arm64). Now the
+  biased override goes to every column holding letter 24; NEON output equals
+  generic and upstream (`work/simd-eval/stop/`). UPSTREAM_BUGS.md entry
+  added (upstream AVX2 not reproducible locally). Default
+  `--stop-match-score 1` is unaffected.
+- **Not verified locally:** the AVX2 ops (no AVX2 here or under Rosetta);
+  `every_available_level_matches_portable` and the per-family level tests
+  run them on AVX2 CI. The AVX2 `lookup32_i8` broadcasts the halves of
+  `matrix8` instead of loading `matrix8_low/high` (equal after the fix).
+- Tests: `util::simd::level::tests::*` (each detected level against
+  `Portable`), `ungapped_simd::tests::every_level_matches_scalar_for_all_batch_sizes_and_masked_letters`
+  and `scan_diags::tests::every_level_matches_saturating_reference` (both
+  include `Portable<32>`, the AVX2 lane layout), `score_matrix::tests::stop_match_score_reaches_every_stop_slot_of_the_split_tables`;
+  they replace the per-kernel avx2/sse41/neon tests.
+- Measurements (min of alternating runs on a machine at load 25-30;
+  `/usr/bin/time -l` cycles for the micro-benchmarks): arm64 NEON ungapped
+  window 40 / 64: -37% / -14% cycles, scan_diags128 equal; Rosetta SSE4.1
+  -28% / -7%, scan_diags +1.5%. blastp `-p 1` (q2000/q200/long vs
+  `perf-memory/d`): arm64 and x86 within +-1.5% except x86 `--sensitive`
+  3.85 s -> 3.61 s; outputs identical old vs new, and NEON = SSE4.1 =
+  generic for every case.
+- Verification: `cargo test --release -j 2 --no-fail-fast` 2192 passed, 0
+  failed; Rosetta `cargo test --release --target x86_64-apple-darwin --lib`
+  2051 passed; `DIAMOND_SIMD=generic` subsets pass on both;
+  `cargo build --all-targets --all-features -j 2` and `cargo check --target
+  x86_64-apple-darwin --all-targets -j 2` succeed with no new warnings.

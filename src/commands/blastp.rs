@@ -320,52 +320,37 @@ type BorrowedPartitionFilter = for<'a, 'b> unsafe fn(
     UngappedKernel,
 ) -> usize;
 
-const UNGAPPED_PORTABLE: u8 = 0;
-const UNGAPPED_AVX2: u8 = 1;
-const UNGAPPED_SSE41: u8 = 2;
-
+/// Stage-2 kernel at the x86 level selected once per run (elsewhere the
+/// portable entry dispatches per call, which also covers NEON).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
-fn run_ungapped_kernel<const KERNEL: u8>(
+fn run_ungapped_kernel_at<L: crate::util::simd::level::SimdLevel>(
     query: &[Letter],
     subjects: &[&[Letter]],
     window: usize,
     score_matrix: &ScoreMatrix,
     out: &mut [i32],
 ) {
-    if KERNEL == UNGAPPED_AVX2 {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        // SAFETY: this function item is selected only after the one-time AVX2
-        // check at the blastp run boundary.
-        unsafe {
-            crate::dp::simd_ungapped::window_ungapped_best_into_avx2(
-                query,
-                subjects,
-                window,
-                score_matrix,
-                out,
-            );
-            return;
-        }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        unreachable!("AVX2 specialization on a non-x86 target");
-    }
-    if KERNEL == UNGAPPED_SSE41 {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        // SAFETY: this function item is selected only after the one-time
-        // SSSE3/SSE4.1 checks at the blastp run boundary.
-        unsafe {
-            crate::dp::simd_ungapped::window_ungapped_best_into_sse41(
-                query,
-                subjects,
-                window,
-                score_matrix,
-                out,
-            );
-            return;
-        }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        unreachable!("SSE4.1 specialization on a non-x86 target");
-    }
+    // SAFETY: this function item is selected only after `L::detect()`
+    // succeeded at the blastp run boundary.
+    let level = unsafe { L::assume_supported() };
+    crate::dp::simd_ungapped::window_ungapped_best_into_level(
+        level,
+        query,
+        subjects,
+        window,
+        score_matrix,
+        out,
+    );
+}
+
+fn run_ungapped_kernel_portable(
+    query: &[Letter],
+    subjects: &[&[Letter]],
+    window: usize,
+    score_matrix: &ScoreMatrix,
+    out: &mut [i32],
+) {
     crate::dp::simd_ungapped::window_ungapped_best_into(query, subjects, window, score_matrix, out);
 }
 
@@ -5298,21 +5283,22 @@ fn run_impl(
         // Select the stage-2 kernel once. A tiny const-generic trampoline keeps
         // CPU-feature branches out of the batch loop without cloning the much
         // larger partition worker for every ISA.
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let use_avx2_ungapped = crate::util::simd::avx2();
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let use_sse41_ungapped = crate::util::simd::ssse3()
-            && crate::util::simd::sse41();
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let use_avx2_ungapped = false;
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let use_sse41_ungapped = false;
-        let (ungapped_lane_count, ungapped_kernel): (usize, UngappedKernel) = if use_avx2_ungapped {
-            (32, run_ungapped_kernel::<UNGAPPED_AVX2>)
-        } else if use_sse41_ungapped {
-            (16, run_ungapped_kernel::<UNGAPPED_SSE41>)
-        } else {
-            (16, run_ungapped_kernel::<UNGAPPED_PORTABLE>)
+        let ungapped_lane_count = crate::dp::simd_ungapped::preferred_lane_count();
+        let ungapped_kernel: UngappedKernel = {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            use crate::util::simd::level::{Avx2, SimdLevel, Sse41};
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if Avx2::detect().is_some() {
+                run_ungapped_kernel_at::<Avx2>
+            } else if Sse41::detect().is_some() {
+                run_ungapped_kernel_at::<Sse41>
+            } else {
+                run_ungapped_kernel_portable
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                run_ungapped_kernel_portable
+            }
         };
         // Upstream instantiates the complete stage-1 worker in its AVX2 namespace.
         // Select that worker once per run so the partition hot path contains no

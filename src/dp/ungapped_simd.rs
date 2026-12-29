@@ -1,22 +1,20 @@
 //! Translation of `diamond/src/dp/ungapped_simd.{h,cpp}`.
 //!
-//! Each lane is a signed saturating i8 accumulator biased by `SCHAR_MIN`.
-//! x86-64 hosts use the 32-lane AVX2 layout and ARM NEON hosts the 16-lane
-//! layout from upstream; other hosts retain the architecture-neutral path.
+//! Each lane is a signed saturating i8 accumulator biased by `SCHAR_MIN`,
+//! one subject per lane. The kernel is written once over
+//! [`SimdLevel`]: 32 lanes with AVX2, 16 with SSE4.1 or NEON, and the
+//! 16-lane scalar `Portable` level elsewhere (same arithmetic).
 
 use crate::basic::value::{Letter, LETTER_MASK};
 use crate::stats::score_matrix::ScoreMatrix;
+use crate::util::simd::level::{self, SimdKernel, SimdLevel, MAX_I8_LANES};
 
 const SCORE_BIAS: i8 = i8::MIN;
 
 /// Number of subjects handled by one production stage-2 batch.
 #[inline]
 pub fn preferred_lane_count() -> usize {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if crate::util::simd::avx2() {
-        return 32;
-    }
-    16
+    level::best_i8_lanes()
 }
 
 /// C++ `window_ungapped(...)`, returning an owned Rust result vector.
@@ -40,285 +38,82 @@ pub fn window_ungapped_into(
     out: &mut [i32],
 ) {
     validate_buffers(query, subjects, window, out);
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if subjects.len() <= 32 && crate::util::simd::avx2() {
-        // SAFETY: AVX2 was detected above and validate_buffers established
-        // that every input has at least `window` accessible letters.
-        unsafe {
-            window_ungapped_avx2(query, subjects, window, score_matrix, out);
-        }
-        return;
-    }
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if subjects.len() <= 16
-        && crate::util::simd::ssse3()
-        && crate::util::simd::sse41()
-    {
-        // SAFETY: SSSE3 and SSE4.1 were detected above and validate_buffers
-        // established that every input has `window` accessible letters.
-        unsafe {
-            window_ungapped_sse41(query, subjects, window, score_matrix, out);
-        }
-        return;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    if subjects.len() <= 16 && crate::util::simd::neon() {
-        // SAFETY: NEON was detected; validate_buffers established
-        // that all reads are in bounds.
-        unsafe {
-            window_ungapped_neon(query, subjects, window, score_matrix, out);
-        }
-        return;
-    }
-
-    for (score, subject) in out.iter_mut().zip(subjects) {
-        *score = saturating_window_score(query, subject, window, score_matrix);
-    }
+    level::dispatch(WindowUngapped {
+        query,
+        subjects,
+        window,
+        score_matrix,
+        out,
+    });
 }
 
-/// C++ AArch64 `window_ungapped`: one subject per signed-byte NEON lane.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn window_ungapped_neon(
-    query: &[Letter],
-    subjects: &[&[Letter]],
+/// C++ `ARCH_*::window_ungapped` for every level. Batches wider than the
+/// level's lanes use the per-subject scalar recurrence (same results).
+struct WindowUngapped<'a> {
+    query: &'a [Letter],
+    subjects: &'a [&'a [Letter]],
     window: usize,
-    score_matrix: &ScoreMatrix,
-    out: &mut [i32],
-) {
-    use std::arch::aarch64::*;
+    score_matrix: &'a ScoreMatrix,
+    out: &'a mut [i32],
+}
 
-    debug_assert!(subjects.len() <= 16);
-    let mut subject_block = [0i8; 16 * 16];
-    let mut subject_rows = [&[][..]; 16];
-    let mut best_bytes = [SCORE_BIAS; 16];
-    let mut score = vdupq_n_s8(SCORE_BIAS);
-    let mut best = score;
-    let low_nibble = vdupq_n_s8(0x0f);
-    let high_start = vdupq_n_s8(16);
+impl SimdKernel for WindowUngapped<'_> {
+    type Output = ();
 
-    let lane_offset = 16 - subjects.len();
-    for block_begin in (0..window).step_by(16) {
-        let block_len = (window - block_begin).min(16);
-        if block_len == 16 {
-            for (row, subject) in subject_rows.iter_mut().zip(subjects) {
-                *row = &subject[block_begin..];
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) {
+        let WindowUngapped {
+            query,
+            subjects,
+            window,
+            score_matrix,
+            out,
+        } = self;
+        let lanes = L::I8_LANES;
+        if subjects.len() > lanes {
+            for (score, subject) in out.iter_mut().zip(subjects) {
+                *score = saturating_window_score(query, subject, window, score_matrix);
             }
-            crate::util::simd::transpose_16(
-                &subject_rows[..subjects.len()],
-                subjects.len(),
-                &mut subject_block,
-            );
-        } else {
-            subject_block.fill(0);
-            for position in 0..block_len {
-                for (lane, subject) in subjects.iter().enumerate() {
-                    subject_block[position * 16 + lane_offset + lane] =
-                        subject[block_begin + position];
+            return;
+        }
+        let mut block = level.byte_block();
+        let block = block.as_mut();
+        let letter_mask = level.splat_i8(LETTER_MASK);
+        let mut score = level.splat_i8(SCORE_BIAS);
+        let mut best = score;
+        let lane_offset = lanes - subjects.len();
+        for block_begin in (0..window).step_by(lanes) {
+            let block_len = (window - block_begin).min(lanes);
+            // Upstream transposes a complete vector of every subject, also
+            // for the final partial block (its SequenceSet is padded). Do the
+            // same whenever the slices are long enough; otherwise gather the
+            // remaining letters of the block lane by lane.
+            if !level.transpose_i8(subjects, block_begin, block) {
+                block[..lanes * lanes].fill(0);
+                for position in 0..block_len {
+                    let column = &mut block[position * lanes + lane_offset..][..subjects.len()];
+                    for (dst, subject) in column.iter_mut().zip(subjects) {
+                        *dst = subject[block_begin + position];
+                    }
                 }
             }
-        }
-        for position in 0..block_len {
-            let letters = vandq_s8(
-                vld1q_s8(subject_block.as_ptr().add(position * 16)),
-                vdupq_n_s8(LETTER_MASK),
-            );
-
-            let query_letter = (query[block_begin + position] & LETTER_MASK) as usize;
-            let row = score_matrix.matrix8().as_ptr().add(query_letter * 32);
-            let match_scores = {
-                let indices = vreinterpretq_u8_s8(vandq_s8(letters, low_nibble));
-                let low_scores = vqtbl1q_s8(vld1q_s8(row), indices);
-                let high_scores = vqtbl1q_s8(vld1q_s8(row.add(16)), indices);
-                let high_mask = vcgeq_s8(letters, high_start);
-                vbslq_s8(high_mask, high_scores, low_scores)
-            };
-            score = vqaddq_s8(score, match_scores);
-            best = vmaxq_s8(best, score);
-        }
-    }
-
-    vst1q_s8(best_bytes.as_mut_ptr(), best);
-    for (dst, &value) in out.iter_mut().zip(&best_bytes[lane_offset..]) {
-        *dst = i32::from(value) - i32::from(SCORE_BIAS);
-    }
-}
-
-/// C++ `ARCH_AVX2::window_ungapped`: one subject per signed-byte lane.
-///
-/// Upstream transposes subject letters and performs a vector score lookup. A
-/// direct gather into a stack vector would leave most of the lookup scalar, so
-/// this uses two lane-local `vpshufb` tables for the 32-entry matrix row.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn window_ungapped_avx2(
-    query: &[Letter],
-    subjects: &[&[Letter]],
-    window: usize,
-    score_matrix: &ScoreMatrix,
-    out: &mut [i32],
-) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    debug_assert!(subjects.len() <= 32);
-    let mut subject_block = [0i8; 32 * 32];
-    let mut tail_block = [[0i8; 32]; 32];
-    let mut subject_ptrs = [std::ptr::null(); 32];
-    for (pointer, subject) in subject_ptrs.iter_mut().zip(subjects) {
-        *pointer = subject.as_ptr();
-    }
-    let mut best_bytes = [SCORE_BIAS; 32];
-    let mut score = _mm256_set1_epi8(SCORE_BIAS);
-    let mut best = score;
-    let lane_offset = 32 - subjects.len();
-    for block_begin in (0..window).step_by(32) {
-        let block_len = (window - block_begin).min(32);
-        // Upstream's SequenceSet has perimeter padding and always presents a
-        // complete vector to `transpose`, including the final partial score
-        // block. Preserve that fast path whenever the borrowed Rust slices
-        // expose the same padding. Generic callers with exact-length slices
-        // retain the explicit tail copy below.
-        if subjects
-            .iter()
-            .all(|subject| subject.len() >= block_begin + 32)
-        {
-            crate::util::simd::transpose_32_avx2(
-                &subject_ptrs[..subjects.len()],
-                subjects.len(),
-                block_begin,
-                &mut subject_block,
-            );
-        } else {
-            // Upstream can transpose a complete final vector because its
-            // SequenceSet allocation is padded. Rust slices do not permit an
-            // overread, so make the same full-width input explicitly. Copying
-            // one contiguous tail per lane avoids the former position×lane
-            // loop and its two bounds checks per byte.
-            for (lane, subject) in subjects.iter().enumerate() {
-                tail_block[lane].fill(0);
-                std::ptr::copy_nonoverlapping(
-                    subject.as_ptr().add(block_begin),
-                    tail_block[lane].as_mut_ptr(),
-                    block_len,
-                );
-            }
-            for lane in 0..subjects.len() {
-                subject_ptrs[lane] = tail_block[lane].as_ptr();
-            }
-            crate::util::simd::transpose_32_avx2(
-                &subject_ptrs[..subjects.len()],
-                subjects.len(),
-                0,
-                &mut subject_block,
-            );
-        }
-        for position in 0..block_len {
-            let letters = _mm256_and_si256(
-                _mm256_loadu_si256(subject_block.as_ptr().add(position * 32).cast()),
-                _mm256_set1_epi8(LETTER_MASK),
-            );
-            let query_letter = (query[block_begin + position] & LETTER_MASK) as usize;
-            let row = query_letter * 32;
-            let row_low = _mm256_loadu_si256(score_matrix.matrix8_low().as_ptr().add(row).cast());
-            let row_high = _mm256_loadu_si256(score_matrix.matrix8_high().as_ptr().add(row).cast());
-            // Direct port of ScoreVector<int8_t>(letter, subject-vector): the
-            // high bit steers each lane to exactly one of the two shuffle
-            // tables, so their results can be ORed without a blend.
-            let high_mask = _mm256_slli_epi16(_mm256_and_si256(letters, _mm256_set1_epi8(0x10)), 3);
-            let seq_low = _mm256_or_si256(letters, high_mask);
-            let seq_high = _mm256_or_si256(
-                letters,
-                _mm256_xor_si256(high_mask, _mm256_set1_epi8(i8::MIN)),
-            );
-            let low_scores = _mm256_shuffle_epi8(row_low, seq_low);
-            let high_scores = _mm256_shuffle_epi8(row_high, seq_high);
-            let match_scores = _mm256_or_si256(low_scores, high_scores);
-
-            score = _mm256_adds_epi8(score, match_scores);
-            best = _mm256_max_epi8(best, score);
-        }
-    }
-
-    _mm256_storeu_si256(best_bytes.as_mut_ptr().cast(), best);
-    for (dst, &value) in out.iter_mut().zip(&best_bytes[lane_offset..]) {
-        *dst = i32::from(value) - i32::from(SCORE_BIAS);
-    }
-}
-
-/// C++ `ARCH_SSE4_1::window_ungapped`: one subject per signed-byte lane.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "ssse3,sse4.1")]
-unsafe fn window_ungapped_sse41(
-    query: &[Letter],
-    subjects: &[&[Letter]],
-    window: usize,
-    score_matrix: &ScoreMatrix,
-    out: &mut [i32],
-) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    debug_assert!(subjects.len() <= 16);
-    let mut subject_block = [0i8; 16 * 16];
-    let mut subject_rows = [&[][..]; 16];
-    let mut best_bytes = [SCORE_BIAS; 16];
-    let mut score = _mm_set1_epi8(SCORE_BIAS);
-    let mut best = score;
-    let low_nibble = _mm_set1_epi8(0x0f);
-
-    let lane_offset = 16 - subjects.len();
-    for block_begin in (0..window).step_by(16) {
-        let block_len = (window - block_begin).min(16);
-        if block_len == 16 {
-            for (row, subject) in subject_rows.iter_mut().zip(subjects) {
-                *row = &subject[block_begin..];
-            }
-            crate::util::simd::transpose_16(
-                &subject_rows[..subjects.len()],
-                subjects.len(),
-                &mut subject_block,
-            );
-        } else {
-            subject_block.fill(0);
-            for position in 0..block_len {
-                for (lane, subject) in subjects.iter().enumerate() {
-                    subject_block[position * 16 + lane_offset + lane] =
-                        subject[block_begin + position];
-                }
+            let columns = block[..lanes * lanes].chunks_exact(lanes);
+            for (column, &query_letter) in columns.zip(&query[block_begin..block_begin + block_len]) {
+                let letters = level.and_i8(level.load_i8(column), letter_mask);
+                let query_letter = (query_letter & LETTER_MASK) as usize;
+                let row: &[i8; 32] = score_matrix.matrix8()[query_letter * 32..][..32]
+                    .try_into()
+                    .unwrap();
+                score = level.adds_i8(score, level.lookup32_i8(row, letters));
+                best = level.max_i8(best, score);
             }
         }
-        for position in 0..block_len {
-            let letters = _mm_and_si128(
-                _mm_loadu_si128(subject_block.as_ptr().add(position * 16).cast()),
-                _mm_set1_epi8(LETTER_MASK),
-            );
-            let indices = _mm_and_si128(letters, low_nibble);
 
-            let query_letter = (query[block_begin + position] & LETTER_MASK) as usize;
-            let row = score_matrix.matrix8().as_ptr().add(query_letter * 32);
-            let row_low = _mm_loadu_si128(row.cast());
-            let row_high = _mm_loadu_si128(row.add(16).cast());
-            let low_scores = _mm_shuffle_epi8(row_low, indices);
-            let high_scores = _mm_shuffle_epi8(row_high, indices);
-            let high_mask = _mm_slli_epi16(_mm_and_si128(letters, _mm_set1_epi8(0x10)), 3);
-            let match_scores = _mm_blendv_epi8(low_scores, high_scores, high_mask);
-
-            score = _mm_adds_epi8(score, match_scores);
-            best = _mm_max_epi8(best, score);
+        let mut best_bytes = [SCORE_BIAS; MAX_I8_LANES];
+        level.store_i8(&mut best_bytes, best);
+        for (dst, &value) in out.iter_mut().zip(&best_bytes[lane_offset..lanes]) {
+            *dst = i32::from(value) - i32::from(SCORE_BIAS);
         }
-    }
-
-    _mm_storeu_si128(best_bytes.as_mut_ptr().cast(), best);
-    for (dst, &value) in out.iter_mut().zip(&best_bytes[lane_offset..]) {
-        *dst = i32::from(value) - i32::from(SCORE_BIAS);
     }
 }
 
@@ -390,22 +185,20 @@ pub fn rescore_saturated(
 
 const SATURATED_SCORE: i32 = u8::MAX as i32;
 
-/// AVX2-specialized direct output form used after dispatch at a higher level.
-///
-/// # Safety
-///
-/// The caller must establish that AVX2 is available before calling this
-/// function. Keeping that check at the stage boundary avoids repeating CPU
-/// feature detection for every small subject batch.
+/// [`window_ungapped_best_into`] at a level the caller selected once (the
+/// blastp stage-2 worker on x86), skipping the per-call dispatch.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
-pub(crate) unsafe fn window_ungapped_best_into_avx2(
+pub(crate) fn window_ungapped_best_into_level<L: SimdLevel>(
+    level: L,
     query: &[Letter],
     subjects: &[&[Letter]],
     window: usize,
     score_matrix: &ScoreMatrix,
     out: &mut [i32],
 ) {
+    // The kernel is bounds-checked; keep the full validation out of the
+    // per-batch hot path.
     debug_assert!(query.len() >= window);
     debug_assert!(subjects.iter().all(|subject| subject.len() >= window));
     debug_assert!(out.len() >= subjects.len());
@@ -414,39 +207,13 @@ pub(crate) unsafe fn window_ungapped_best_into_avx2(
             *score = super::ungapped::ungapped_window(query, subject, window, score_matrix);
         }
     } else {
-        // SAFETY: inherited from this function's contract; debug builds also
-        // verify the buffer invariants above.
-        unsafe { window_ungapped_avx2(query, subjects, window, score_matrix, out) };
-    }
-}
-
-/// SSE4.1-specialized direct output form used after dispatch at a higher
-/// level.
-///
-/// # Safety
-///
-/// The caller must establish that SSSE3 and SSE4.1 are available before
-/// calling this function.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline]
-pub(crate) unsafe fn window_ungapped_best_into_sse41(
-    query: &[Letter],
-    subjects: &[&[Letter]],
-    window: usize,
-    score_matrix: &ScoreMatrix,
-    out: &mut [i32],
-) {
-    debug_assert!(query.len() >= window);
-    debug_assert!(subjects.iter().all(|subject| subject.len() >= window));
-    debug_assert!(out.len() >= subjects.len());
-    if subjects.len() < 4 {
-        for (score, subject) in out.iter_mut().zip(subjects) {
-            *score = super::ungapped::ungapped_window(query, subject, window, score_matrix);
-        }
-    } else {
-        // SAFETY: inherited from this function's contract; debug builds also
-        // verify the buffer invariants above.
-        unsafe { window_ungapped_sse41(query, subjects, window, score_matrix, out) };
+        level.vectorize(WindowUngapped {
+            query,
+            subjects,
+            window,
+            score_matrix,
+            out,
+        });
     }
 }
 
@@ -605,19 +372,17 @@ mod tests {
         assert_eq!(output, [0, 0, 93]);
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[test]
-    fn avx2_matches_scalar_for_all_batch_sizes_and_masked_letters() {
-        if !crate::util::simd::avx2() {
-            return;
-        }
-        let score_matrix = matrix();
+    /// Every batch size of `level`, with seed-masked letters, the stop
+    /// letter (24) and exact-length and padded subjects, against the
+    /// per-subject scalar recurrence.
+    fn check_level<L: SimdLevel>(level: L, score_matrix: &ScoreMatrix) {
+        let lanes = L::I8_LANES;
         let query: Vec<Letter> = (0..113)
             .map(|i| ((i * 17 + 3) % 25) as Letter | if i % 7 == 0 { i8::MIN } else { 0 })
             .collect();
-        let subject_data: Vec<Vec<Letter>> = (0..32)
+        let subject_data: Vec<Vec<Letter>> = (0..lanes)
             .map(|lane| {
-                (0..113)
+                (0..113 + 40)
                     .map(|i| {
                         ((i * 11 + lane * 7 + 5) % 25) as Letter
                             | if (i + lane) % 9 == 0 { i8::MIN } else { 0 }
@@ -625,113 +390,54 @@ mod tests {
                     .collect()
             })
             .collect();
-        for count in 1..=32 {
-            let subjects: Vec<&[Letter]> =
-                subject_data[..count].iter().map(Vec::as_slice).collect();
-            let expected: Vec<_> = subjects
-                .iter()
-                .map(|subject| saturating_window_score(&query, subject, 113, &score_matrix))
-                .collect();
-            let mut actual = vec![0; count];
-            unsafe {
-                window_ungapped_avx2(&query, &subjects, 113, &score_matrix, &mut actual);
+        for window in [113, 48, 7, 0] {
+            for count in 1..=lanes {
+                for padding in [0, 40] {
+                    let subjects: Vec<&[Letter]> = subject_data[..count]
+                        .iter()
+                        .map(|subject| &subject[..window + padding])
+                        .collect();
+                    let expected: Vec<_> = subjects
+                        .iter()
+                        .map(|subject| saturating_window_score(&query, subject, window, score_matrix))
+                        .collect();
+                    let mut actual = vec![-1; count];
+                    level.vectorize(WindowUngapped {
+                        query: &query,
+                        subjects: &subjects,
+                        window,
+                        score_matrix,
+                        out: &mut actual,
+                    });
+                    assert_eq!(
+                        actual, expected,
+                        "{lanes} lanes, window {window}, batch {count}, padding {padding}"
+                    );
+                }
             }
-            assert_eq!(actual, expected, "batch size {count}");
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
-    fn avx2_padded_tail_matches_exact_length_tail() {
-        if !crate::util::simd::avx2() {
-            return;
-        }
-        let score_matrix = matrix();
-        let query: Vec<Letter> = (0..48).map(|i| ((i * 7 + 3) % 25) as Letter).collect();
-        let subject_data: Vec<Vec<Letter>> = (0..32)
-            .map(|lane| {
-                (0..80)
-                    .map(|i| ((i * 11 + lane * 5 + 1) % 25) as Letter)
-                    .collect()
-            })
-            .collect();
-        let padded: Vec<&[Letter]> = subject_data.iter().map(Vec::as_slice).collect();
-        let exact: Vec<&[Letter]> = subject_data.iter().map(|subject| &subject[..48]).collect();
-        let mut padded_scores = [0; 32];
-        let mut exact_scores = [0; 32];
-        unsafe {
-            window_ungapped_avx2(&query, &padded, 48, &score_matrix, &mut padded_scores);
-            window_ungapped_avx2(&query, &exact, 48, &score_matrix, &mut exact_scores);
-        }
-        assert_eq!(padded_scores, exact_scores);
-    }
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[test]
-    fn sse41_matches_scalar_for_all_batch_sizes_and_masked_letters() {
-        if !crate::util::simd::ssse3()
-            || !crate::util::simd::sse41()
-        {
-            return;
-        }
-        let score_matrix = matrix();
-        let query: Vec<Letter> = (0..113)
-            .map(|i| ((i * 17 + 3) % 25) as Letter | if i % 7 == 0 { i8::MIN } else { 0 })
-            .collect();
-        let subject_data: Vec<Vec<Letter>> = (0..16)
-            .map(|lane| {
-                (0..113)
-                    .map(|i| {
-                        ((i * 11 + lane * 7 + 5) % 25) as Letter
-                            | if (i + lane) % 9 == 0 { i8::MIN } else { 0 }
-                    })
-                    .collect()
-            })
-            .collect();
-        for count in 1..=16 {
-            let subjects: Vec<&[Letter]> =
-                subject_data[..count].iter().map(Vec::as_slice).collect();
-            let expected: Vec<_> = subjects
-                .iter()
-                .map(|subject| saturating_window_score(&query, subject, 113, &score_matrix))
-                .collect();
-            let mut actual = vec![0; count];
-            unsafe {
-                window_ungapped_sse41(&query, &subjects, 113, &score_matrix, &mut actual);
+    fn every_level_matches_scalar_for_all_batch_sizes_and_masked_letters() {
+        // A stop-match score exercises the stop letter's table entry.
+        for score_matrix in [matrix(), ScoreMatrix::new("blosum62", 11, 1, 0, 5, 0).unwrap()] {
+            // The scalar level at both widths (32 lanes is the AVX2 layout).
+            check_level(level::Portable::<16>, &score_matrix);
+            check_level(level::Portable::<32>, &score_matrix);
+            #[cfg(target_arch = "aarch64")]
+            if let Some(neon) = level::Neon::detect() {
+                check_level(neon, &score_matrix);
             }
-            assert_eq!(actual, expected, "batch size {count}");
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn neon_matches_scalar_for_all_batch_sizes_and_masked_letters() {
-        let score_matrix = matrix();
-        let query: Vec<Letter> = (0..113)
-            .map(|i| ((i * 17 + 3) % 25) as Letter | if i % 7 == 0 { i8::MIN } else { 0 })
-            .collect();
-        let subject_data: Vec<Vec<Letter>> = (0..16)
-            .map(|lane| {
-                (0..113)
-                    .map(|i| {
-                        ((i * 11 + lane * 7 + 5) % 25) as Letter
-                            | if (i + lane) % 9 == 0 { i8::MIN } else { 0 }
-                    })
-                    .collect()
-            })
-            .collect();
-        for count in 1..=16 {
-            let subjects: Vec<&[Letter]> =
-                subject_data[..count].iter().map(Vec::as_slice).collect();
-            let expected: Vec<_> = subjects
-                .iter()
-                .map(|subject| saturating_window_score(&query, subject, 113, &score_matrix))
-                .collect();
-            let mut actual = vec![0; count];
-            unsafe {
-                window_ungapped_neon(&query, &subjects, 113, &score_matrix, &mut actual);
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if let Some(sse41) = level::Sse41::detect() {
+                    check_level(sse41, &score_matrix);
+                }
+                if let Some(avx2) = level::Avx2::detect() {
+                    check_level(avx2, &score_matrix);
+                }
             }
-            assert_eq!(actual, expected, "batch size {count}");
         }
     }
 
