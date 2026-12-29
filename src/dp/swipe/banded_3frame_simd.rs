@@ -266,8 +266,12 @@ unsafe fn blend_neon(a: NeonVector, b: NeonVector, mask: neon::uint16x8_t) -> Ne
 /// Per-lane diagonal offsets of one batch (upstream `banded_3frame_swipe`
 /// layout: `d_begin[c] = d_end - band`, `TargetIterator::pos`).
 ///
-/// Lane `l` is valid at 1-based query row `i` of its subject position `s`
-/// when `i - 1` lies in `[d_end_l - band + s, d_end_l + s)`. Lane `l` enters
+/// The window spans the widest band of the batch. Lane `l` is valid at
+/// 1-based query row `i` of its subject position `s` only inside its own band,
+/// when `i - 1` lies in `[d_begin_l + s, d_end_l + s)`; its cells in the rows
+/// above (the widest band minus its own) hold the out-of-band values H = 0,
+/// E = NEG, so a lane scores as if it were alone in its batch (round 26
+/// SWP-2; upstream widens every lane to the batch's band). Lane `l` enters
 /// the batch at step `off_l = d_end_l - min_d`, so at step `t` it scores
 /// subject position `s = t - off_l` and every lane's band covers the same
 /// query rows `min_d - band + t .. min_d + t` (0-based). The column buffer
@@ -289,6 +293,9 @@ struct BatchBand {
     rows: usize,
     /// Step at which each lane's subject position 0 is scored.
     offset: [isize; 16],
+    /// First column-buffer row `k` (`k = i - base`) inside each lane's own
+    /// band: `2 + band - band_l`. Rows `k < own_row[l]` are masked for `l`.
+    own_row: [isize; 16],
     /// Merged, sorted half-open step ranges at which some lane is live and
     /// the row window is not empty.
     steps: [(isize, isize); 16],
@@ -306,6 +313,7 @@ impl BatchBand {
             band,
             rows,
             offset: [0; 16],
+            own_row: [0; 16],
             steps: [(0, 0); 16],
             n_steps: 0,
         };
@@ -318,6 +326,7 @@ impl BatchBand {
         for (lane, target) in targets.iter().enumerate() {
             let off = target.d_end as isize - min_d;
             out.offset[lane] = off;
+            out.own_row[lane] = 2 + band - target.band().max(0) as isize;
             let a = off.max(t_lo);
             let b = (off + target.seq.len() as isize).min(t_end);
             if band >= 1 && qlen >= 1 && a < b {
@@ -355,6 +364,21 @@ impl BatchBand {
     fn window(&self, t: isize, qlen: isize) -> (isize, isize, isize) {
         let base = self.min_d - self.band + t - 1;
         (base, (base + 2).max(1), (self.min_d + t).min(qlen))
+    }
+
+    /// Lanes whose own band contains buffer row `k` (all ones) in `mask`;
+    /// returns the next row at which the mask changes (`isize::MAX` if none).
+    #[inline]
+    fn own_rows(&self, lanes: usize, k: isize, mask: &mut [i16; 16]) -> isize {
+        let mut next = isize::MAX;
+        for lane in 0..lanes {
+            let from = self.own_row[lane];
+            mask[lane] = if k >= from { -1 } else { 0 };
+            if from > k {
+                next = next.min(from);
+            }
+        }
+        next
     }
 
     /// Rows outside the computed window that the next column may read:
@@ -478,9 +502,15 @@ unsafe fn score_batch_neon_impl(
             let ch = scratch.curr_h_neon.as_mut_ptr();
             let ce = scratch.curr_e_neon.as_mut_ptr();
             let mut vgap = [neg; 3];
+            let mut own_mask = [0i16; 16];
+            let mut own_change = layout.own_rows(targets.len(), i_lo - base, &mut own_mask);
+            let mut row_valid = neon::vandq_u16(active, neon::vreinterpretq_u16_s16(neon::vld1q_s16(own_mask.as_ptr())));
             for i in i_lo..=i_hi {
                 let k = (i - base) as usize;
-                let row_valid = active;
+                if k as isize >= own_change {
+                    own_change = layout.own_rows(targets.len(), k as isize, &mut own_mask);
+                    row_valid = neon::vandq_u16(active, neon::vreinterpretq_u16_s16(neon::vld1q_s16(own_mask.as_ptr())));
+                }
                 let iu = i as usize;
                 for frame in 0..3 {
                     let cell = k * 3 + frame;
@@ -642,9 +672,15 @@ unsafe fn score_batch_sse2_impl(
             let ch = scratch.curr_h128.as_mut_ptr();
             let ce = scratch.curr_e128.as_mut_ptr();
             let mut vgap = [neg; 3];
+            let mut own_mask = [0i16; 16];
+            let mut own_change = layout.own_rows(targets.len(), i_lo - base, &mut own_mask);
+            let mut row_valid = arch::_mm_and_si128(active, arch::_mm_loadu_si128(own_mask.as_ptr().cast()));
             for i in i_lo..=i_hi {
                 let k = (i - base) as usize;
-                let row_valid = active;
+                if k as isize >= own_change {
+                    own_change = layout.own_rows(targets.len(), k as isize, &mut own_mask);
+                    row_valid = arch::_mm_and_si128(active, arch::_mm_loadu_si128(own_mask.as_ptr().cast()));
+                }
                 let iu = i as usize;
                 for frame in 0..3 {
                     let cell = k * 3 + frame;
@@ -798,9 +834,15 @@ unsafe fn score_batch_avx2_impl(
             let ch = scratch.curr_h256.as_mut_ptr();
             let ce = scratch.curr_e256.as_mut_ptr();
             let mut vgap = [neg; 3];
+            let mut own_mask = [0i16; 16];
+            let mut own_change = layout.own_rows(targets.len(), i_lo - base, &mut own_mask);
+            let mut row_valid = arch::_mm256_and_si256(active, arch::_mm256_loadu_si256(own_mask.as_ptr().cast()));
             for i in i_lo..=i_hi {
                 let k = (i - base) as usize;
-                let row_valid = active;
+                if k as isize >= own_change {
+                    own_change = layout.own_rows(targets.len(), k as isize, &mut own_mask);
+                    row_valid = arch::_mm256_and_si256(active, arch::_mm256_loadu_si256(own_mask.as_ptr().cast()));
+                }
                 let iu = i as usize;
                 for frame in 0..3 {
                     let cell = k * 3 + frame;
@@ -895,14 +937,17 @@ mod tests {
         scores: &BatchScores,
         matrix: &ScoreMatrix,
         context: &str,
-    ) {
+    ) -> usize {
         assert_eq!(scores.overflow_mask, 0, "{context}");
         let shared_band = targets.iter().map(DpTarget::band).max().unwrap();
+        let mut widened_differs = 0;
+        // Each lane scores its own band, as if it were alone in the batch
+        // (round 26 SWP-2), not the batch's widest band.
         for (lane, target) in targets.iter().enumerate() {
             let scalar = banded_3frame_swipe_range(
                 query,
                 &target.seq,
-                target.d_end - shared_band,
+                target.d_begin,
                 target.d_end,
                 matrix,
             );
@@ -918,7 +963,11 @@ mod tests {
                 target.d_begin,
                 target.d_end,
             );
+            let widened =
+                banded_3frame_swipe_range(query, &target.seq, target.d_end - shared_band, target.d_end, matrix);
+            widened_differs += (widened.sw.score != scalar.sw.score) as usize;
         }
+        widened_differs
     }
 
     fn random_case(
@@ -973,6 +1022,7 @@ mod tests {
         }
         let mut seed = 0x3f84_d5b5_b547_0917;
         let mut scratch = Scratch::default();
+        let mut widened_differs = 0;
         // (max qlen, max subject len, max |d_begin|, max band width): short
         // queries where the band covers the query, and long queries where it
         // covers a small part of it with diverse per-lane diagonals. The last
@@ -992,7 +1042,7 @@ mod tests {
                 let query = [&frames[0][..], &frames[1][..], &frames[2][..]];
                 let scores = score_batch_simd(query, &targets, &matrix, &mut scratch).unwrap();
                 let context = format!("shape {shape}, case {case}");
-                check_against_scalar(query, &targets, &scores, &matrix, &context);
+                widened_differs += check_against_scalar(query, &targets, &scores, &matrix, &context);
 
                 // The original SSE2 dispatcher uses eight i16 lanes. Exercise
                 // it explicitly even on AVX2 hosts so it cannot silently rot.
@@ -1004,6 +1054,8 @@ mod tests {
                 }
             }
         }
+        // The batch's widest band would often give a lane another score.
+        assert!(widened_differs > 50, "{widened_differs}");
     }
 
     #[test]

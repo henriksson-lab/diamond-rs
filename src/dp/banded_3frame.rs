@@ -1470,8 +1470,11 @@ fn banded_3frame_score_only_simd(
                 },
                 ..Default::default()
             };
-            let band = batch.iter().map(DpTarget::band).max().unwrap_or(0);
-            let i1 = batch.iter().map(DpTarget::left_i1).min().unwrap_or(0);
+            // The lane's own band, as on the scalar path: the SIMD kernels
+            // score each lane as if it were alone in its batch (round 26
+            // SWP-2), so the coordinate estimate uses its own geometry too.
+            let band = target.band();
+            let i1 = target.left_i1();
             score_only_coordinates(
                 &mut result,
                 query[0].len() as i32,
@@ -1582,8 +1585,10 @@ fn banded_3frame_swipe_target_range_with_limit(
     out
 }
 
-/// Source score-only traceback estimates query coverage from the shared band
-/// and best column; it deliberately has neither a trace nor subject bounds.
+/// Source score-only traceback estimates query coverage from the band and
+/// best column; it deliberately has neither a trace nor subject bounds.
+/// Upstream uses the SIMD batch's shared band and `i0`; the port passes the
+/// target's own (round 26 SWP-2: every lane is scored in its own band).
 fn score_only_coordinates(
     result: &mut ThreeFrameSwResult,
     query_len: i32,

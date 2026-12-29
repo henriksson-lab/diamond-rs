@@ -1502,7 +1502,8 @@ the two upstream builds agree on all of them.
   library behavior is not recreated, prefer idiomatic Rust; see Round 23
   TO-1..TO-3). The existing `libcxx_sort` users are left for a separate
   pass.
-- **BP-1/BP-2 follow upstream.** Neither is an upstream bug in the owner's
+- **[Partly superseded in round 26 (SWP-2): 3-frame SIMD lanes now use
+  their own band, see "Round 26".] BP-1/BP-2 follow upstream.** Neither is an upstream bug in the owner's
   sense: BP-1 is a tie order, and in BP-2 upstream's qlen 0 only changes
   which targets share a 3-frame batch. The batch-wide band does make
   3-frame score-only scores depend on the batch (t3_15: 863 or 907), the
@@ -4024,3 +4025,110 @@ only difference is the SAM `@PG CL:` line, which echoes the output path.
   x86_64-apple-darwin --all-targets -j 2` succeed with no new warnings.
 - Byte diffs against the HEAD build as listed above: identical apart from
   the SAM `@PG` line (and the `-f 100` DAA files are identical).
+
+## Round 26 (2026-12-29)
+
+### Round 26
+Findings in `findings26/swipe-parity-fuzz.md` (SWP-1, SWP-2),
+`findings26/round25-review.md` (Low note 1) and
+`findings26/unsafe-sweep3.md` (q4/t15 note).
+
+- **SWP-2: local banded results and batch mates.** Checked every local
+  banded kernel family for band sharing.
+  - Protein banded SWIPE (score-only, endpoint, adjusted-matrix,
+    traceback and pair kernels, AVX2/SSE4.1/NEON/portable): no change
+    needed. Upstream's release build defines `STRICT_BAND`
+    (`CMakeLists.txt:33`, ON; the reference build's `CMakeCache.txt` has
+    `STRICT_BAND:BOOL=ON`). The shared band only adds rows below a lane's
+    own band, and the part masks hold those rows at the out-of-band
+    boundary. The port's kernels apply the same masks in local mode, and
+    the statistics kernels are per target. New test
+    `swipe::tests::local_kernels_score_targets_as_if_alone`: 400 random
+    batches of indel-carrying near copies, bands 1-90 wide. Every family
+    reachable on the host gives each lane the same (score, overflow)
+    alone and in its batch. In more than 100 lanes the batch's widest band
+    would have scored higher, so the test catches band sharing. It passes
+    on arm64 (NEON pair and portable families) and on x86_64 under Rosetta
+    (SSE4.1; the AVX2 families are compile-checked only, since Rosetta has
+    no AVX2). The `semi_global_*` test's kernel table is now the shared
+    helper `banded_families(.., wide, semi_global)`.
+  - The auditor's repro is not a band effect. Upstream gives `s17_t0_32800`
+    3258 alone and 3265 next to 11 of the 41 other `sat/d0` targets. The
+    pre-60d3336 port build (`work/fix34/diamond.ref`, same local kernels,
+    libc++ sort replay in chaining) reproduces upstream exactly on every
+    mate checked (s16_t4, s16_t2, s18_t3: 3265 at 25-3764/21-3692; rnd9:
+    3258). The next build (`diamond.new`, stable sorts only) and HEAD give
+    3258 at 17-3615/48-3761 in all 41 pairs (`mates.sh`,
+    `work/fix40/mates1`). So upstream's batch dependence here comes from
+    the libc++ tie order of the chaining sorts, which depends on the
+    mates. That is accepted under the round 23 policy, and the port's
+    result does not depend on the batch.
+  - **Fixed: the 3-frame score-only SIMD kernels shared the band.**
+    Upstream's `banded_3frame_swipe.cpp:436-449` has no `STRICT_BAND` mask:
+    every lane runs `d_end - band` with the batch's widest band. The port
+    reproduced this (round 10 BP-2 / BP-3 decision, "revisitable"). Under
+    the round 9 batch-independence policy, now extended to this local path,
+    `banded_3frame_simd` (NEON, SSE2, AVX2) masks the rows of the shared
+    window above each lane's own band. Those cells are held at H = 0,
+    E = NEG, so they act as the lone-target boundary. The cost is one
+    per-lane row threshold (`BatchBand::own_row`) and one AND per row,
+    reloaded only where a threshold is crossed. `score_only_coordinates` on
+    the SIMD path now uses the target's own band and `left_i1`, as the
+    scalar path (non-SIMD hosts, i32 retry) already did. The SIMD and
+    scalar paths and the traceback path (per target) now agree on every
+    host. The randomized SIMD-vs-scalar test compares against each lane's
+    own band. It also asserts that the widest band would have differed in
+    more than 50 lanes.
+    - Output: blastx `-F 15`, `-F 15 --range-culling --top 10`,
+      `--long-reads` and `-F 15 --sensitive --max-hsps 0`, with score-only
+      and coordinate/`pident` fields, on round10 `mb_1000000`/`four`,
+      round17 `r6` and `chim3`, and round18 `reads`: 32 configurations,
+      byte-identical before (dca76a7 build), after and upstream
+      (`work/fix40/fx.sh`). The 3-frame score-only DP feeds only ranking
+      and range culling before the traceback. The BP-2 regression test
+      (`long_reads_range_culling_keeps_upstream_batches`) still passes.
+      Time on mb_1000000 `-F 15 --sensitive --max-hsps 0` is unchanged
+      (0.70 s vs 0.71 s user).
+  - UPSTREAM_BUGS.md: corrected the "Local modes are unaffected" sentence
+    of the semi-global batch entry. Local protein kernels are batch
+    independent because of `STRICT_BAND`; the 3-frame kernel is not; the
+    round 26 repro is chaining tie order.
+- **SWP-1 (docs):** the UPSTREAM_BUGS entry "comp-based-stats 2-4 with
+  `--max-hsps` other than 1" now records that at `-p 2` upstream dies with
+  SIGABRT/SIGSEGV (rc 134/139), sometimes without a message, instead of
+  exiting 1. No port change: the port completes.
+- **Banded statistics tiers promote on statistics overflow** (round25-review
+  Low note 1). `banded_stat_target` now also returns `None`, which promotes
+  the target to the next tier, when the best cell's statistics (identities
+  or length, or mismatches or gap openings) reach the tier maximum
+  (255/65535). This matches upstream `banded_swipe.h:339`
+  (`overflow_stats`) and the port's full-matrix path. The port's
+  statistics are exact i32, so the HSP values do not change; only the
+  HSP's `swipe_bin` and its place in the swipe output list can, and the
+  next tier recomputes the same values. Cost: one comparison per target.
+  Output on the round25-review `t3` set (`--very-sensitive`, with and
+  without `--masking 0`) and on `swipe-parity-fuzz` `data/d8` and `sat/d0`
+  (`--max-hsps 0`, statistics fields) is byte-identical to the dca76a7
+  build. `t3` is also identical to upstream; `sat/d0` differs from upstream
+  only by the known alt_hsp rows.
+- **unsafe-sweep3 q4/t15 (40289 vs upstream 42647): chaining tie order,
+  accepted.** `work/fix40/q4.sh` on `work/unsafe-sweep3/p415`
+  (`--masking 0 --comp-based-stats 0`, `-p 1`): upstream and the
+  pre-60d3336 build (`work/fix34/diamond.ref`) give 42647 (1-9071 /
+  6075-15263). The post-60d3336 build (`diamond.new`) and HEAD give 40289
+  (1-8525 / 6622-15263). 60d3336 changed only sort tie order (libc++
+  `std::sort` replay replaced by stable Rust sorts in chaining, sketches
+  and global ranking); it touched no DP kernel. On the 6-periodic `MKWCHY`
+  query many diagonal segments score the same, and the kept nodes decide
+  the band (`--ext full` gives 69270 on both). A lower final score is a
+  possible consequence of choosing another equal-score chain node. The
+  port is deterministic and thread-independent here. Accepted under the
+  round 23 owner policy; no change.
+
+### Round 26 verification
+- `cargo test --release -j 4 --no-fail-fast`: 2183 passed, 0 failed (one new
+  test). `cargo build --all-targets --all-features -j 4` and `cargo check
+  --target x86_64-apple-darwin --all-targets -j 2` succeed with no new
+  warnings. x86_64 (Rosetta, SSE2/SSE4.1) release run of the 3-frame,
+  banded-stat and batch-vs-alone tests: 18 passed.
+- No fixture changes.

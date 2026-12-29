@@ -3697,7 +3697,9 @@ fn banded_stat_swipe(
 ///   range in some band cell (`byte_bias_overflow`);
 /// - some cell reaching the tier maximum (255 / 65535). Up to the first such
 ///   cell the saturating lane arithmetic equals the exact one, so this is
-///   the best score reaching it.
+///   the best score reaching it;
+/// - statistics of the best cell reaching the tier maximum (upstream
+///   `overflow_stats`, round 26).
 ///
 /// Below those limits the narrow lane computes exactly the cells of the
 /// 32-bit recurrence on the byte matrix (`matrix8`), which the narrow tiers
@@ -3742,7 +3744,12 @@ fn banded_stat_target(
         kind,
         scratch,
     );
-    (score_bin == 2 || r.score < [255, 65535][score_bin]).then_some(r)
+    // Upstream `banded_swipe.h:339` also promotes a target whose statistics
+    // at the best cell reach the tier maximum (`overflow_stats`: identities
+    // or length, mismatches or gap openings), as the full-matrix path does.
+    let limit = [255, 65535, i32::MAX][score_bin];
+    let stats_overflow = kind != stat_full::StatKind::None && (r.a >= limit || r.b >= limit);
+    (score_bin == 2 || (r.score < limit && !stats_overflow)).then_some(r)
 }
 
 /// Whether some band cell of `target` has a byte substitution score plus
@@ -4902,6 +4909,123 @@ mod tests {
         assert!(simd_trace_narrow_portable::SEMI_GLOBAL_I32_TRACE_CELLS >= 1 << 20);
     }
 
+    type Run = Option<Vec<(i32, bool)>>;
+    fn banded_families(
+        query: &[Letter],
+        targets: &[simd_trace::TraceTarget<'_>],
+        matrix: &ScoreMatrix,
+        cbs: &[i8],
+        wide: bool,
+        semi_global: bool,
+    ) -> Vec<(&'static str, Run)> {
+        let n = targets.len();
+        let lanes: Vec<simd_score::ScoreTarget<'_>> = targets
+            .iter()
+            .map(|t| simd_score::ScoreTarget {
+                subject: t.subject,
+                d_begin: t.d_begin,
+                d_end: t.d_end,
+            })
+            .collect();
+        let from32 = |scores: &[i32], mask: u32| -> Vec<(i32, bool)> {
+            (0..n).map(|l| (scores[l], mask & (1 << l) != 0)).collect()
+        };
+        let mut out: Vec<(&'static str, Run)> = Vec::new();
+        let mut s8 = simd_score8::Scratch8::default();
+        let mut s16 = simd_score::SimdScoreScratch::default();
+        let mut p8 = simd_score8_portable::PortableScratch8::default();
+        let mut p16 = simd_score_portable::PortableSimdScoreScratch::default();
+        let mut ep = simd_endpoint::EndpointScratch::default();
+        if wide {
+            out.push((
+                "score16-avx2",
+                simd_score::score_batch_avx2(query, &lanes, matrix, cbs, semi_global, &mut s16)
+                    .map(|b| from32(&b.scores, b.overflow_mask as u32)),
+            ));
+            out.push((
+                "score16-pair",
+                banded_score_pair::<true>(query, &lanes, matrix, cbs, semi_global, &mut ep)
+                    .map(|(s, m)| from32(&s, m)),
+            ));
+            out.push((
+                "score16-portable",
+                simd_score_portable::score_batch_portable_i16(query, &lanes, matrix, cbs, semi_global, &mut p16)
+                    .map(|b| from32(&b.scores, b.overflow_mask as u32)),
+            ));
+            out.push((
+                "endpoint16",
+                simd_endpoint::endpoint_batch_avx2_i16(query, targets, matrix, cbs, semi_global, &mut ep)
+                    .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
+            ));
+            out.push((
+                "adjusted16-avx2",
+                simd_adjusted_narrow::score_batch_avx2_i16(query, targets, matrix, cbs, semi_global)
+                    .map(|b| from32(&b.scores, b.overflow_mask)),
+            ));
+            out.push((
+                "adjusted16-portable",
+                simd_trace_narrow_portable::score_batch_i16(query, targets, matrix, cbs, semi_global)
+                    .map(|b| from32(&b.scores, b.overflow_mask)),
+            ));
+            out.push((
+                "trace16-avx2",
+                simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 1, semi_global).map(|b| {
+                    (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                }),
+            ));
+            out.push((
+                "trace16-portable",
+                simd_trace_narrow_portable::trace_batch_i16(query, targets, matrix, cbs, semi_global).map(|b| {
+                    (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                }),
+            ));
+        } else {
+            out.push((
+                "score8-avx2",
+                simd_score8::score_batch_avx2_i8(query, &lanes, matrix, cbs, semi_global, &mut s8)
+                    .map(|b| from32(&b.scores, b.overflow_mask)),
+            ));
+            out.push((
+                "score8-pair",
+                banded_score_pair::<false>(query, &lanes, matrix, cbs, semi_global, &mut ep)
+                    .map(|(s, m)| from32(&s, m)),
+            ));
+            out.push((
+                "score8-portable",
+                simd_score8_portable::score_batch_portable_i8(query, &lanes, matrix, cbs, semi_global, &mut p8)
+                    .map(|b| from32(&b.scores, b.overflow_mask)),
+            ));
+            out.push((
+                "endpoint8",
+                simd_endpoint::endpoint_batch_avx2_i8(query, targets, matrix, cbs, semi_global, &mut ep)
+                    .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
+            ));
+            out.push((
+                "adjusted8-avx2",
+                simd_adjusted_narrow::score_batch_avx2_i8(query, targets, matrix, cbs, semi_global)
+                    .map(|b| from32(&b.scores, b.overflow_mask)),
+            ));
+            out.push((
+                "adjusted8-portable",
+                simd_trace_narrow_portable::score_batch_i8(query, targets, matrix, cbs, semi_global)
+                    .map(|b| from32(&b.scores, b.overflow_mask)),
+            ));
+            out.push((
+                "trace8-avx2",
+                simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 0, semi_global).map(|b| {
+                    (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                }),
+            ));
+            out.push((
+                "trace8-portable",
+                simd_trace_narrow_portable::trace_batch_i8(query, targets, matrix, cbs, semi_global).map(|b| {
+                    (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
+                }),
+            ));
+        }
+        out
+    }
+
     /// Round 9 (SP-3/SP-4/SP-5): in semi-global mode every banded kernel
     /// family reachable on this host scores a target exactly as if it were
     /// alone in its batch (late-starting lanes and lanes with a narrower band
@@ -4916,121 +5040,6 @@ mod tests {
             (state >> 33) as u32
         };
         // (family, wide) -> per-lane (score, overflow); None = not available.
-        type Run = Option<Vec<(i32, bool)>>;
-        fn families(
-            query: &[Letter],
-            targets: &[simd_trace::TraceTarget<'_>],
-            matrix: &ScoreMatrix,
-            cbs: &[i8],
-            wide: bool,
-        ) -> Vec<(&'static str, Run)> {
-            let n = targets.len();
-            let lanes: Vec<simd_score::ScoreTarget<'_>> = targets
-                .iter()
-                .map(|t| simd_score::ScoreTarget {
-                    subject: t.subject,
-                    d_begin: t.d_begin,
-                    d_end: t.d_end,
-                })
-                .collect();
-            let from32 = |scores: &[i32], mask: u32| -> Vec<(i32, bool)> {
-                (0..n).map(|l| (scores[l], mask & (1 << l) != 0)).collect()
-            };
-            let mut out: Vec<(&'static str, Run)> = Vec::new();
-            let mut s8 = simd_score8::Scratch8::default();
-            let mut s16 = simd_score::SimdScoreScratch::default();
-            let mut p8 = simd_score8_portable::PortableScratch8::default();
-            let mut p16 = simd_score_portable::PortableSimdScoreScratch::default();
-            let mut ep = simd_endpoint::EndpointScratch::default();
-            if wide {
-                out.push((
-                    "score16-avx2",
-                    simd_score::score_batch_avx2(query, &lanes, matrix, cbs, true, &mut s16)
-                        .map(|b| from32(&b.scores, b.overflow_mask as u32)),
-                ));
-                out.push((
-                    "score16-pair",
-                    banded_score_pair::<true>(query, &lanes, matrix, cbs, true, &mut ep)
-                        .map(|(s, m)| from32(&s, m)),
-                ));
-                out.push((
-                    "score16-portable",
-                    simd_score_portable::score_batch_portable_i16(query, &lanes, matrix, cbs, true, &mut p16)
-                        .map(|b| from32(&b.scores, b.overflow_mask as u32)),
-                ));
-                out.push((
-                    "endpoint16",
-                    simd_endpoint::endpoint_batch_avx2_i16(query, targets, matrix, cbs, true, &mut ep)
-                        .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
-                ));
-                out.push((
-                    "adjusted16-avx2",
-                    simd_adjusted_narrow::score_batch_avx2_i16(query, targets, matrix, cbs, true)
-                        .map(|b| from32(&b.scores, b.overflow_mask)),
-                ));
-                out.push((
-                    "adjusted16-portable",
-                    simd_trace_narrow_portable::score_batch_i16(query, targets, matrix, cbs, true)
-                        .map(|b| from32(&b.scores, b.overflow_mask)),
-                ));
-                out.push((
-                    "trace16-avx2",
-                    simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 1, true).map(|b| {
-                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
-                    }),
-                ));
-                out.push((
-                    "trace16-portable",
-                    simd_trace_narrow_portable::trace_batch_i16(query, targets, matrix, cbs, true).map(|b| {
-                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
-                    }),
-                ));
-            } else {
-                out.push((
-                    "score8-avx2",
-                    simd_score8::score_batch_avx2_i8(query, &lanes, matrix, cbs, true, &mut s8)
-                        .map(|b| from32(&b.scores, b.overflow_mask)),
-                ));
-                out.push((
-                    "score8-pair",
-                    banded_score_pair::<false>(query, &lanes, matrix, cbs, true, &mut ep)
-                        .map(|(s, m)| from32(&s, m)),
-                ));
-                out.push((
-                    "score8-portable",
-                    simd_score8_portable::score_batch_portable_i8(query, &lanes, matrix, cbs, true, &mut p8)
-                        .map(|b| from32(&b.scores, b.overflow_mask)),
-                ));
-                out.push((
-                    "endpoint8",
-                    simd_endpoint::endpoint_batch_avx2_i8(query, targets, matrix, cbs, true, &mut ep)
-                        .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
-                ));
-                out.push((
-                    "adjusted8-avx2",
-                    simd_adjusted_narrow::score_batch_avx2_i8(query, targets, matrix, cbs, true)
-                        .map(|b| from32(&b.scores, b.overflow_mask)),
-                ));
-                out.push((
-                    "adjusted8-portable",
-                    simd_trace_narrow_portable::score_batch_i8(query, targets, matrix, cbs, true)
-                        .map(|b| from32(&b.scores, b.overflow_mask)),
-                ));
-                out.push((
-                    "trace8-avx2",
-                    simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 0, true).map(|b| {
-                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
-                    }),
-                ));
-                out.push((
-                    "trace8-portable",
-                    simd_trace_narrow_portable::trace_batch_i8(query, targets, matrix, cbs, true).map(|b| {
-                        (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
-                    }),
-                ));
-            }
-            out
-        }
         let mut checked = std::collections::BTreeMap::<&'static str, usize>::new();
         let mut delayed = 0usize;
         for iteration in 0..400 {
@@ -5078,10 +5087,10 @@ mod tests {
                 .collect();
             let i1 = targets.iter().map(|t| (t.d_end - 1).max(0)).min().unwrap();
             delayed += targets.iter().filter(|t| i1 - (t.d_end - 1) < 0).count();
-            let batch = families(&query, &targets, &matrix, &cbs, wide);
+            let batch = banded_families(&query, &targets, &matrix, &cbs, wide, true);
             let alone: Vec<_> = targets
                 .iter()
-                .map(|t| families(&query, std::slice::from_ref(t), &matrix, &cbs, wide))
+                .map(|t| banded_families(&query, std::slice::from_ref(t), &matrix, &cbs, wide, true))
                 .collect();
             for lane in 0..count {
                 // A traceback lane may only be promoted when its score
@@ -5179,6 +5188,101 @@ mod tests {
             assert!(checked.get(name).copied().unwrap_or(0) > 300, "{name}: {checked:?}");
         }
         assert!(checked.get("trace-above-dp").copied().unwrap_or(0) > 5, "{checked:?}");
+    }
+
+    /// Round 26 (SWP-2): in local mode, too, every banded kernel family scores
+    /// a target (score and end cell where reported, and which lanes overflow
+    /// the tier) exactly as if it were alone in its batch, whatever the band
+    /// widths and subject offsets of its batch mates. The rows of the shared
+    /// band below a lane's own band are masked (upstream STRICT_BAND).
+    #[test]
+    fn local_kernels_score_targets_as_if_alone() {
+        let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
+        let mut state = 0x10ca_1b0d_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        let mut checked = std::collections::BTreeMap::<&'static str, usize>::new();
+        let mut narrower = 0usize;
+        let mut widened_higher = 0usize;
+        for iteration in 0..400 {
+            let wide = iteration % 2 == 1;
+            let qlen = 8 + next() as usize % 150;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 20) as Letter).collect();
+            let cbs: Vec<i8> = if iteration % 3 == 0 {
+                (0..qlen).map(|_| (next() % 5) as i8 - 2).collect()
+            } else {
+                Vec::new()
+            };
+            let count = 2 + next() as usize % if wide { 7 } else { 15 };
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|_| {
+                    // Near copies of the query with an indel now and then,
+                    // so a wider band admits a better local path.
+                    let start = next() as usize % qlen;
+                    let mut s = Vec::new();
+                    let mut i = start;
+                    while i < qlen {
+                        match next() % 40 {
+                            0 => i += 1 + next() as usize % 6,
+                            1 => s.extend((0..1 + next() % 6).map(|_| (next() % 20) as Letter)),
+                            2..=6 => s.push((next() % 20) as Letter),
+                            _ => s.push(query[i]),
+                        }
+                        i += 1;
+                    }
+                    if s.is_empty() {
+                        s.push(query[0]);
+                    }
+                    s
+                })
+                .collect();
+            let targets: Vec<simd_trace::TraceTarget<'_>> = subjects
+                .iter()
+                .map(|subject| {
+                    let d_end = next() as i32 % (qlen as i32 + 20) - 10;
+                    let width = 1 + next() as i32 % if next() % 2 == 0 { 8 } else { 90 };
+                    simd_trace::TraceTarget {
+                        subject,
+                        d_begin: d_end - width,
+                        d_end,
+                        matrix: None,
+                        matrix_scale: 1,
+                    }
+                })
+                .collect();
+            let band = targets.iter().map(|t| t.d_end - t.d_begin).max().unwrap();
+            narrower += targets.iter().filter(|t| t.d_end - t.d_begin < band).count();
+            let batch = banded_families(&query, &targets, &matrix, &cbs, wide, false);
+            for lane in 0..count {
+                let alone =
+                    banded_families(&query, std::slice::from_ref(&targets[lane]), &matrix, &cbs, wide, false);
+                for (k, (name, run)) in batch.iter().enumerate() {
+                    let (Some(run), Some(single)) = (run, &alone[k].1) else {
+                        continue;
+                    };
+                    assert_eq!(run[lane], single[0], "{name} it {iteration} lane {lane}: batch vs alone");
+                    *checked.entry(name).or_default() += !run[lane].1 as usize;
+                }
+                // Sensitivity of the test: the batch's widest band (what
+                // upstream without STRICT_BAND would give the lane) often
+                // scores higher than the lane's own band.
+                let mut widened = targets[lane];
+                widened.d_begin = widened.d_end - band;
+                let portable = 2; // score8-portable / score16-portable
+                if let (Some(own), Some(wider)) = (
+                    &alone[portable].1,
+                    &banded_families(&query, std::slice::from_ref(&widened), &matrix, &cbs, wide, false)[portable].1,
+                ) {
+                    widened_higher += (!own[0].1 && !wider[0].1 && wider[0].0 > own[0].0) as usize;
+                }
+            }
+        }
+        assert!(narrower > 1000 && widened_higher > 100, "{narrower} {widened_higher}");
+        for name in ["score8-portable", "score16-portable", "trace8-portable", "trace16-portable"] {
+            assert!(checked.get(name).copied().unwrap_or(0) > 300, "{name}: {checked:?}");
+        }
     }
 
     /// The scalar single-target path must reproduce the narrow SIMD tiers,
