@@ -11,9 +11,9 @@
 use crate::basic::value::DELIMITER_LETTER;
 use crate::basic::value::{Letter, AMINO_ACID_COUNT, LETTER_MASK, MASK_LETTER, SEED_MASK, TRUE_AA};
 use crate::masking::Ranges;
+use crate::masking::tantan_simd::{self, WINDOW};
 use crate::stats::score_matrix::ScoreMatrix;
-#[cfg(all(test, target_arch = "x86_64"))]
-use std::cell::Cell;
+use crate::util::simd::level::{self, SimdKernel, SimdLevel};
 use std::cell::RefCell;
 
 /// Default tantan parameters matching C++ DIAMOND.
@@ -21,7 +21,6 @@ const P_REPEAT: f32 = 0.005;
 const P_REPEAT_END: f32 = 0.05;
 const REPEAT_GROWTH: f32 = 1.0 / 0.9;
 const DEFAULT_MIN_MASK_PROB: f32 = 0.9;
-const WINDOW: usize = 50;
 const EMISSION_ROWS: usize = AMINO_ACID_COUNT;
 
 #[derive(Default)]
@@ -36,32 +35,6 @@ thread_local! {
     /// runs once per sequence, so allocating 32 emission matrices for every
     /// record otherwise creates substantial allocator traffic under Rayon.
     static TANTAN_SCRATCH: RefCell<TantanScratch> = RefCell::new(TantanScratch::default());
-    #[cfg(all(test, target_arch = "x86_64"))]
-    static FORCE_SCALAR: Cell<bool> = const { Cell::new(false) };
-}
-
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum X86Backend {
-    Avx2,
-    Sse,
-    Scalar,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn x86_backend() -> X86Backend {
-    #[cfg(test)]
-    if FORCE_SCALAR.with(Cell::get) {
-        return X86Backend::Scalar;
-    }
-    if super::tantan_simd::has_avx2() {
-        X86Backend::Avx2
-    } else if super::tantan_simd::has_sse41_ssse3() {
-        X86Backend::Sse
-    } else {
-        X86Backend::Scalar
-    }
 }
 
 fn compute_lambda_flat(scores: &[i8], stride: usize, n: usize) -> f64 {
@@ -203,156 +176,6 @@ pub fn mask_tantan_with_score_matrix(seq: &mut [Letter], score_matrix: &ScoreMat
     TantanMasker::from_score_matrix(score_matrix, DEFAULT_MIN_MASK_PROB).mask(seq);
 }
 
-/// Scalar forward step (generic fallback).
-fn forward_step_scalar(
-    f: &mut [f32; 50],
-    d: &[f32; 50],
-    e_seg: &[f32],
-    b: &mut f32,
-    f2f: f32,
-    p_repeat_end: f32,
-    b2b: f32,
-    f_sum_prev: f32,
-) -> f32 {
-    let b_old = *b;
-    let mut f_sum_new = 0.0f32;
-    for off in 0..50 {
-        let vf = (f[off] * f2f + b_old * d[off]) * e_seg[off];
-        f[off] = vf;
-        f_sum_new += vf;
-    }
-    *b = b_old * b2b + f_sum_prev * p_repeat_end;
-    f_sum_new
-}
-
-/// Scalar backward step (generic fallback).
-fn backward_step_scalar(
-    f: &mut [f32; 50],
-    d: &[f32; 50],
-    e_seg: &[f32],
-    b: &mut f32,
-    f2f: f32,
-    p_repeat_end: f32,
-    b2b: f32,
-) -> f32 {
-    let mut tsum = 0.0f32;
-    let c = p_repeat_end * *b;
-    for off in 0..50 {
-        let vf = f[off] * e_seg[off];
-        tsum += vf * d[off];
-        f[off] = vf * f2f + c;
-    }
-    *b = b2b * *b + tsum;
-    tsum
-}
-
-/// Advance the forward probabilities by one residue.
-///
-/// This is the snake-case Rust mapping of C++ `forward_step`. Runtime dispatch
-/// replaces C++'s compile-time `DISPATCH_ARCH` instantiations.
-fn forward_step(
-    f: &mut [f32; WINDOW],
-    d: &[f32; WINDOW],
-    e_seg: &[f32],
-    b: &mut f32,
-    f2f: f32,
-    p_repeat_end: f32,
-    b2b: f32,
-    f_sum_prev: f32,
-) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    match x86_backend() {
-        // SAFETY: runtime dispatch established the required target features.
-        X86Backend::Avx2 => unsafe {
-            return super::tantan_simd::forward_step_avx2(
-                f,
-                d,
-                e_seg,
-                b,
-                f2f,
-                p_repeat_end,
-                b2b,
-                f_sum_prev,
-            );
-        },
-        X86Backend::Sse => unsafe {
-            return super::tantan_simd::forward_step_sse(
-                f,
-                d,
-                e_seg,
-                b,
-                f2f,
-                p_repeat_end,
-                b2b,
-                f_sum_prev,
-            );
-        },
-        X86Backend::Scalar => {}
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    if crate::util::simd::neon() {
-        // SAFETY: NEON was detected.
-        return unsafe {
-            super::tantan_simd::forward_step_neon(
-                f,
-                d,
-                e_seg,
-                b,
-                f2f,
-                p_repeat_end,
-                b2b,
-                f_sum_prev,
-            )
-        };
-    }
-    forward_step_scalar(f, d, e_seg, b, f2f, p_repeat_end, b2b, f_sum_prev)
-}
-
-/// Advance the backward probabilities by one residue and return `tsum`.
-///
-/// This restores the direct Rust symbol mapping for C++ `backward_step`; the
-/// return value is retained even though `mask` only needs its update of `b`.
-fn backward_step(
-    f: &mut [f32; WINDOW],
-    d: &[f32; WINDOW],
-    e_seg: &[f32],
-    b: &mut f32,
-    f2f: f32,
-    p_repeat_end: f32,
-    b2b: f32,
-) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    match x86_backend() {
-        // The architecture helper performs the same update but does not expose
-        // C++'s otherwise-unused `tsum`. Recover it from the defining equation.
-        X86Backend::Avx2 => unsafe {
-            let b_old = *b;
-            super::tantan_simd::backward_step_avx2(f, d, e_seg, b, f2f, p_repeat_end, b2b);
-            return *b - b2b * b_old;
-        },
-        X86Backend::Sse => unsafe {
-            let b_old = *b;
-            super::tantan_simd::backward_step_sse(f, d, e_seg, b, f2f, p_repeat_end, b2b);
-            return *b - b2b * b_old;
-        },
-        X86Backend::Scalar => {}
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    if crate::util::simd::neon() {
-        // The architecture helper updates `b`; recover C++'s otherwise-unused
-        // `tsum` from the defining equation, as in the AVX2 dispatch.
-        let b_old = *b;
-        // SAFETY: NEON was detected.
-        unsafe {
-            super::tantan_simd::backward_step_neon(f, d, e_seg, b, f2f, p_repeat_end, b2b);
-        }
-        return *b - b2b * b_old;
-    }
-    backward_step_scalar(f, d, e_seg, b, f2f, p_repeat_end, b2b)
-}
-
 /// Run the tantan forward-backward masker.
 ///
 /// This is the direct translation of C++ `Util::tantan::mask`. `mask_mode` has
@@ -367,6 +190,31 @@ pub fn mask(
     p_mask: f32,
     mask_mode: i32,
 ) -> Ranges {
+    mask_with(
+        seq,
+        likelihood_ratio_matrix,
+        p_repeat,
+        p_repeat_end,
+        repeat_growth,
+        p_mask,
+        mask_mode,
+        |passes| level::dispatch(passes),
+    )
+}
+
+/// [`mask`] with the passes run by `run_passes` (tests run them at each
+/// SIMD level).
+#[allow(clippy::too_many_arguments)]
+fn mask_with(
+    seq: &mut [Letter],
+    likelihood_ratio_matrix: &[Vec<f32>],
+    p_repeat: f32,
+    p_repeat_end: f32,
+    repeat_growth: f32,
+    p_mask: f32,
+    mask_mode: i32,
+    run_passes: impl FnOnce(Passes<'_>) -> Ranges,
+) -> Ranges {
     let len = seq.len();
     if len == 0 {
         return Ranges::new();
@@ -379,7 +227,6 @@ pub fn mask(
             forward_background: pb,
             scale,
         } = &mut *scratch;
-        let mut ranges = Ranges::new();
 
         let alphabet_size = AMINO_ACID_COUNT;
 
@@ -453,146 +300,154 @@ pub fn mask(
             vec![0.0; len + WINDOW]
         };
 
-        let mut f = [0.0f32; WINDOW];
-        let mut d_arr = [0.0f32; WINDOW];
-        d_arr.copy_from_slice(&d);
         pb.resize(len, 0.0);
         scale.resize((len + 15) / 16, 0.0);
-        let mut b = 1.0f32;
-        let mut f_sum = 0.0f32;
-
-        // Forward pass
-        for i in 0..len {
-            let ltr = (seq[i] & LETTER_MASK) as usize;
-            let e_row = if ltr < alphabet_size {
-                // SAFETY: the comparison proves the row is in bounds.
-                unsafe { emission.get_unchecked(ltr) }
-            } else {
-                &invalid_emission
-            };
-            let e_seg = &e_row[len - i..];
-
-            f_sum = forward_step(&mut f, &d_arr, e_seg, &mut b, f2f, p_repeat_end, b2b, f_sum);
-
-            // Rescale every 16 positions to avoid underflow
-            if (i & 15) == 15 {
-                let s = 1.0 / b;
-                scale[i / 16] = s;
-                b *= s;
-                #[cfg(target_arch = "x86_64")]
-                match x86_backend() {
-                    X86Backend::Avx2 => unsafe { super::tantan_simd::scale_avx2(&mut f, s) },
-                    X86Backend::Sse => unsafe { super::tantan_simd::scale_sse(&mut f, s) },
-                    X86Backend::Scalar => f.iter_mut().for_each(|v| *v *= s),
-                }
-                #[cfg(target_arch = "aarch64")]
-                if crate::util::simd::neon() {
-                    // SAFETY: NEON was detected.
-                    unsafe { super::tantan_simd::scale_neon(&mut f, s) };
-                } else {
-                    f.iter_mut().for_each(|v| *v *= s);
-                }
-                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                for v in f.iter_mut() {
-                    *v *= s;
-                }
-                f_sum *= s;
-            }
-            pb[i] = b;
-        }
-
-        // Terminal probability
-        let f_total = {
-            #[cfg(target_arch = "x86_64")]
-            match x86_backend() {
-                X86Backend::Avx2 => unsafe { super::tantan_simd::sum_avx2(&f) },
-                X86Backend::Sse => unsafe { super::tantan_simd::sum_sse(&f) },
-                X86Backend::Scalar => f.iter().sum::<f32>(),
-            }
-            #[cfg(target_arch = "aarch64")]
-            if crate::util::simd::neon() {
-                // SAFETY: NEON was detected.
-                unsafe { super::tantan_simd::sum_neon(&f) }
-            } else {
-                f.iter().sum::<f32>()
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                f.iter().sum::<f32>()
-            }
-        };
-        let z = b * b2b + f_total * p_repeat_end;
-        let zinv = 1.0 / z;
-
-        // Backward pass
-        b = b2b;
-        f.fill(p_repeat_end);
-
-        for i in (0..len).rev() {
-            let pf = 1.0 - (pb[i] * b * zinv);
-
-            // Rescale
-            if (i & 15) == 15 {
-                let s = scale[i / 16];
-                b *= s;
-                #[cfg(target_arch = "x86_64")]
-                match x86_backend() {
-                    X86Backend::Avx2 => unsafe { super::tantan_simd::scale_avx2(&mut f, s) },
-                    X86Backend::Sse => unsafe { super::tantan_simd::scale_sse(&mut f, s) },
-                    X86Backend::Scalar => f.iter_mut().for_each(|v| *v *= s),
-                }
-                #[cfg(target_arch = "aarch64")]
-                if crate::util::simd::neon() {
-                    // SAFETY: NEON was detected.
-                    unsafe { super::tantan_simd::scale_neon(&mut f, s) };
-                } else {
-                    f.iter_mut().for_each(|v| *v *= s);
-                }
-                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                for v in f.iter_mut() {
-                    *v *= s;
-                }
-            }
-
-            let ltr = (seq[i] & LETTER_MASK) as usize;
-            let e_row = if ltr < alphabet_size {
-                // SAFETY: the comparison proves the row is in bounds.
-                unsafe { emission.get_unchecked(ltr) }
-            } else {
-                &invalid_emission
-            };
-            let e_seg = &e_row[len - i..];
-
-            backward_step(&mut f, &d_arr, e_seg, &mut b, f2f, p_repeat_end, b2b);
-
-            if pf >= p_mask {
-                if mask_mode == 1 {
-                    seq[i] = MASK_LETTER;
-                } else if mask_mode == 2 {
-                    seq[i] |= SEED_MASK;
-                }
-                ranges.push_front(i as i32);
-            }
-        }
-
-        ranges
+        run_passes(Passes {
+            seq,
+            emission,
+            invalid_emission: &invalid_emission,
+            pb: &mut pb[..],
+            scale: &mut scale[..],
+            d: &d,
+            f2f,
+            b2b,
+            p_repeat_end,
+            p_mask,
+            mask_mode,
+        })
     })
+}
+
+/// The forward and backward passes of [`mask`], run at the dispatched SIMD
+/// level (the steps give the same bits at every level, see `tantan_simd`).
+struct Passes<'a> {
+    seq: &'a mut [Letter],
+    emission: &'a [Vec<f32>; EMISSION_ROWS],
+    /// The emission row of letters outside the alphabet (empty when every
+    /// letter is valid).
+    invalid_emission: &'a [f32],
+    /// Forward background probability per position (`seq.len()` entries).
+    pb: &'a mut [f32],
+    /// Rescaling factor per 16 positions.
+    scale: &'a mut [f32],
+    d: &'a [f32; WINDOW],
+    f2f: f32,
+    b2b: f32,
+    p_repeat_end: f32,
+    p_mask: f32,
+    mask_mode: i32,
+}
+
+impl SimdKernel for Passes<'_> {
+    type Output = Ranges;
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, l: L) -> Ranges {
+        passes(l, self)
+    }
+}
+
+/// The emission row of `letter` from `offset` (`len - i` for position `i`).
+#[inline(always)]
+fn emission_segment<'a>(
+    emission: &'a [Vec<f32>; EMISSION_ROWS],
+    invalid_emission: &'a [f32],
+    letter: Letter,
+    offset: usize,
+) -> &'a [f32] {
+    let ltr = (letter & LETTER_MASK) as usize;
+    let row = if ltr < EMISSION_ROWS {
+        &emission[ltr][..]
+    } else {
+        invalid_emission
+    };
+    &row[offset..]
+}
+
+#[inline(always)]
+fn passes<L: SimdLevel>(l: L, args: Passes<'_>) -> Ranges {
+    let Passes {
+        seq,
+        emission,
+        invalid_emission,
+        pb,
+        scale,
+        d,
+        f2f,
+        b2b,
+        p_repeat_end,
+        p_mask,
+        mask_mode,
+    } = args;
+    let len = seq.len();
+    let mut ranges = Ranges::new();
+    let mut f = [0.0f32; WINDOW];
+    let mut b = 1.0f32;
+    let mut f_sum = 0.0f32;
+
+    // Forward pass
+    for i in 0..len {
+        let e = emission_segment(emission, invalid_emission, seq[i], len - i);
+        f_sum = tantan_simd::forward_step(l, &mut f, d, e, &mut b, f2f, p_repeat_end, b2b, f_sum);
+
+        // Rescale every 16 positions to avoid underflow
+        if (i & 15) == 15 {
+            let s = 1.0 / b;
+            scale[i / 16] = s;
+            b *= s;
+            tantan_simd::scale(l, &mut f, s);
+            f_sum *= s;
+        }
+        pb[i] = b;
+    }
+
+    // Terminal probability
+    let z = b * b2b + tantan_simd::sum(&f) * p_repeat_end;
+    let zinv = 1.0 / z;
+
+    // Backward pass
+    b = b2b;
+    f.fill(p_repeat_end);
+
+    for i in (0..len).rev() {
+        let pf = 1.0 - (pb[i] * b * zinv);
+
+        // Rescale
+        if (i & 15) == 15 {
+            let s = scale[i / 16];
+            b *= s;
+            tantan_simd::scale(l, &mut f, s);
+        }
+
+        let e = emission_segment(emission, invalid_emission, seq[i], len - i);
+        tantan_simd::backward_step(l, &mut f, d, e, &mut b, f2f, p_repeat_end, b2b);
+
+        if pf >= p_mask {
+            if mask_mode == 1 {
+                seq[i] = MASK_LETTER;
+            } else if mask_mode == 2 {
+                seq[i] |= SEED_MASK;
+            }
+            ranges.push_front(i as i32);
+        }
+    }
+
+    ranges
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// These are actual natural records at the p_mask boundary, captured from
-    /// unchanged Source AVX2 objects with and without compile-time FMA. They
-    /// exposed six bit differences in a complete 1.1-billion-residue database.
-    #[cfg(target_arch = "x86_64")]
+    /// Natural records at the p_mask boundary, with the positions masked by
+    /// unchanged Source AVX2 objects built without FMA (column 3) and with
+    /// GCC `-march=native` (column 4); they exposed six bit differences in a
+    /// complete 1.1-billion-residue database. The port's single rounding
+    /// contract (unfused, sums of four lanes; `tantan_simd`) is neither
+    /// build's: it agrees with column 3 on four records and with column 4 on
+    /// the other two, at every SIMD level (AUDIT_DECISIONS.md, "SIMD
+    /// migration round 7").
     #[test]
-    fn natural_mask_boundaries_match_source_avx2_build_profile() {
-        if !super::super::tantan_simd::has_avx2() {
-            // The fixture's reduction order is the Source AVX2 profile.
-            return;
-        }
+    fn natural_mask_boundaries_follow_one_contract_at_every_level() {
         let traits = crate::basic::value::ValueTraits::new(
             crate::basic::value::AMINO_ACID_ALPHABET,
             MASK_LETTER,
@@ -601,14 +456,7 @@ mod tests {
         );
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
         let masker = TantanMasker::from_score_matrix(&matrix, DEFAULT_MIN_MASK_PROB);
-        if super::super::tantan_simd::uses_fma() {
-            // Column 4 was captured from a GCC -march=native object, which also
-            // contracts upstream's scalar statements. The port fuses only
-            // DIAMOND's explicit vector `fmadd` (AUDIT_DECISIONS.md, round 24
-            // ES-3), so no captured column applies to `+fma` builds.
-            return;
-        }
-        let expected_column = 3;
+        let expected_columns = [4, 3, 3, 4, 3, 3];
         let mut count = 0;
         for line in include_str!("../../tests/data/tantan_mask/natural_boundary.tsv").lines() {
             if line.starts_with('#') {
@@ -616,22 +464,25 @@ mod tests {
             }
             let fields: Vec<_> = line.split('\t').collect();
             assert_eq!(fields.len(), 5);
-            let mut sequence: Vec<Letter> = fields[2]
+            let sequence: Vec<Letter> = fields[2]
                 .bytes()
                 .map(|c| traits.from_char.convert(c).unwrap())
                 .collect();
+            let column = expected_columns[count];
             let mut expected = sequence.clone();
-            if fields[expected_column] != "-" {
-                for position in fields[expected_column].split(',') {
+            if fields[column] != "-" {
+                for position in fields[column].split(',') {
                     expected[position.parse::<usize>().unwrap()] |= SEED_MASK;
                 }
             }
-            masker.mask_bit(&mut sequence);
-            assert_eq!(
-                sequence, expected,
-                "{} Source AVX2 build profile",
-                fields[1]
-            );
+            for level in crate::util::simd::level::testing::test_levels() {
+                let mut masked = sequence.clone();
+                mask_at(level, &mut masked, &masker, 2);
+                assert_eq!(masked, expected, "{} {level:?}", fields[1]);
+            }
+            let mut masked = sequence;
+            masker.mask_bit(&mut masked);
+            assert_eq!(masked, expected, "{} dispatched", fields[1]);
             count += 1;
         }
         assert_eq!(count, 6);
@@ -642,88 +493,72 @@ mod tests {
         a.iter().chain(b).copied().collect()
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn forced_scalar_mask_matches_runtime_simd() {
-        if !super::super::tantan_simd::has_sse41_ssse3() {
-            return;
-        }
-        let source: Vec<Letter> = (0..777)
-            .map(|i| {
-                if (180..310).contains(&i) {
-                    [14, 14, 16, 14, 14, 16][i % 6]
-                } else {
-                    ((i * 13 + i / 7) % TRUE_AA as usize) as Letter
-                }
-            })
-            .collect();
-        let mut simd = source.clone();
-        mask_tantan(&mut simd);
+    /// The masker at `level` (any mode), as `mask` runs it at the dispatched
+    /// level.
+    fn mask_at(
+        level: crate::util::simd::level::testing::TestLevel,
+        seq: &mut [Letter],
+        masker: &TantanMasker,
+        mode: i32,
+    ) -> Ranges {
+        mask_with(
+            seq,
+            &masker.lr_matrix,
+            P_REPEAT,
+            P_REPEAT_END,
+            REPEAT_GROWTH,
+            masker.min_mask_prob,
+            mode,
+            |passes| level.run(passes),
+        )
+    }
 
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                FORCE_SCALAR.with(|forced| forced.set(false));
+    /// Every SIMD level (and the dispatched one) masks the same positions:
+    /// repeats of several periods, random sequences, ambiguous letters,
+    /// lengths around the 16-position rescaling and the 50-cell window, and
+    /// low mask thresholds, where a rounding difference would flip positions
+    /// near the boundary first.
+    #[test]
+    fn every_level_masks_the_same() {
+        let mut state = 0x7a17_a4_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
+        for case in 0..120 {
+            let len = [1, 15, 16, 17, 49, 50, 51, 777][case % 8] + next() % 300 * (case % 3);
+            let period = 1 + next() % 12;
+            let unit: Vec<Letter> = (0..period).map(|_| (next() % 20) as Letter).collect();
+            let source: Vec<Letter> = (0..len)
+                .map(|i| {
+                    if (len / 4..len / 2).contains(&i) && next() % 10 != 0 {
+                        unit[i % period]
+                    } else {
+                        (next() % AMINO_ACID_COUNT) as Letter
+                    }
+                })
+                .collect();
+            let min_mask_prob = [DEFAULT_MIN_MASK_PROB, 0.5, 0.1, 0.01][case % 4];
+            let masker = TantanMasker::from_score_matrix(&matrix, min_mask_prob);
+            let mode = (case % 3) as i32;
+            let mut dispatched = source.clone();
+            let dispatched_ranges = mask(
+                &mut dispatched,
+                &masker.lr_matrix,
+                P_REPEAT,
+                P_REPEAT_END,
+                REPEAT_GROWTH,
+                min_mask_prob,
+                mode,
+            );
+            for level in crate::util::simd::level::testing::test_levels() {
+                let mut seq = source.clone();
+                let ranges = mask_at(level, &mut seq, &masker, mode);
+                assert_eq!(seq, dispatched, "{level:?} case {case}");
+                assert_eq!(flat_ranges(&ranges), flat_ranges(&dispatched_ranges), "{level:?} case {case}");
             }
         }
-        FORCE_SCALAR.with(|forced| forced.set(true));
-        let _reset = Reset;
-        let mut scalar = source;
-        mask_tantan(&mut scalar);
-        assert_eq!(simd, scalar);
-    }
-
-    #[test]
-    fn test_forward_step_scalar_matches_definition() {
-        let mut f = std::array::from_fn(|i| (i as f32 + 1.0) / 100.0);
-        let d = std::array::from_fn(|i| (50 - i) as f32 / 1000.0);
-        let e: Vec<f32> = (0..WINDOW).map(|i| 0.75 + i as f32 / 200.0).collect();
-        let original_f = f;
-        let mut b = 0.625;
-        let b_old = b;
-        let f2f = 0.95;
-        let p_repeat_end = 0.05;
-        let b2b = 0.995;
-        let f_sum_prev = 1.25;
-
-        let sum = forward_step_scalar(&mut f, &d, &e, &mut b, f2f, p_repeat_end, b2b, f_sum_prev);
-
-        let mut expected_sum = 0.0f32;
-        for i in 0..WINDOW {
-            let expected = (original_f[i] * f2f + b_old * d[i]) * e[i];
-            assert_eq!(f[i].to_bits(), expected.to_bits(), "f[{i}]");
-            expected_sum += expected;
-        }
-        assert_eq!(sum.to_bits(), expected_sum.to_bits());
-        assert_eq!(
-            b.to_bits(),
-            (b_old * b2b + f_sum_prev * p_repeat_end).to_bits()
-        );
-    }
-
-    #[test]
-    fn test_backward_step_scalar_matches_definition() {
-        let mut f = std::array::from_fn(|i| (i as f32 + 1.0) / 80.0);
-        let d = std::array::from_fn(|i| (50 - i) as f32 / 700.0);
-        let e: Vec<f32> = (0..WINDOW).map(|i| 0.8 + i as f32 / 250.0).collect();
-        let original_f = f;
-        let mut b = 0.625;
-        let b_old = b;
-        let f2f = 0.95;
-        let p_repeat_end = 0.05;
-        let b2b = 0.995;
-
-        let tsum = backward_step_scalar(&mut f, &d, &e, &mut b, f2f, p_repeat_end, b2b);
-
-        let mut expected_sum = 0.0f32;
-        for i in 0..WINDOW {
-            let vf = original_f[i] * e[i];
-            expected_sum += vf * d[i];
-            let expected = vf * f2f + p_repeat_end * b_old;
-            assert_eq!(f[i].to_bits(), expected.to_bits(), "f[{i}]");
-        }
-        assert_eq!(tsum.to_bits(), expected_sum.to_bits());
-        assert_eq!(b.to_bits(), (b2b * b_old + expected_sum).to_bits());
     }
 
     #[test]
@@ -928,12 +763,8 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn blosum50_terminal_stop_mask_matches_upstream_avx2() {
-        if !super::super::tantan_simd::has_avx2() {
-            return;
-        }
         let source = b"MEMIKCIQLEKEFAGRSLFTIQQLSLQAGQKVGLVGNNGVGKSTFLKILLGLDRDFAGQIEVKADWAYVPQLQEVTCLSGGEQVWKSIQEAFAQRPQLLIMDEPTANLDQEHQEKLIKQIKRYRGSLLVVSHDRHFLNQIASHIWHLEEGTIQVYPGNYEAFVESRRAKRESQQEAYEAYQKKVAQLKKAQQERQAKAQKMGKRKKGVSSSEWKVNAMMGSYDSQAKSMAKSAKHLEKRMERLDKVEQPRKEAWVKMETKGALDTGLHSLFRLQDGQLWIGEKYLFDFPQLGMTFGDKLALVGSNGSGKTSFVRKLISKELEGYYNPKLKIAYFSQDLTSLNEEETAFVNASSTSLQDRVTVLNLLGMLGLSYDKAQQKVANLSGGERVRLSLAKVLLSDANLLIVDEPTNYLDITAIEALEKFLQEYQGSVLLISHDQRFVESVVHRKWLVENCQLNEQL*";
         let traits = crate::basic::value::ValueTraits::new(
             crate::basic::value::AMINO_ACID_ALPHABET,
@@ -954,13 +785,9 @@ mod tests {
             .collect();
 
         // Actual immutable Source Masking/ScoreMatrix objects: the default
-        // non-FMA build includes position 189. A GCC -march=native object
-        // starts at 190 because GCC also contracts the scalar statements,
-        // which the port does not reproduce (round 24 ES-3), so `+fma` builds
-        // are not pinned here.
-        if super::super::tantan_simd::uses_fma() {
-            return;
-        }
+        // non-FMA AVX2 build includes position 189 (a GCC -march=native
+        // object starts at 190). The port's contract (`tantan_simd`) gives
+        // 189..197 at every level.
         assert_eq!(masked, (189..197).collect::<Vec<_>>());
     }
 

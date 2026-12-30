@@ -1,18 +1,4 @@
 pub fn factor_ltriang_pos_def(a: &mut [Vec<f64>], n: usize) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if n == 40
-        && a.len() >= 40
-        && a.iter().take(40).all(|row| row.len() >= 40)
-        && super::target_freq_simd::available()
-    {
-        // SAFETY: dimensions and runtime feature support are checked above.
-        unsafe { super::target_freq_simd::factor_lower(a) };
-        return;
-    }
-    factor_ltriang_pos_def_scalar(a, n);
-}
-
-fn factor_ltriang_pos_def_scalar(a: &mut [Vec<f64>], n: usize) {
     for i in 0..n {
         for j in 0..i {
             let mut temp = a[i][j];
@@ -30,21 +16,6 @@ fn factor_ltriang_pos_def_scalar(a: &mut [Vec<f64>], n: usize) {
 }
 
 pub fn solve_ltriang_pos_def(x: &mut [f64], n: usize, l: &[Vec<f64>]) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if n == 40
-        && x.len() >= 40
-        && l.len() >= 40
-        && l.iter().take(40).all(|row| row.len() >= 40)
-        && super::target_freq_simd::available()
-    {
-        // SAFETY: dimensions and runtime feature support are checked above.
-        unsafe { super::target_freq_simd::solve_lower(x, l) };
-        return;
-    }
-    solve_ltriang_pos_def_scalar(x, n, l);
-}
-
-fn solve_ltriang_pos_def_scalar(x: &mut [f64], n: usize, l: &[Vec<f64>]) {
     for i in 0..n {
         let mut temp = x[i];
         for j in 0..i {
@@ -131,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn randomized_fixed_40_factor_and_solve_match_scalar() {
+    fn randomized_fixed_40_factor_and_solve() {
         let n = 40;
         let mut state = 0x1729_ace5_d40f_b681u64;
         let mut next = || {
@@ -151,23 +122,27 @@ mod tests {
                 matrix[i][j] = (0..=j).map(|k| lower[i][k] * lower[j][k]).sum();
             }
         }
-        let mut expected_factor = matrix.clone();
-        factor_ltriang_pos_def_scalar(&mut expected_factor, n);
-        let mut actual_factor = matrix;
-        factor_ltriang_pos_def(&mut actual_factor, n);
+        // The Cholesky factor is unique: it recovers `lower`.
+        let mut factor = matrix.clone();
+        factor_ltriang_pos_def(&mut factor, n);
         for i in 0..n {
             for j in 0..=i {
-                assert!((actual_factor[i][j] - expected_factor[i][j]).abs() < 2.0e-14);
+                assert!((factor[i][j] - lower[i][j]).abs() < 1.0e-12, "L[{i}][{j}]");
             }
         }
 
+        // `solve` gives x with (L L^T) x = rhs.
         let rhs = (0..n).map(|_| next()).collect::<Vec<_>>();
-        let mut expected = rhs.clone();
-        solve_ltriang_pos_def_scalar(&mut expected, n, &expected_factor);
-        let mut actual = rhs;
-        solve_ltriang_pos_def(&mut actual, n, &actual_factor);
+        let mut x = rhs.clone();
+        solve_ltriang_pos_def(&mut x, n, &factor);
         for i in 0..n {
-            assert!((actual[i] - expected[i]).abs() < 2.0e-13, "x[{i}]");
+            let row: f64 = (0..n)
+                .map(|j| {
+                    let a = if j <= i { matrix[i][j] } else { matrix[j][i] };
+                    a * x[j]
+                })
+                .sum();
+            assert!((row - rhs[i]).abs() < 1.0e-12, "row {i}: {row} != {}", rhs[i]);
         }
     }
 }

@@ -231,20 +231,6 @@ pub(crate) fn bmi2() -> bool {
     }
 }
 
-/// FMA (x86): level `avx2` or above.
-#[inline]
-#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
-pub(crate) fn fma() -> bool {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        cap() >= Cap::Avx2 && std::arch::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        false
-    }
-}
-
 /// AVX-512BW kernels (x86): no override only.
 #[inline]
 #[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(dead_code))]
@@ -721,7 +707,7 @@ mod tests {
             assert!(matches!(arch(), Arch::Generic | Arch::None));
         }
         if cap() == Cap::Sse4_1 {
-            assert!(!avx2() && !bmi2() && !fma() && !avx512bw());
+            assert!(!avx2() && !bmi2() && !avx512bw());
         }
     }
 

@@ -5886,3 +5886,179 @@ semi-global walk's `score(query, subject)`) are unchanged.
   passes it, and its whole `--lib` suite passes in that mode (2039 passed;
   the only failure is `best_level_follows_the_predicates`, which checks the
   patched lane count itself).
+
+### SIMD migration round 7
+
+Family: the floating-point kernels and the remaining `#[target_feature]` /
+`std::arch` users outside `util/simd`. Inventory at c191cbc:
+`masking/tantan_simd.rs` (tantan forward/backward steps, `scale`, `sum`:
+SSE4.1, AVX2 and NEON versions; 22 `unsafe`, 15 `target_feature` lines, 5
+`std::arch` lines), `stats/target_freq_simd.rs` (x86-only SSE2/AVX2
+versions of seven composition-optimizer kernels: 24 / 16 / 2), the
+AVX2-multiversioned stage-2 partition workers of `commands/blastp.rs`
+(`filter_subject_indices_partition_to_hits_avx2`,
+`filter_borrowed_partition_to_hits_avx2`: 2 `target_feature`), and
+`util/data_structures.rs` (`contains_fingerprint_sse2/neon`,
+`bit_vector_one_count_neon`: 3 / 4). Not part of this family:
+`search/hamming_all_vs_all.rs` (the AVX-512BW `asm!` compare, kept outside
+`SimdLevel` in round 3), `run/tools.rs` (`cfg!(target_feature)` list for
+`--version` output) and `dna/alignment.rs` (compile-time ksw flavour).
+
+**FMA decision: plain multiply and add at every level.** The owner policy
+forbids emulating compiler FMA contraction, so the choice was between
+explicit fused operations everywhere and none anywhere. Fused everywhere
+would need software `fmaf` on SSE4.1 and generic hosts (slow, and on x86
+it would change the SSE4.1 output too); unfused is one instruction pair on
+every level and keeps the SSE4.1 output. The tantan contract
+(`tantan_simd`): products and sums are separate IEEE operations; the 48
+vector cells are summed in groups of four, each group pairwise (`(v0 + v1)
++ (v2 + v3)`), added to the running sum in cell order; the last two cells
+are scalar; `sum` uses four running lane sums summed pairwise. This is
+upstream's SSE4.1 build exactly (its `hsum` and `SIMD::sum` order).
+
+- **`tantan`:** `forward_step`, `backward_step`, `scale` and `sum` are
+  written once over `SimdLevel` (new `f32` ops below) and the whole
+  forward-backward pass of a sequence runs as one kernel
+  (`tantan::Passes`, one `level::dispatch` per sequence instead of a CPU
+  check per letter). `uses_fma`, `has_avx2`, `has_sse41_ssse3`, the x86
+  backend enum and its test override (`FORCE_SCALAR`), the scalar step
+  copies and the per-arch step functions are removed; the emission rows
+  are indexed safely (17 `unsafe` blocks gone from `tantan.rs`).
+  `--anchored-swipe` checks `util::simd::avx2()` (it used tantan's
+  `has_avx2`, which equals it in builds without `+fma`).
+  This supersedes the round-24 ES-3 note that the vector `fmadd` followed
+  `uses_fma()`: no tantan arithmetic depends on the build or the CPU now;
+  UPSTREAM_BUGS.md "Tantan masking depends on the SIMD build and the CPU".
+  Output: SSE4.1 hosts unchanged. NEON hosts (were fused `vfmaq_f32`, as
+  upstream's NEON build), AVX2 hosts (were eight-lane sums; fused in
+  `+fma`/MSVC builds) and hosts without a level (generic, SSE2-only x86;
+  were sequential scalar sums) change where a posterior lands within
+  rounding of `--tantan-minMaskProb` (default 0.9): on six natural
+  boundary records from a 1.1-billion-residue database (the
+  `natural_boundary.tsv` fixture, captured from upstream's AVX2 builds) the
+  new contract agrees with the non-FMA AVX2 column on four records and the
+  `-march=native` column on two (pinned at every test level by
+  `natural_mask_boundaries_follow_one_contract_at_every_level`, which ran
+  only on AVX2 hosts before). No CLI output of the case sets changed (see
+  below): such positions are rare and seldom change a hit.
+- **`target_freq` (composition-based statistics 2-4):** the x86 SSE2/AVX2
+  kernels are removed; every host runs the scalar NCBI order (upstream's
+  `matrix_adjust.cpp` vector code is compiled only when the whole build
+  defines `__AVX2__`, so its default builds run this order on every CPU,
+  as arm64 already did here). Five kernels (`multiply_by_a`,
+  `scaled_symmetric_product`, `dual_residuals`, `compute_scores`,
+  `evaluate_re`) were already result-identical to the scalar code; three
+  were not: `multiply_by_a_transpose` (one add of `x[j] + x[row]` instead
+  of two), `factor_lower` and `solve_lower` (two- or four-lane partial dot
+  products). x86 outputs (SSE4.1 and AVX2) change where the optimizer's
+  iterations or final matrix are that sensitive; arm64 unchanged. The
+  CBS 2-4 cases of `cases4.py`/`cases6.py` gave identical output under
+  Rosetta SSE4.1. Tests: the SIMD-vs-scalar comparisons are replaced by a
+  Cholesky check (factor recovers `L`, `solve` solves `L L^T x = b`) and
+  the formula checks of the score/RE functions.
+- **`blastp` stage-2 workers:** `filter_*_partition_to_hits_at::<L>` run
+  the worker inside `L`'s trampoline through `SimdKernel`
+  (`SubjectIndexFilter`, `BorrowedFilter`); the run selects `::<Avx2>` when
+  AVX2 is detected (as before), the baseline otherwise. Integer code, same
+  results; no `#[target_feature]` left in `blastp.rs`.
+- **`data_structures`:** `contains_fingerprint` folds the 16-byte probe
+  group branch-free (one vector compare and mask test per fold at the
+  SSE2/NEON baseline); `BitVector::one_count` sums `count_ones` (LLVM uses
+  `cnt` on NEON). Same results; no `target_feature` left.
+- **`level.rs` ops added:** `type F32` (`I32_LANES` lanes), `splat_f32`,
+  `load_f32`, `store_f32`, `add_f32`, `mul_f32` and `add_quad_sums_f32`
+  (the contract's group sums: NEON `vaddvq_f32` = two `faddp`; SSE4.1
+  shuffle/add/`movehl`/`add_ss`; AVX2 the low half then the high half;
+  `Portable` the scalar formula). No fused op exists in the trait.
+
+Counts (non-test lines = before the first test module; `level.rs` as in
+the earlier rounds):
+
+| file | lines (non-test) before -> after | `unsafe` | `target_feature` | `std::arch` lines |
+|---|---|---|---|---|
+| `masking/tantan_simd.rs` | 502 (140) -> 214 (116) | 22 -> 0 | 15 -> 0 | 5 -> 0 |
+| `masking/tantan.rs` | 988 (581) -> 815 (436) | 18 -> 1 | 0 -> 0 | 0 -> 0 |
+| `stats/target_freq_simd.rs` | 607 (607) -> removed | 24 -> 0 | 16 -> 0 | 2 -> 0 |
+| `stats/target_freq.rs` | 742 (498) -> 566 (399) | 6 -> 0 | 0 -> 0 | 0 -> 0 |
+| `stats/linear_algebra.rs` | 173 (96) -> 148 (67) | 2 -> 0 | 0 -> 0 | 0 -> 0 |
+| `util/data_structures.rs` | 2536 (2041) -> 2465 (1970) | 17 -> 10 | 3 -> 0 | 4 -> 0 |
+| `commands/blastp.rs` | 7975 (7258) -> 8103 (7386) | 10 -> 12 | 2 -> 0 | 0 -> 0 |
+| `util/simd/level.rs` | 2398 (1841) -> 2571 (2014) | 180 -> 199 | 4 -> 4 | 3 -> 3 |
+
+Files of this round (without `level.rs`): `unsafe` 99 -> 23 (the rest are
+unrelated: hash-table internals in `data_structures.rs`, two in the new
+`blastp` trampoline selection), `target_feature` 36 -> 0, `std::arch`
+lines 11 -> 0. Outside `util/simd` no `#[target_feature]` and no
+`std::arch` intrinsic remains (`hamming_all_vs_all.rs` keeps its `asm!`).
+
+- CLI timing (user+sys seconds, min / median, 5 alternating runs of the
+  part-B build (c191cbc), this round and upstream 2.1.24 arm64; host busy
+  with other jobs as in round 6b):
+
+  | case | arm64 before | arm64 new | upstream | generic before -> new | Rosetta SSE4.1 before -> new |
+  |---|---|---|---|---|---|
+  | `longq --very-sensitive` | 0.56 / 0.60 | 0.58 / 0.60 | 0.79 / 0.82 | (not run) | (not run) |
+  | `longq` default | 0.26 / 0.27 | 0.26 / 0.27 | 0.46 / 0.47 | 0.48 / 0.48 -> 0.46 / 0.47 | (not run) |
+  | `ind --very-sensitive` | 0.37 / 0.38 | 0.37 / 0.38 | 0.64 / 0.66 | 0.49 / 0.50 -> 0.49 / 0.49 | 0.54 / 0.54 -> 0.53 / 0.54 |
+  | `ind --very-sensitive --comp-based-stats 3` | 0.38 / 0.39 | 0.39 / 0.39 | 0.63 / 0.66 | 0.50 / 0.50 -> 0.48 / 0.49 | 0.56 / 0.57 -> 0.56 / 0.57 |
+  | `ind2` default | 0.47 / 0.48 | 0.46 / 0.48 | 0.97 / 1.00 | 0.74 / 0.75 -> 0.74 / 0.76 | 0.68 / 0.68 -> 0.68 / 0.68 |
+  | long, `--very-sensitive` | 1.07 / 1.09 | 1.07 / 1.09 | 1.28 / 1.33 | (not run) | (not run) |
+  | long, default | 0.45 / 0.45 | 0.44 / 0.45 | 0.64 / 0.65 | (not run) | (not run) |
+  | `e1 --very-sensitive` | 0.19 / 0.20 | 0.19 / 0.20 | 0.26 / 0.27 | 0.30 / 0.31 -> 0.30 / 0.31 | 0.26 / 0.26 -> 0.25 / 0.26 |
+  | `q.faa` default | 0.12 / 0.12 | 0.11 / 0.12 | 0.16 / 0.17 | 0.14 / 0.14 -> 0.12 / 0.12 | 0.17 / 0.17 -> 0.16 / 0.17 |
+  | `q.faa --comp-based-stats 2` | 0.12 / 0.12 | 0.12 / 0.12 | 0.15 / 0.16 | 0.14 / 0.14 -> 0.12 / 0.12 | 0.17 / 0.18 -> 0.17 / 0.17 |
+  | `recluster --approx-id 40` | 0.68 / 0.70 | 0.68 / 0.70 | 0.64 / 0.67 | 1.05 / 1.08 -> 1.03 / 1.05 | 1.15 / 1.16 -> 1.13 / 1.15 |
+
+  Equal or faster everywhere (one timer step on the `longq
+  --very-sensitive` minimum, medians equal); generic gains from the
+  vectorized tantan steps (it ran the sequential scalar ones). The scalar
+  composition optimizer costs nothing measurable under Rosetta.
+
+- Verification: CLI outputs byte-identical to the part-B build (or to
+  29cd184 where part B cannot matter) on arm64 NEON (`cases` 229,
+  `cases2` 68, `cases3` 126, `cases4` 72, `cases5` 150, `cases6` 110),
+  `DIAMOND_SIMD=generic` (`cases3` 126, `cases4` 42, `cases6` 94; SWIPE and
+  full/global-extension cases skipped at generic) and Rosetta SSE4.1
+  (`cases2` 48, `cases4` 72, `cases6` 110). `cargo test --release`: native
+  2212 passed, native `DIAMOND_SIMD=generic` 2212, Rosetta x86_64 2041,
+  Rosetta generic 2041; `cargo build --all-targets --all-features` and
+  `cargo check --target x86_64-apple-darwin --all-targets` clean of new
+  warnings (the now unused `util::simd::fma()` is removed). The AVX2 code
+  (`add_quad_sums_f32` and the `f32` ops of `Avx2`, the `::<Avx2>` stage-2
+  workers) is compile-checked only; the AVX2 lane layout is exercised by
+  `Portable<32>` in the every-level tests and by a scratch build whose
+  dispatched level is `Portable<32>` (all lib tests pass but the
+  lane-count predicate test).
+
+### SIMD migration summary (rounds 1-7)
+
+Kernel-file totals as recorded in each round entry (non-test lines;
+`level.rs` separately). Round 7 counts whole files of which only parts were
+SIMD code (`blastp.rs`, `data_structures.rs`, `tantan.rs`, `target_freq.rs`).
+
+| round | family | non-test lines | `unsafe` | `#[target_feature]` | `std::arch` lines |
+|---|---|---|---|---|---|
+| 1 | small DP kernels, score profile | 1024 -> 796 | 18 -> 0 | 8 -> 0 | (not counted) |
+| 2 | banded 3-frame SWIPE | 927 -> 443 | 8 -> 0 | 3 -> 0 | (not counted) |
+| 3 | byte-compare search kernels | 2581 -> 1976 | 65 -> 1 | 21 -> 0 | none left (one `asm!`) |
+| 4 | SWIPE score-only | 2588 -> 742 | 75 -> 0 | 44 -> 0 | 269 -> 0 |
+| 5 | SWIPE endpoint | 3719 -> 2044 | 118 -> 0 | 16 -> 0 | 300 -> 0 |
+| 6 | SWIPE traceback | 4471 -> 1891 | 125 -> 0 | 109 -> 0 | 297 -> 0 |
+| 6b | SWIPE statistics lanes | 1840 -> 1797 | 28 -> 0 | 2 -> 0 | 3 -> 0 |
+| 7 | float kernels, stage-2 workers, hash probe | 11221 -> 10374 | 99 -> 23 | 36 -> 0 | 11 -> 0 |
+| | **kernel files** | 28371 -> 20063 | 536 -> 24 | 239 -> 0 | |
+| | `util/simd/level.rs` | 673 (540) -> 2571 (2014) | 41 -> 199 | 4 -> 4 | 3 -> 3 |
+
+Net: `unsafe` 577 -> 223, all but 24 of them inside `level.rs`'s op
+implementations (one block per intrinsic call, behind the level tokens);
+`#[target_feature]` 243 -> 4 (one trampoline per vector level in
+`level.rs`). Outside `util/simd` no `#[target_feature]` function and no
+`std::arch` intrinsic remains; the AVX-512BW `asm!` of
+`hamming_all_vs_all.rs` stays outside the trait (round 3). Every kernel
+family runs at the level detected at run time and gives the same output at
+every level, with three recorded exceptions where the old per-CPU outputs
+were unified on one rule: the narrow traceback rules (AVX2 hosts, "CPU-
+independent traceback rules"), the tantan float contract (NEON, AVX2,
+generic) and the composition optimizer's scalar order (x86), round 7.
+Generic (`DIAMOND_SIMD=generic`, SSE2-only x86) runs no vector code since
+round 6b and is slower there on statistics-heavy runs (round 6b).

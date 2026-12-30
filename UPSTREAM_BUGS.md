@@ -1070,3 +1070,11 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 ### `--target-indexed` hangs when the index has a different number of shapes (PM-6)
 - Upstream location: `HashedSeedSet(const string&)` throws "Index has a different number of shapes." (`data/seed_set.cpp:129-130`), constructed at `run/double_indexed.cpp:179` while worker and I/O threads are running. The process never exits.
 - Verified (round 25): `makedb` + `makeidx -p 1` with the default shapes, then `blastp --target-indexed -c1 --sensitive -p 1` sleeps until `timeout` kills it (30 s real, 0 s user, no output). The port exits at once with `Error: Index has a different number of shapes.`, rc 1. The default sensitivity works in both.
+
+## Additional upstream bugs found in SIMD migration round 7
+
+### Tantan masking depends on the SIMD build and the CPU
+- Affects: tantan masking (the default `--masking`, `--soft-masking tantan`, clustering) at positions whose repeat posterior lies within float rounding of `--tantan-minMaskProb`. Severity: output depends on the CPU's SIMD tier and on build flags
+- Upstream location: `masking/tantan.cpp:55-100` (`forward_step`, `backward_step`) with the per-architecture `fmadd`/`hsum` of `util/simd/vector8_*.h`: the SSE4.1 dispatch target multiplies and adds separately and sums four lanes pairwise; the AVX2 target sums eight lanes (`vector8_avx2.h:143`) and fuses only when the build defines `__FMA__` or uses MSVC (`:136`); the NEON build fuses (`vfmaq_f32`, `vector8_neon.h:141`); the generic build sums sequentially (`vector_generic.h`). One x86 binary therefore masks differently on SSE4.1 and AVX2 CPUs; the natural-boundary fixture (`tests/data/tantan_mask/natural_boundary.tsv`) shows six records of a 1.1-billion-residue database that the default and `-march=native` AVX2 objects mask differently.
+- The port uses one contract on every CPU: unfused, four-lane pairwise group sums added in order (upstream's SSE4.1 order; AUDIT_DECISIONS.md "SIMD migration round 7"). It equals upstream's SSE4.1 build; it can differ from upstream's NEON, AVX2 and generic builds at such boundary positions.
+- Suggested fix: use one reduction order and no FMA in every dispatch target.

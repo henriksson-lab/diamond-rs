@@ -958,9 +958,68 @@ unsafe fn filter_subject_indices_partition_to_hits_baseline(
     )
 }
 
+/// The arguments of [`filter_subject_indices_partition_to_hits`], run as a SIMD kernel so the worker
+/// is compiled inside a level's trampoline (upstream instantiates the
+/// stage-1 worker in its AVX2 namespace).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn filter_subject_indices_partition_to_hits_avx2(
+struct SubjectIndexFilter<'a, 'l> {
+    query: (u32, u32),
+    target_indices: &'a [u32],
+    target_subjects: &'a [u64],
+    absolute_partition: u32,
+    out: &'a mut Vec<StoredHit>,
+    queries: &'a SequenceSet,
+    targets: &'a SequenceSet,
+    cutoffs: &'a [Stage2Filter],
+    score_matrix: &'a ScoreMatrix,
+    shape: &'a Shape,
+    left_most_context: &'a LeftMostContext<'l>,
+    first_shape: bool,
+    chunked: bool,
+    use_left_most_range: bool,
+    skip_left_most: bool,
+    index_chunks: usize,
+    min_identities: u32,
+    ungapped_lane_count: usize,
+    ungapped_kernel: UngappedKernel,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl crate::util::simd::level::SimdKernel for SubjectIndexFilter<'_, '_> {
+    type Output = usize;
+    #[inline(always)]
+    fn run<L: crate::util::simd::level::SimdLevel>(self, _level: L) -> usize {
+        filter_subject_indices_partition_to_hits(
+            self.query,
+            self.target_indices,
+            self.target_subjects,
+            self.absolute_partition,
+            self.out,
+            self.queries,
+            self.targets,
+            self.cutoffs,
+            self.score_matrix,
+            self.shape,
+            self.left_most_context,
+            self.first_shape,
+            self.chunked,
+            self.use_left_most_range,
+            self.skip_left_most,
+            self.index_chunks,
+            self.min_identities,
+            self.ungapped_lane_count,
+            self.ungapped_kernel,
+        )
+    }
+}
+
+/// [`filter_subject_indices_partition_to_hits`] compiled for level `L`.
+///
+/// # Safety
+/// `L::detect()` must have returned `Some` in this process.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter_subject_indices_partition_to_hits_at<L: crate::util::simd::level::SimdLevel>(
     query: (u32, u32),
     target_indices: &[u32],
     target_subjects: &[u64],
@@ -981,7 +1040,8 @@ unsafe fn filter_subject_indices_partition_to_hits_avx2(
     ungapped_lane_count: usize,
     ungapped_kernel: UngappedKernel,
 ) -> usize {
-    filter_subject_indices_partition_to_hits(
+    // SAFETY: the caller selected `L` after its detection succeeded.
+    unsafe { L::assume_supported() }.vectorize(SubjectIndexFilter {
         query,
         target_indices,
         target_subjects,
@@ -1001,7 +1061,7 @@ unsafe fn filter_subject_indices_partition_to_hits_avx2(
         min_identities,
         ungapped_lane_count,
         ungapped_kernel,
-    )
+    })
 }
 
 #[inline(always)]
@@ -1181,9 +1241,70 @@ unsafe fn filter_borrowed_partition_to_hits_baseline(
     )
 }
 
+/// The arguments of [`filter_borrowed_partition_to_hits`], run as a SIMD kernel so the worker
+/// is compiled inside a level's trampoline (upstream instantiates the
+/// stage-1 worker in its AVX2 namespace).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn filter_borrowed_partition_to_hits_avx2(
+struct BorrowedFilter<'a, 'l> {
+    query: (u32, u32),
+    target_indices: &'a [u32],
+    target_begin: usize,
+    target_locations: Stage1TargetSlice<'a>,
+    absolute_partition: u32,
+    out: &'a mut Vec<StoredHit>,
+    queries: &'a SequenceSet,
+    targets: &'a SequenceSet,
+    cutoffs: &'a [Stage2Filter],
+    score_matrix: &'a ScoreMatrix,
+    shape: &'a Shape,
+    left_most_context: &'a LeftMostContext<'l>,
+    first_shape: bool,
+    chunked: bool,
+    use_left_most_range: bool,
+    skip_left_most: bool,
+    index_chunks: usize,
+    min_identities: u32,
+    ungapped_lane_count: usize,
+    ungapped_kernel: UngappedKernel,
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+impl crate::util::simd::level::SimdKernel for BorrowedFilter<'_, '_> {
+    type Output = usize;
+    #[inline(always)]
+    fn run<L: crate::util::simd::level::SimdLevel>(self, _level: L) -> usize {
+        filter_borrowed_partition_to_hits(
+            self.query,
+            self.target_indices,
+            self.target_begin,
+            self.target_locations,
+            self.absolute_partition,
+            self.out,
+            self.queries,
+            self.targets,
+            self.cutoffs,
+            self.score_matrix,
+            self.shape,
+            self.left_most_context,
+            self.first_shape,
+            self.chunked,
+            self.use_left_most_range,
+            self.skip_left_most,
+            self.index_chunks,
+            self.min_identities,
+            self.ungapped_lane_count,
+            self.ungapped_kernel,
+        )
+    }
+}
+
+/// [`filter_borrowed_partition_to_hits`] compiled for level `L`.
+///
+/// # Safety
+/// `L::detect()` must have returned `Some` in this process.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn filter_borrowed_partition_to_hits_at<L: crate::util::simd::level::SimdLevel>(
     query: (u32, u32),
     target_indices: &[u32],
     target_begin: usize,
@@ -1205,7 +1326,8 @@ unsafe fn filter_borrowed_partition_to_hits_avx2(
     ungapped_lane_count: usize,
     ungapped_kernel: UngappedKernel,
 ) -> usize {
-    filter_borrowed_partition_to_hits(
+    // SAFETY: the caller selected `L` after its detection succeeded.
+    unsafe { L::assume_supported() }.vectorize(BorrowedFilter {
         query,
         target_indices,
         target_begin,
@@ -1226,7 +1348,7 @@ unsafe fn filter_borrowed_partition_to_hits_avx2(
         min_identities,
         ungapped_lane_count,
         ungapped_kernel,
-    )
+    })
 }
 
 trait Stage2Subject {
@@ -5301,28 +5423,34 @@ fn run_impl(
             }
         };
         // Upstream instantiates the complete stage-1 worker in its AVX2 namespace.
-        // Select that worker once per run so the partition hot path contains no
-        // CPU-feature branch.
+        // Select that worker once per run (compiled at the AVX2 level when the
+        // CPU has it, otherwise at the baseline) so the partition hot path
+        // contains no CPU-feature branch.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let subject_index_partition_filter: SubjectIndexPartitionFilter =
-            if crate::util::simd::avx2() {
-                filter_subject_indices_partition_to_hits_avx2
-            } else {
-                filter_subject_indices_partition_to_hits_baseline
-            };
+        let avx2 = <crate::util::simd::level::Avx2 as crate::util::simd::level::SimdLevel>::detect()
+            .is_some();
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let subject_index_partition_filter: SubjectIndexPartitionFilter =
-            filter_subject_indices_partition_to_hits_baseline;
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let borrowed_partition_filter: BorrowedPartitionFilter =
-            if crate::util::simd::avx2() {
-                filter_borrowed_partition_to_hits_avx2
-            } else {
-                filter_borrowed_partition_to_hits_baseline
-            };
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let borrowed_partition_filter: BorrowedPartitionFilter =
-            filter_borrowed_partition_to_hits_baseline;
+        let avx2 = false;
+        let (subject_index_partition_filter, borrowed_partition_filter): (
+            SubjectIndexPartitionFilter,
+            BorrowedPartitionFilter,
+        ) = if avx2 {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                use crate::util::simd::level::Avx2;
+                (
+                    filter_subject_indices_partition_to_hits_at::<Avx2>,
+                    filter_borrowed_partition_to_hits_at::<Avx2>,
+                )
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            unreachable!()
+        } else {
+            (
+                filter_subject_indices_partition_to_hits_baseline,
+                filter_borrowed_partition_to_hits_baseline,
+            )
+        };
         let contexts = if config.translated_query_layout.is_some() {
             6
         } else {

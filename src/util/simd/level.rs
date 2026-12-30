@@ -146,6 +146,26 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     /// `fill`.
     fn shift_lanes_down_i32(self, a: Self::I32, fill: Self::I32) -> Self::I32;
 
+    /// The level's native vector of `f32` lanes, as many as `I32_LANES`.
+    /// Every op is one IEEE operation per lane (no fused multiply-add), so
+    /// results do not depend on the level.
+    type F32: Copy;
+
+    fn splat_f32(self, value: f32) -> Self::F32;
+    /// The first `I32_LANES` values of `src` (panics if shorter).
+    fn load_f32(self, src: &[f32]) -> Self::F32;
+    /// Store all lanes to the first `I32_LANES` elements of `dst` (panics if
+    /// shorter).
+    fn store_f32(self, dst: &mut [f32], value: Self::F32);
+    /// Lane-wise `a + b`.
+    fn add_f32(self, a: Self::F32, b: Self::F32) -> Self::F32;
+    /// Lane-wise `a * b` (rounded; never fused with a later add).
+    fn mul_f32(self, a: Self::F32, b: Self::F32) -> Self::F32;
+    /// `acc` plus each group of four lanes in lane order, every group summed
+    /// pairwise: `acc += (v[0] + v[1]) + (v[2] + v[3])`, then the next group
+    /// (AVX2: the low half first). The same rounding at every level.
+    fn add_quad_sums_f32(self, acc: f32, v: Self::F32) -> f32;
+
     /// The level's native vector of `I16_LANES` signed 16-bit lanes.
     type I16: Copy;
     const I16_LANES: usize;
@@ -542,6 +562,42 @@ impl<const N: usize> SimdLevel for Portable<N> {
             k if k + 1 == n => fill[0],
             k => a[k],
         })
+    }
+
+    type F32 = [f32; MAX_I32_LANES];
+
+    #[inline(always)]
+    fn splat_f32(self, value: f32) -> [f32; MAX_I32_LANES] {
+        [value; MAX_I32_LANES]
+    }
+
+    #[inline(always)]
+    fn load_f32(self, src: &[f32]) -> [f32; MAX_I32_LANES] {
+        let mut value = [0.0; MAX_I32_LANES];
+        value[..Self::I32_LANES].copy_from_slice(&src[..Self::I32_LANES]);
+        value
+    }
+
+    #[inline(always)]
+    fn store_f32(self, dst: &mut [f32], value: [f32; MAX_I32_LANES]) {
+        dst[..Self::I32_LANES].copy_from_slice(&value[..Self::I32_LANES]);
+    }
+
+    #[inline(always)]
+    fn add_f32(self, a: [f32; MAX_I32_LANES], b: [f32; MAX_I32_LANES]) -> [f32; MAX_I32_LANES] {
+        std::array::from_fn(|k| a[k] + b[k])
+    }
+
+    #[inline(always)]
+    fn mul_f32(self, a: [f32; MAX_I32_LANES], b: [f32; MAX_I32_LANES]) -> [f32; MAX_I32_LANES] {
+        std::array::from_fn(|k| a[k] * b[k])
+    }
+
+    #[inline(always)]
+    fn add_quad_sums_f32(self, acc: f32, v: [f32; MAX_I32_LANES]) -> f32 {
+        v[..Self::I32_LANES]
+            .chunks_exact(4)
+            .fold(acc, |acc, q| acc + ((q[0] + q[1]) + (q[2] + q[3])))
     }
 
     // `I16` holds `MAX_I16_LANES` values, like `I32`; the lanes past
@@ -971,6 +1027,41 @@ mod neon {
             unsafe { vextq_s32::<1>(a, fill) }
         }
 
+        type F32 = float32x4_t;
+
+        #[inline(always)]
+        fn splat_f32(self, value: f32) -> float32x4_t {
+            unsafe { vdupq_n_f32(value) }
+        }
+
+        #[inline(always)]
+        fn load_f32(self, src: &[f32]) -> float32x4_t {
+            assert!(src.len() >= 4);
+            unsafe { vld1q_f32(src.as_ptr()) }
+        }
+
+        #[inline(always)]
+        fn store_f32(self, dst: &mut [f32], value: float32x4_t) {
+            assert!(dst.len() >= 4);
+            unsafe { vst1q_f32(dst.as_mut_ptr(), value) }
+        }
+
+        #[inline(always)]
+        fn add_f32(self, a: float32x4_t, b: float32x4_t) -> float32x4_t {
+            unsafe { vaddq_f32(a, b) }
+        }
+
+        #[inline(always)]
+        fn mul_f32(self, a: float32x4_t, b: float32x4_t) -> float32x4_t {
+            unsafe { vmulq_f32(a, b) }
+        }
+
+        #[inline(always)]
+        fn add_quad_sums_f32(self, acc: f32, v: float32x4_t) -> f32 {
+            // Two pairwise adds (`faddp`): (v0 + v1) + (v2 + v3).
+            acc + unsafe { vaddvq_f32(v) }
+        }
+
         type I16 = int16x8_t;
         const I16_LANES: usize = 8;
 
@@ -1098,6 +1189,17 @@ mod x86 {
     /// x86 AVX2 (32 byte lanes).
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Avx2(());
+
+    /// `(v[0] + v[1]) + (v[2] + v[3])`.
+    ///
+    /// # Safety
+    /// SSE must be available (inlined into the `Sse41`/`Avx2` ops).
+    #[inline(always)]
+    unsafe fn quad_sum(v: __m128) -> f32 {
+        // [v1, v0, v3, v2]; sums = [v0 + v1, _, v2 + v3, _].
+        let sums = _mm_add_ps(v, _mm_shuffle_ps::<0b10_11_00_01>(v, v));
+        _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(sums, sums)))
+    }
 
     // SAFETY (every `unsafe` block below): a `Sse41` value exists only if
     // SSSE3 and SSE4.1 are available; pointer accesses are bounds-checked.
@@ -1343,6 +1445,40 @@ mod x86 {
         #[inline(always)]
         fn shift_lanes_down_i32(self, a: __m128i, fill: __m128i) -> __m128i {
             unsafe { _mm_alignr_epi8::<4>(fill, a) }
+        }
+
+        type F32 = __m128;
+
+        #[inline(always)]
+        fn splat_f32(self, value: f32) -> __m128 {
+            unsafe { _mm_set1_ps(value) }
+        }
+
+        #[inline(always)]
+        fn load_f32(self, src: &[f32]) -> __m128 {
+            assert!(src.len() >= 4);
+            unsafe { _mm_loadu_ps(src.as_ptr()) }
+        }
+
+        #[inline(always)]
+        fn store_f32(self, dst: &mut [f32], value: __m128) {
+            assert!(dst.len() >= 4);
+            unsafe { _mm_storeu_ps(dst.as_mut_ptr(), value) }
+        }
+
+        #[inline(always)]
+        fn add_f32(self, a: __m128, b: __m128) -> __m128 {
+            unsafe { _mm_add_ps(a, b) }
+        }
+
+        #[inline(always)]
+        fn mul_f32(self, a: __m128, b: __m128) -> __m128 {
+            unsafe { _mm_mul_ps(a, b) }
+        }
+
+        #[inline(always)]
+        fn add_quad_sums_f32(self, acc: f32, v: __m128) -> f32 {
+            acc + unsafe { quad_sum(v) }
         }
 
         type I16 = __m128i;
@@ -1717,6 +1853,43 @@ mod x86 {
         fn shift_lanes_down_i32(self, a: __m256i, fill: __m256i) -> __m256i {
             // Low half: a's high half; high half: fill's low half.
             unsafe { _mm256_alignr_epi8::<4>(_mm256_permute2x128_si256::<0x21>(a, fill), a) }
+        }
+
+        type F32 = __m256;
+
+        #[inline(always)]
+        fn splat_f32(self, value: f32) -> __m256 {
+            unsafe { _mm256_set1_ps(value) }
+        }
+
+        #[inline(always)]
+        fn load_f32(self, src: &[f32]) -> __m256 {
+            assert!(src.len() >= 8);
+            unsafe { _mm256_loadu_ps(src.as_ptr()) }
+        }
+
+        #[inline(always)]
+        fn store_f32(self, dst: &mut [f32], value: __m256) {
+            assert!(dst.len() >= 8);
+            unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), value) }
+        }
+
+        #[inline(always)]
+        fn add_f32(self, a: __m256, b: __m256) -> __m256 {
+            unsafe { _mm256_add_ps(a, b) }
+        }
+
+        #[inline(always)]
+        fn mul_f32(self, a: __m256, b: __m256) -> __m256 {
+            unsafe { _mm256_mul_ps(a, b) }
+        }
+
+        #[inline(always)]
+        fn add_quad_sums_f32(self, acc: f32, v: __m256) -> f32 {
+            unsafe {
+                let low = acc + quad_sum(_mm256_castps256_ps128(v));
+                low + quad_sum(_mm256_extractf128_ps::<1>(v))
+            }
         }
 
         type I16 = __m256i;

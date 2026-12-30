@@ -776,7 +776,7 @@ pub(super) fn view_cli(options: &Options, argc: usize) -> io::Result<NativeViewC
 /// Range checks for options whose out-of-range values the source accepted and
 /// then crashed on or silently mangled (see UPSTREAM_BUGS.md).
 fn validate_option_ranges(options: &Options) -> io::Result<()> {
-    if options.has("anchored-swipe") && !crate::masking::tantan_simd::has_avx2() {
+    if options.has("anchored-swipe") && !crate::util::simd::avx2() {
         // Source builds without AVX2 throw this when the anchored extension
         // runs; the non-AVX2 fallback here silently returned no hits.
         return Err(io::Error::other("Anchored SWIPE requires at least AVX2 support"));
