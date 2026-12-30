@@ -114,7 +114,7 @@ unsafe fn trace_impl(
     let mut trace: Vec<Vec<u8>> = targets
         .iter()
         .map(|t| {
-            vec![0; (t.subject.len() + 1) * super::simd_trace_narrow_portable::trace_rows(t, query.len())]
+            vec![0; (t.subject.len() + 1) * super::simd_trace_narrow::trace_rows(t, query.len())]
         })
         .collect();
     let mut best = [0i32; 8];
@@ -142,7 +142,7 @@ unsafe fn trace_impl(
         if r_lo > r_hi {
             r_lo = r_hi;
         }
-        super::simd_trace_narrow_portable::clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, neg);
+        super::simd_trace_narrow::clear_rows(&mut ch, &mut ce, r_lo, r_hi, zero, neg);
         let mut vertical = neg;
         for r in r_lo..r_hi {
             let mut mask = [0i32; 8];
@@ -154,7 +154,7 @@ unsafe fn trace_impl(
             for lane in 0..targets.len() {
                 let t = targets[lane];
                 let width = (t.d_end - t.d_begin) as usize;
-                let rows = super::simd_trace_narrow_portable::trace_rows(&t, query.len());
+                let rows = super::simd_trace_narrow::trace_rows(&t, query.len());
                 let q = t.d_begin + j0 as i32 + r as i32;
                 if j0 >= t.subject.len() || r >= width || q < 0 || q >= query.len() as i32 {
                     continue;
@@ -226,7 +226,7 @@ unsafe fn trace_impl(
             if best[lane] == 0 {
                 return SwResult::default();
             }
-            let rows = super::simd_trace_narrow_portable::trace_rows(t, query.len());
+            let rows = super::simd_trace_narrow::trace_rows(t, query.len());
             let at = |i: usize, j: usize| {
                 if j == 0 || j > t.subject.len() || i == 0 {
                     return 0;

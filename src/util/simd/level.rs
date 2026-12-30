@@ -94,6 +94,23 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     /// Lane-wise `if a == b { if_equal } else { otherwise }`.
     fn select_eq_i8(self, a: Self::I8, b: Self::I8, if_equal: Self::I8, otherwise: Self::I8) -> Self::I8;
 
+    fn or_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Lane-wise `!a & b`.
+    fn andnot_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Lane-wise `i8::wrapping_add`.
+    fn add_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Lane-wise `a > b` (signed) as all ones or zero.
+    fn gt_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Lane-wise bit select `(mask & a) | (!mask & b)`.
+    fn select_i8(self, mask: Self::I8, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Whether any lane is negative.
+    fn any_negative_i8(self, value: Self::I8) -> bool;
+    /// `acc | (cmp & bits)` lane-wise, for `acc` with every bit of `bits`
+    /// clear (then it equals the bit select of `cmp` and `acc` by `bits`,
+    /// which NEON does in one instruction). Other `acc` are a contract
+    /// violation: levels may differ there.
+    fn set_bits_i8(self, acc: Self::I8, cmp: Self::I8, bits: Self::I8) -> Self::I8;
+
     /// The level's native vector of `I32_LANES` signed 32-bit lanes.
     type I32: Copy;
     const I32_LANES: usize;
@@ -154,6 +171,12 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
         if_equal: Self::I16,
         otherwise: Self::I16,
     ) -> Self::I16;
+    /// `acc | (cmp & bits)` lane-wise, for `acc` with every bit of `bits`
+    /// clear (see [`set_bits_i8`](Self::set_bits_i8)).
+    fn set_bits_i16(self, acc: Self::I16, cmp: Self::I16, bits: Self::I16) -> Self::I16;
+    /// Store every lane narrowed to a byte with signed saturation in the
+    /// first `I16_LANES` bytes of `dst` (panics if shorter).
+    fn store_narrow_i16(self, dst: &mut [i8], value: Self::I16);
 }
 
 /// Largest `I8_LANES` of any level (AVX2); kernels size stack buffers by it.
@@ -365,6 +388,41 @@ impl<const N: usize> SimdLevel for Portable<N> {
         std::array::from_fn(|k| if a[k] == b[k] { if_equal[k] } else { otherwise[k] })
     }
 
+    #[inline(always)]
+    fn or_i8(self, a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| a[k] | b[k])
+    }
+
+    #[inline(always)]
+    fn andnot_i8(self, a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| !a[k] & b[k])
+    }
+
+    #[inline(always)]
+    fn add_i8(self, a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| a[k].wrapping_add(b[k]))
+    }
+
+    #[inline(always)]
+    fn gt_i8(self, a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| -i8::from(a[k] > b[k]))
+    }
+
+    #[inline(always)]
+    fn select_i8(self, mask: [i8; N], a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| (mask[k] & a[k]) | (!mask[k] & b[k]))
+    }
+
+    #[inline(always)]
+    fn any_negative_i8(self, value: [i8; N]) -> bool {
+        value.iter().any(|&x| x < 0)
+    }
+
+    #[inline(always)]
+    fn set_bits_i8(self, acc: [i8; N], cmp: [i8; N], bits: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| acc[k] | (cmp[k] & bits[k]))
+    }
+
     // `I32` holds `MAX_I32_LANES` values (a length of `N / 4` would need
     // generic const expressions); only the first `I32_LANES` are loaded and
     // stored, the others stay inert.
@@ -527,6 +585,23 @@ impl<const N: usize> SimdLevel for Portable<N> {
         otherwise: [i16; MAX_I16_LANES],
     ) -> [i16; MAX_I16_LANES] {
         std::array::from_fn(|k| if a[k] == b[k] { if_equal[k] } else { otherwise[k] })
+    }
+
+    #[inline(always)]
+    fn set_bits_i16(
+        self,
+        acc: [i16; MAX_I16_LANES],
+        cmp: [i16; MAX_I16_LANES],
+        bits: [i16; MAX_I16_LANES],
+    ) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| acc[k] | (cmp[k] & bits[k]))
+    }
+
+    #[inline(always)]
+    fn store_narrow_i16(self, dst: &mut [i8], value: [i16; MAX_I16_LANES]) {
+        for (dst, &lane) in dst[..Self::I16_LANES].iter_mut().zip(&value) {
+            *dst = lane.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8;
+        }
     }
 }
 
@@ -714,6 +789,43 @@ mod neon {
             unsafe { vbslq_s8(vceqq_s8(a, b), if_equal, otherwise) }
         }
 
+        #[inline(always)]
+        fn or_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vorrq_s8(a, b) }
+        }
+
+        #[inline(always)]
+        fn andnot_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vbicq_s8(b, a) }
+        }
+
+        #[inline(always)]
+        fn add_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vaddq_s8(a, b) }
+        }
+
+        #[inline(always)]
+        fn gt_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vreinterpretq_s8_u8(vcgtq_s8(a, b)) }
+        }
+
+        #[inline(always)]
+        fn select_i8(self, mask: int8x16_t, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vbslq_s8(vreinterpretq_u8_s8(mask), a, b) }
+        }
+
+        #[inline(always)]
+        fn any_negative_i8(self, value: int8x16_t) -> bool {
+            unsafe { vminvq_s8(value) < 0 }
+        }
+
+        #[inline(always)]
+        fn set_bits_i8(self, acc: int8x16_t, cmp: int8x16_t, bits: int8x16_t) -> int8x16_t {
+            // The bit select by `bits`; equal to `acc | (cmp & bits)` since
+            // `acc` has those bits clear.
+            unsafe { vbslq_s8(vreinterpretq_u8_s8(bits), cmp, acc) }
+        }
+
         type I32 = int32x4_t;
         const I32_LANES: usize = 4;
 
@@ -848,6 +960,18 @@ mod neon {
         ) -> int16x8_t {
             unsafe { vbslq_s16(vceqq_s16(a, b), if_equal, otherwise) }
         }
+
+        #[inline(always)]
+        fn set_bits_i16(self, acc: int16x8_t, cmp: int16x8_t, bits: int16x8_t) -> int16x8_t {
+            unsafe { vbslq_s16(vreinterpretq_u16_s16(bits), cmp, acc) }
+        }
+
+        #[inline(always)]
+        fn store_narrow_i16(self, dst: &mut [i8], value: int16x8_t) {
+            assert!(dst.len() >= 8);
+            unsafe { vst1_s8(dst.as_mut_ptr(), vqmovn_s16(value)) }
+        }
+
     }
 }
 
@@ -1006,6 +1130,41 @@ mod x86 {
             unsafe { _mm_blendv_epi8(otherwise, if_equal, _mm_cmpeq_epi8(a, b)) }
         }
 
+        #[inline(always)]
+        fn or_i8(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_or_si128(a, b) }
+        }
+
+        #[inline(always)]
+        fn andnot_i8(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_andnot_si128(a, b) }
+        }
+
+        #[inline(always)]
+        fn add_i8(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_add_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn gt_i8(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_cmpgt_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i8(self, mask: __m128i, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b)) }
+        }
+
+        #[inline(always)]
+        fn any_negative_i8(self, value: __m128i) -> bool {
+            unsafe { _mm_movemask_epi8(value) != 0 }
+        }
+
+        #[inline(always)]
+        fn set_bits_i8(self, acc: __m128i, cmp: __m128i, bits: __m128i) -> __m128i {
+            unsafe { _mm_or_si128(acc, _mm_and_si128(cmp, bits)) }
+        }
+
         type I32 = __m128i;
         const I32_LANES: usize = 4;
 
@@ -1138,6 +1297,18 @@ mod x86 {
         ) -> __m128i {
             unsafe { _mm_blendv_epi8(otherwise, if_equal, _mm_cmpeq_epi16(a, b)) }
         }
+
+        #[inline(always)]
+        fn set_bits_i16(self, acc: __m128i, cmp: __m128i, bits: __m128i) -> __m128i {
+            unsafe { _mm_or_si128(acc, _mm_and_si128(cmp, bits)) }
+        }
+
+        #[inline(always)]
+        fn store_narrow_i16(self, dst: &mut [i8], value: __m128i) {
+            assert!(dst.len() >= 8);
+            unsafe { _mm_storel_epi64(dst.as_mut_ptr().cast(), _mm_packs_epi16(value, value)) }
+        }
+
     }
 
     // SAFETY (every `unsafe` block below): an `Avx2` value exists only if
@@ -1294,6 +1465,41 @@ mod x86 {
             unsafe { _mm256_blendv_epi8(otherwise, if_equal, _mm256_cmpeq_epi8(a, b)) }
         }
 
+        #[inline(always)]
+        fn or_i8(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_or_si256(a, b) }
+        }
+
+        #[inline(always)]
+        fn andnot_i8(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_andnot_si256(a, b) }
+        }
+
+        #[inline(always)]
+        fn add_i8(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_add_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn gt_i8(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_cmpgt_epi8(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_i8(self, mask: __m256i, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_or_si256(_mm256_and_si256(mask, a), _mm256_andnot_si256(mask, b)) }
+        }
+
+        #[inline(always)]
+        fn any_negative_i8(self, value: __m256i) -> bool {
+            unsafe { _mm256_movemask_epi8(value) != 0 }
+        }
+
+        #[inline(always)]
+        fn set_bits_i8(self, acc: __m256i, cmp: __m256i, bits: __m256i) -> __m256i {
+            unsafe { _mm256_or_si256(acc, _mm256_and_si256(cmp, bits)) }
+        }
+
         type I32 = __m256i;
         const I32_LANES: usize = 8;
 
@@ -1431,6 +1637,24 @@ mod x86 {
         ) -> __m256i {
             unsafe { _mm256_blendv_epi8(otherwise, if_equal, _mm256_cmpeq_epi16(a, b)) }
         }
+
+        #[inline(always)]
+        fn set_bits_i16(self, acc: __m256i, cmp: __m256i, bits: __m256i) -> __m256i {
+            unsafe { _mm256_or_si256(acc, _mm256_and_si256(cmp, bits)) }
+        }
+
+        #[inline(always)]
+        fn store_narrow_i16(self, dst: &mut [i8], value: __m256i) {
+            assert!(dst.len() >= 16);
+            // `packs` works within 128-bit halves: qwords 0 and 2 hold lanes
+            // 0-7 and 8-15.
+            unsafe {
+                let packed = _mm256_packs_epi16(value, value);
+                let ordered = _mm256_permute4x64_epi64::<0b1000>(packed);
+                _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm256_castsi256_si128(ordered));
+            }
+        }
+
     }
 }
 
@@ -1468,6 +1692,15 @@ mod tests {
                 // `b` where `a >= b`, else `a`.
                 level.select_eq_i8(a, level.max_i8(a, b), b, a),
                 level.profile_lookup32_i8(self.table, a),
+                level.or_i8(a, b),
+                level.andnot_i8(a, b),
+                level.add_i8(a, b),
+                level.gt_i8(a, b),
+                level.gt_i8(b, a),
+                // A mask that is not all ones or zero.
+                level.select_i8(level.sub_i8(a, b), a, b),
+                // `acc` with the bits of `a` cleared, so the contract holds.
+                level.set_bits_i8(level.andnot_i8(a, b), level.max_i8(a, b), a),
             ];
             let vectors = results
                 .iter()
@@ -1484,6 +1717,9 @@ mod tests {
                 level.negative_lanes_i8(a),
                 level.negative_lanes_i8(b),
                 level.negative_lanes_i8(equal),
+                u32::from(level.any_negative_i8(a)),
+                u32::from(level.any_negative_i8(level.max_i8(a, level.splat_i8(0)))),
+                u32::from(level.any_negative_i8(level.gt_i8(a, b))),
             ];
             (vectors, scalars)
         }
@@ -1580,7 +1816,7 @@ mod tests {
     }
 
     impl SimdKernel for Ops16<'_> {
-        type Output = (Vec<Vec<i16>>, [bool; 3], [u32; 3]);
+        type Output = (Vec<Vec<i16>>, [bool; 3], [u32; 3], Vec<i8>);
 
         #[inline(always)]
         fn run<L: SimdLevel>(self, level: L) -> Self::Output {
@@ -1599,6 +1835,7 @@ mod tests {
                 level.eq_i16(a, mask),
                 level.select_eq_i16(a, mask, b, a),
                 level.select_eq_i16(a, b, mask, b),
+                level.set_bits_i16(level.and_i16(b, level.splat_i16(!0x5a5a)), mask, level.splat_i16(0x5a5a)),
             ];
             let words = results
                 .iter()
@@ -1610,7 +1847,12 @@ mod tests {
                 .collect();
             let any = [a, b, mask].map(|value| level.any_negative_i16(value));
             let bits = [a, b, mask].map(|value| level.negative_lanes_i16(value));
-            (words, any, bits)
+            // Saturating narrowing of `a` (saturation edges) and of `b`
+            // shifted into the byte range.
+            let mut narrow = vec![0; 2 * L::I16_LANES];
+            level.store_narrow_i16(&mut narrow, a);
+            level.store_narrow_i16(&mut narrow[L::I16_LANES..], level.and_i16(b, level.splat_i16(0x7f)));
+            (words, any, bits, narrow)
         }
     }
 
@@ -1733,10 +1975,33 @@ mod tests {
             assert_eq!(out[7][k], a[k].saturating_sub(b[k]));
             assert_eq!(out[8][k], a[k].min(b[k]));
             assert_eq!(out[9][k], out[4][k]);
+            assert_eq!(out[10][k], a[k] | b[k]);
+            assert_eq!(out[11][k], !a[k] & b[k]);
+            assert_eq!(out[12][k], a[k].wrapping_add(b[k]));
+            assert_eq!(out[13][k], if a[k] > b[k] { -1 } else { 0 });
+            assert_eq!(out[14][k], if b[k] > a[k] { -1 } else { 0 });
+            let m = a[k].wrapping_sub(b[k]);
+            assert_eq!(out[15][k], (m & a[k]) | (!m & b[k]));
+            assert_eq!(out[16][k], (!a[k] & b[k]) | (a[k].max(b[k]) & a[k]));
         }
         let sum = |v: &[i8]| v.iter().map(|&x| u32::from(x as u8)).sum::<u32>();
         let signs = |v: &[i8]| (0..16).fold(0u32, |bits, k| bits | (u32::from(v[k] < 0) << k));
-        assert_eq!(scalars, [sum(&a), sum(&b), sum(&out[5]), signs(&a), signs(&b), signs(&out[5])]);
+        let any = |v: &[i8]| u32::from(v.iter().any(|&x| x < 0));
+        assert_eq!(
+            scalars,
+            [
+                sum(&a),
+                sum(&b),
+                sum(&out[5]),
+                signs(&a),
+                signs(&b),
+                signs(&out[5]),
+                any(&a),
+                0,
+                any(&out[13]),
+            ]
+        );
+        assert_eq!(scalars[6], 1);
         assert!(out[5].contains(&0) && out[5].contains(&-1));
         check_transpose(Portable::<16>);
         check_transpose(Portable::<32>);
@@ -1768,12 +2033,12 @@ mod tests {
             for seed in 0..2 {
                 let (a, b, mask) = inputs16(lanes, seed);
                 let ops = Ops16 { a: &a, b: &b, mask: &mask };
-                let (words, any, bits) = if width == 16 {
+                let (words, any, bits, narrow) = if width == 16 {
                     Portable::<16>.vectorize(ops)
                 } else {
                     Portable::<32>.vectorize(ops)
                 };
-                assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [lanes; 11]);
+                assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [lanes; 12]);
                 for k in 0..lanes {
                     assert_eq!(words[0][k], -12_345);
                     assert_eq!(words[1][k], a[k].saturating_add(b[k]));
@@ -1786,7 +2051,11 @@ mod tests {
                     assert_eq!(words[8][k], if a[k] == mask[k] { -1 } else { 0 });
                     assert_eq!(words[9][k], if a[k] == mask[k] { b[k] } else { a[k] });
                     assert_eq!(words[10][k], if a[k] == b[k] { mask[k] } else { b[k] });
+                    assert_eq!(words[11][k], (b[k] & !0x5a5a) | (mask[k] & 0x5a5a));
+                    assert_eq!(narrow[k], a[k].clamp(-128, 127) as i8);
+                    assert_eq!(narrow[lanes + k], (b[k] & 0x7f) as i8);
                 }
+                assert_eq!((narrow[0], narrow[1]), (127, -128));
                 assert_eq!(words[1][0], i16::MAX);
                 assert_eq!(words[2][1], i16::MIN);
                 let expected = [&a, &b, &mask].map(|v| v.iter().any(|&x| x < 0));

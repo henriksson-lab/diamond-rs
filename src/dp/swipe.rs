@@ -44,19 +44,11 @@ pub(crate) mod simd_score8;
 #[path = "swipe/simd_endpoint.rs"]
 pub(crate) mod simd_endpoint;
 
-#[path = "swipe/simd_adjusted_narrow.rs"]
-mod simd_adjusted_narrow;
-
 #[path = "swipe/simd_trace.rs"]
 pub(crate) mod simd_trace;
 
 #[path = "swipe/simd_trace_narrow.rs"]
 mod simd_trace_narrow;
-#[cfg(target_arch = "x86_64")]
-mod simd_trace_upstream;
-
-#[path = "swipe/simd_trace_narrow_portable.rs"]
-mod simd_trace_narrow_portable;
 
 #[path = "swipe/simd_trace_portable.rs"]
 pub(crate) mod simd_trace_portable;
@@ -1768,7 +1760,7 @@ fn dispatch_swipe_with_scratch(
             let lane_targets = &lane_targets[..lane_count];
             let score_targets = &score_targets[..lane_count];
             let (scores, overflow_mask) = match score_bin {
-                0 => simd_adjusted_narrow::score_batch_avx2_i8(
+                0 => simd_trace_narrow::score_batch_i8(
                     p.query,
                     score_targets,
                     p.score_matrix,
@@ -1776,18 +1768,8 @@ fn dispatch_swipe_with_scratch(
                     p.flags.any(Flags::SEMI_GLOBAL),
                 )
                 .map(|x| (Some(x.scores), x.overflow_mask))
-                .or_else(|| {
-                    simd_trace_narrow_portable::score_batch_i8(
-                        p.query,
-                        score_targets,
-                        p.score_matrix,
-                        bias,
-                        p.flags.any(Flags::SEMI_GLOBAL),
-                    )
-                    .map(|x| (Some(x.scores), x.overflow_mask))
-                })
                 .unwrap_or((None, 0)),
-                1 => simd_adjusted_narrow::score_batch_avx2_i16(
+                1 => simd_trace_narrow::score_batch_i16(
                     p.query,
                     score_targets,
                     p.score_matrix,
@@ -1795,16 +1777,6 @@ fn dispatch_swipe_with_scratch(
                     p.flags.any(Flags::SEMI_GLOBAL),
                 )
                 .map(|x| (Some(x.scores), x.overflow_mask))
-                .or_else(|| {
-                    simd_trace_narrow_portable::score_batch_i16(
-                        p.query,
-                        score_targets,
-                        p.score_matrix,
-                        bias,
-                        p.flags.any(Flags::SEMI_GLOBAL),
-                    )
-                    .map(|x| (Some(x.scores), x.overflow_mask))
-                })
                 .unwrap_or((None, 0)),
                 _ => (
                     simd_trace::score_adjusted_batch_avx2(
@@ -2379,12 +2351,8 @@ fn dispatch_swipe_with_scratch(
 
     if p.v != HspValues::NONE {
         let score_bin = p.swipe_bin.max(0) as usize % SCORE_BINS;
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let avx2 = crate::util::simd::avx2();
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let avx2 = false;
-        let lane_width = if !avx2 && simd_trace_narrow_portable::available() {
-            simd_trace_narrow_portable::lane_width(score_bin)
+        let lane_width = if simd_trace_narrow::available() {
+            simd_trace_narrow::lane_width(score_bin)
         } else {
             match score_bin {
                 0 => 32,
@@ -2451,8 +2419,7 @@ fn dispatch_swipe_with_scratch(
             // narrow-tier promotions; see `scalar_trace_lane`.
             // Without any narrow trace kernel (no SIMD level), the scalar
             // model of the portable kernel's rules covers every batch it can.
-            let no_trace_kernel =
-                !crate::util::simd::avx2() && !simd_trace_narrow_portable::available();
+            let no_trace_kernel = !simd_trace_narrow::available();
             if lane_count == 1 || score_bin == 2 || no_trace_kernel {
                 let semi_global = p.flags.any(Flags::SEMI_GLOBAL);
                 let plans: Option<Vec<ScalarLane>> = trace_targets
@@ -2466,7 +2433,7 @@ fn dispatch_swipe_with_scratch(
                         lane_targets.iter().zip(trace_targets).zip(plans)
                     {
                         let semi_global_i32 = if semi_global && score_bin == 2 {
-                            simd_trace_narrow_portable::trace_semi_global_i32(
+                            simd_trace_narrow::trace_semi_global_i32(
                                 p.query,
                                 trace_target,
                                 p.score_matrix,
@@ -2518,41 +2485,41 @@ fn dispatch_swipe_with_scratch(
                     continue;
                 }
             }
-            let mut narrow_saturation: Option<[u32; 16]> = None;
-            let Some(batch) = simd_trace::trace_batch_tier_avx2(
-                p.query,
-                trace_targets,
-                p.score_matrix,
-                bias,
-                score_bin,
-                p.flags.any(Flags::SEMI_GLOBAL),
-            )
-            .or_else(|| {
-                let narrow = match score_bin {
-                    0 => simd_trace_narrow_portable::trace_batch_i8(
-                        p.query,
-                        trace_targets,
-                        p.score_matrix,
-                        bias,
-                        p.flags.any(Flags::SEMI_GLOBAL),
-                    ),
-                    1 => simd_trace_narrow_portable::trace_batch_i16(
-                        p.query,
-                        trace_targets,
-                        p.score_matrix,
-                        bias,
-                        p.flags.any(Flags::SEMI_GLOBAL),
-                    ),
-                    _ => None,
-                };
-                narrow.map(|batch| {
-                    narrow_saturation = Some(batch.saturation_columns);
+            let mut narrow_saturation: Option<[u32; 32]> = None;
+            let narrow = match score_bin {
+                0 => simd_trace_narrow::trace_batch_i8(
+                    p.query,
+                    trace_targets,
+                    p.score_matrix,
+                    bias,
+                    p.flags.any(Flags::SEMI_GLOBAL),
+                ),
+                1 => simd_trace_narrow::trace_batch_i16(
+                    p.query,
+                    trace_targets,
+                    p.score_matrix,
+                    bias,
+                    p.flags.any(Flags::SEMI_GLOBAL),
+                ),
+                _ => None,
+            };
+            let Some(batch) = narrow
+                .map(|batch| {
+                    narrow_saturation = batch.saturation_columns;
                     simd_trace::TraceBatch {
                         results: batch.results,
                         overflow_mask: batch.overflow_mask,
                     }
                 })
-            })
+                .or_else(|| {
+                    (score_bin == 2)
+                        .then(|| simd_trace::trace_batch_avx2(p.query, trace_targets, p.score_matrix, bias))
+                        .flatten()
+                        .map(|results| simd_trace::TraceBatch {
+                            results,
+                            overflow_mask: 0,
+                        })
+                })
             .or_else(|| {
                 simd_trace_portable::trace_batch_portable(
                     p.query,
@@ -2603,9 +2570,9 @@ fn dispatch_swipe_with_scratch(
                 .enumerate()
             {
                 if batch.overflow_mask & (1 << lane) != 0 {
-                    // The portable narrow kernels report where a local lane
-                    // saturated: the full-matrix output order needs nothing
-                    // else (see `record_saturation_column`).
+                    // The narrow kernels under the 128-bit rules report where
+                    // a local lane saturated: the full-matrix output order
+                    // needs nothing else (see `record_saturation_column`).
                     // These kernels add no query bias to adjusted lanes; the
                     // scalar model does, so such lanes keep the model.
                     if let Some(columns) = narrow_saturation
@@ -3184,7 +3151,7 @@ fn semi_global_traceback_bins(targets: &Targets, p: &Params<'_>) -> Option<Targe
 /// Traceback bin of a semi-global target whose score bin is `score_bin`.
 /// Targets whose DP exceeds `max_swipe_dp` (round 11, R11-RV-1) take the
 /// 32-bit bin, where each target is traced alone by the semi-global 32-bit
-/// recurrence (`simd_trace_narrow_portable::trace_semi_global_i32`): one trace
+/// recurrence (`simd_trace_narrow::trace_semi_global_i32`): one trace
 /// byte per cell of that target, as the 32-bit traceback that upstream's
 /// `bin()` already selects for them when a transcript is requested, and a
 /// checkpointed trace above `SEMI_GLOBAL_I32_TRACE_CELLS` (round 12). In a
@@ -3585,7 +3552,7 @@ fn banded_stat_swipe(
 
 /// One local banded target of score bin `score_bin` through the statistics
 /// kernel; `None` where the traceback tier it replaces promotes the target
-/// to the next score width (`simd_trace_narrow_portable::trace_i8_core` /
+/// to the next score width (`simd_trace_narrow::trace_i8_core` /
 /// `trace_i16_core`; the 32-bit tier never does):
 /// - gap penalties outside the lane range (`0..=63` / `0..=16000`);
 /// - byte tier: a substitution score plus query bias outside the signed-byte
@@ -3780,31 +3747,13 @@ fn scalar_lane_plan(
     Some(ScalarLane::Run(ScalarTable::Byte))
 }
 
-/// Whether the narrow SWIPE traceback tiers follow the portable SSE4.1/NEON
-/// kernel's rules (`simd_trace_narrow_portable`): that kernel runs on this
-/// host, i.e. the AVX2 kernel (`simd_trace_narrow`, x86_64 only) is not taken
-/// first, or no narrow kernel runs at all (no SIMD level, e.g.
-/// `DIAMOND_SIMD=generic`), where the scalar model of those rules
-/// (`scalar_lane_plan`) stands in for it.
+/// Whether the narrow SWIPE traceback tiers follow the 128-bit kernel's
+/// rules (`simd_trace_narrow::Rules::Lane128`): every host but AVX2 ones,
+/// which keep the upstream AVX2 port's rules. Without a SIMD level (e.g.
+/// `DIAMOND_SIMD=generic`) the scalar model of those rules
+/// (`scalar_lane_plan`) stands in for the kernel.
 fn portable_narrow_kernel_selected() -> bool {
-    let no_kernel = !simd_trace_narrow_portable::available();
-    #[cfg(target_arch = "x86_64")]
-    {
-        !crate::util::simd::avx2()
-            && ((crate::util::simd::sse41() && crate::util::simd::ssse3()) || no_kernel)
-    }
-    #[cfg(target_arch = "x86")]
-    {
-        (crate::util::simd::sse41() && crate::util::simd::ssse3()) || no_kernel
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        crate::util::simd::neon() || no_kernel
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        no_kernel
-    }
+    !crate::util::simd::avx2()
 }
 
 /// Whether no SWIPE kernel can run on this host (no SIMD level, e.g.
@@ -3860,7 +3809,7 @@ fn fallback_sw_range(
             matrix_scale,
         };
         if let Some(sw) =
-            simd_trace_narrow_portable::trace_semi_global_i32(query, &target, p.score_matrix, query_cbs)
+            simd_trace_narrow::trace_semi_global_i32(query, &target, p.score_matrix, query_cbs)
         {
             return sw;
         }
@@ -3900,7 +3849,7 @@ fn fallback_sw_score(
             matrix_scale,
         };
         if let Some(sw) =
-            simd_trace_narrow_portable::trace_semi_global_i32(query, &target, p.score_matrix, query_cbs)
+            simd_trace_narrow::trace_semi_global_i32(query, &target, p.score_matrix, query_cbs)
         {
             return sw.score;
         }
@@ -4741,16 +4690,12 @@ mod tests {
                 matrix_scale: 1,
             };
             let Some(wide) =
-                simd_trace_narrow_portable::trace_semi_global_i32(&query, &target, &matrix, &cbs)
+                simd_trace_narrow::trace_semi_global_i32(&query, &target, &matrix, &cbs)
             else {
                 continue;
             };
-            let narrow = [
-                simd_trace_narrow_portable::trace_batch_i16(&query, &[target], &matrix, &cbs, true)
-                    .map(|b| (b.results[0].clone(), b.overflow_mask)),
-                simd_trace::trace_batch_tier_avx2(&query, &[target], &matrix, &cbs, 1, true)
-                    .map(|b| (b.results[0].clone(), b.overflow_mask)),
-            ];
+            let narrow = [simd_trace_narrow::trace_batch_i16(&query, &[target], &matrix, &cbs, true)
+                .map(|b| (b.results[0].clone(), b.overflow_mask))];
             for (result, overflow) in narrow.into_iter().flatten() {
                 if overflow == 0 {
                     assert_eq!(summary(&wide), summary(&result), "iteration {iteration}");
@@ -4762,7 +4707,7 @@ mod tests {
             }
         }
         // Without narrow kernels (no SIMD level) there is nothing to compare.
-        if crate::util::simd::avx2() || simd_trace_narrow_portable::available() {
+        if crate::util::simd::avx2() || simd_trace_narrow::available() {
             assert!(compared > 300, "compared {compared}");
         }
         assert!(boundary > 0);
@@ -4779,13 +4724,13 @@ mod tests {
             matrix_scale: 1,
         };
         let narrow =
-            simd_trace_narrow_portable::trace_batch_i16(&query, &[target], &matrix, &[], true);
+            simd_trace_narrow::trace_batch_i16(&query, &[target], &matrix, &[], true);
         if let Some(batch) = narrow {
             assert_eq!(batch.overflow_mask, 1);
         }
         let want: i32 = query.iter().map(|&l| matrix.score(l, l)).sum();
         let wide =
-            simd_trace_narrow_portable::trace_semi_global_i32(&query, &target, &matrix, &[]).unwrap();
+            simd_trace_narrow::trace_semi_global_i32(&query, &target, &matrix, &[]).unwrap();
         assert_eq!((wide.score, wide.query_begin, wide.query_end), (want, 0, 4000));
         assert_eq!(wide.length, 4000);
     }
@@ -4815,11 +4760,11 @@ mod tests {
                 matrix: None,
                 matrix_scale: 1,
             };
-            let full = simd_trace_narrow_portable::trace_semi_global_i32_budget(
+            let full = simd_trace_narrow::trace_semi_global_i32_budget(
                 &query, &target, &matrix, &[], usize::MAX,
             )
             .unwrap();
-            let checkpointed = simd_trace_narrow_portable::trace_semi_global_i32_checkpointed(
+            let checkpointed = simd_trace_narrow::trace_semi_global_i32_checkpointed(
                 &query, &target, &matrix, &[],
             )
             .unwrap();
@@ -4911,14 +4856,14 @@ mod tests {
                 matrix: None,
                 matrix_scale: 1,
             };
-            let full = simd_trace_narrow_portable::trace_semi_global_i32_budget(
+            let full = simd_trace_narrow::trace_semi_global_i32_budget(
                 &query,
                 &target,
                 &matrix,
                 &cbs,
                 usize::MAX,
             );
-            let checkpointed = simd_trace_narrow_portable::trace_semi_global_i32_checkpointed(
+            let checkpointed = simd_trace_narrow::trace_semi_global_i32_checkpointed(
                 &query, &target, &matrix, &cbs,
             );
             assert_eq!(summary(&full), summary(&checkpointed), "iteration {iteration}");
@@ -4934,7 +4879,7 @@ mod tests {
         }
         assert!(compared == 400 && boundary > 10 && multi_block > 10, "{boundary} {multi_block}");
         // The default budget keeps the full trace below it.
-        assert!(simd_trace_narrow_portable::SEMI_GLOBAL_I32_TRACE_CELLS >= 1 << 20);
+        assert!(simd_trace_narrow::SEMI_GLOBAL_I32_TRACE_CELLS >= 1 << 20);
     }
 
     type Run = Option<Vec<(i32, bool)>>;
@@ -4979,24 +4924,13 @@ mod tests {
                     .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
             ));
             out.push((
-                "adjusted16-avx2",
-                simd_adjusted_narrow::score_batch_avx2_i16(query, targets, matrix, cbs, semi_global)
+                "adjusted16",
+                simd_trace_narrow::score_batch_i16(query, targets, matrix, cbs, semi_global)
                     .map(|b| from32(&b.scores, b.overflow_mask)),
             ));
             out.push((
-                "adjusted16-portable",
-                simd_trace_narrow_portable::score_batch_i16(query, targets, matrix, cbs, semi_global)
-                    .map(|b| from32(&b.scores, b.overflow_mask)),
-            ));
-            out.push((
-                "trace16-avx2",
-                simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 1, semi_global).map(|b| {
-                    (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
-                }),
-            ));
-            out.push((
-                "trace16-portable",
-                simd_trace_narrow_portable::trace_batch_i16(query, targets, matrix, cbs, semi_global).map(|b| {
+                "trace16",
+                simd_trace_narrow::trace_batch_i16(query, targets, matrix, cbs, semi_global).map(|b| {
                     (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
                 }),
             ));
@@ -5017,24 +4951,13 @@ mod tests {
                     .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
             ));
             out.push((
-                "adjusted8-avx2",
-                simd_adjusted_narrow::score_batch_avx2_i8(query, targets, matrix, cbs, semi_global)
+                "adjusted8",
+                simd_trace_narrow::score_batch_i8(query, targets, matrix, cbs, semi_global)
                     .map(|b| from32(&b.scores, b.overflow_mask)),
             ));
             out.push((
-                "adjusted8-portable",
-                simd_trace_narrow_portable::score_batch_i8(query, targets, matrix, cbs, semi_global)
-                    .map(|b| from32(&b.scores, b.overflow_mask)),
-            ));
-            out.push((
-                "trace8-avx2",
-                simd_trace::trace_batch_tier_avx2(query, targets, matrix, cbs, 0, semi_global).map(|b| {
-                    (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
-                }),
-            ));
-            out.push((
-                "trace8-portable",
-                simd_trace_narrow_portable::trace_batch_i8(query, targets, matrix, cbs, semi_global).map(|b| {
+                "trace8",
+                simd_trace_narrow::trace_batch_i8(query, targets, matrix, cbs, semi_global).map(|b| {
                     (0..n).map(|l| (b.results[l].score, b.overflow_mask & (1 << l) != 0)).collect()
                 }),
             ));
@@ -5050,7 +4973,7 @@ mod tests {
     #[test]
     fn semi_global_kernels_score_targets_as_if_alone_and_agree() {
         // Kernel test: nothing to compare without the SIMD kernels.
-        if !crate::util::simd::avx2() && !simd_trace_narrow_portable::available() {
+        if !crate::util::simd::avx2() && !simd_trace_narrow::available() {
             return;
         }
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
@@ -5165,9 +5088,9 @@ mod tests {
             }
             // The reported traceback score is the score of the transcript.
             let traced = if wide {
-                simd_trace_narrow_portable::trace_batch_i16(&query, &targets, &matrix, &cbs, true)
+                simd_trace_narrow::trace_batch_i16(&query, &targets, &matrix, &cbs, true)
             } else {
-                simd_trace_narrow_portable::trace_batch_i8(&query, &targets, &matrix, &cbs, true)
+                simd_trace_narrow::trace_batch_i8(&query, &targets, &matrix, &cbs, true)
             };
             for (lane, result) in traced.iter().flat_map(|b| {
                 let mask = b.overflow_mask;
@@ -5218,7 +5141,7 @@ mod tests {
     #[test]
     fn local_kernels_score_targets_as_if_alone() {
         // Kernel test: nothing to compare without the SIMD kernels.
-        if !crate::util::simd::avx2() && !simd_trace_narrow_portable::available() {
+        if !crate::util::simd::avx2() && !simd_trace_narrow::available() {
             return;
         }
         let matrix = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();
@@ -5304,7 +5227,7 @@ mod tests {
             }
         }
         assert!(narrower > 1000 && widened_higher > 100, "{narrower} {widened_higher}");
-        for name in ["score8", "score16", "trace8-portable", "trace16-portable"] {
+        for name in ["score8", "score16", "trace8", "trace16"] {
             assert!(checked.get(name).copied().unwrap_or(0) > 300, "{name}: {checked:?}");
         }
     }
@@ -5471,7 +5394,7 @@ mod tests {
     #[test]
     fn banded_stat_target_matches_narrow_traceback_tiers() {
         // Kernel test: nothing to compare without the narrow kernels.
-        if !simd_trace_narrow_portable::available() {
+        if !simd_trace_narrow::available() {
             return;
         }
         if !portable_narrow_kernel_selected() {
@@ -5546,9 +5469,9 @@ mod tests {
                 })
                 .collect();
             let batch = if score_bin == 0 {
-                simd_trace_narrow_portable::trace_batch_i8(&query, &targets, &matrix, &cbs, false)
+                simd_trace_narrow::trace_batch_i8(&query, &targets, &matrix, &cbs, false)
             } else {
-                simd_trace_narrow_portable::trace_batch_i16(&query, &targets, &matrix, &cbs, false)
+                simd_trace_narrow::trace_batch_i16(&query, &targets, &matrix, &cbs, false)
             }
             .unwrap();
             for (lane, target) in targets.iter().enumerate() {
@@ -5678,7 +5601,7 @@ mod tests {
     #[test]
     fn scalar_single_target_matches_narrow_tiers() {
         // Kernel test: nothing to compare without the narrow kernels.
-        if !simd_trace_narrow_portable::available() {
+        if !simd_trace_narrow::available() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -5734,9 +5657,9 @@ mod tests {
             };
             for bin in 0..2 {
                 let simd = if bin == 0 {
-                    simd_trace_narrow_portable::trace_batch_i8(&query, &[target], &matrix, &cbs, false)
+                    simd_trace_narrow::trace_batch_i8(&query, &[target], &matrix, &cbs, false)
                 } else {
-                    simd_trace_narrow_portable::trace_batch_i16(&query, &[target], &matrix, &cbs, false)
+                    simd_trace_narrow::trace_batch_i16(&query, &[target], &matrix, &cbs, false)
                 }
                 .unwrap();
                 let scalar = match scalar_lane_plan(&query, &target, &matrix, &cbs, bin, false) {
@@ -6190,7 +6113,7 @@ mod tests {
     /// model's.
     #[test]
     fn narrow_trace_saturation_column_matches_model() {
-        if !simd_trace_narrow_portable::available() || !portable_narrow_kernel_selected() {
+        if !simd_trace_narrow::available() || !portable_narrow_kernel_selected() {
             return;
         }
         let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();

@@ -27,50 +27,6 @@ pub struct TraceBatch {
     pub overflow_mask: u32,
 }
 
-/// Dispatch the traceback score width selected by SWIPE's score bin.
-///
-/// Byte and word lanes use the upstream signed-min score bias, and report
-/// saturated lanes for promotion into the next bin. Target-adjusted and
-/// ordinary lanes may share a batch; adjusted lanes use their private profile
-/// and scaled gap vectors while ordinary lanes retain query CBS.
-pub fn trace_batch_tier_avx2(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    score_matrix: &ScoreMatrix,
-    query_cbs: &[i8],
-    score_bin: usize,
-    semi_global: bool,
-) -> Option<TraceBatch> {
-    match score_bin {
-        0 => super::simd_trace_narrow::trace_batch_i8(
-            query,
-            targets,
-            score_matrix,
-            query_cbs,
-            semi_global,
-        )
-        .map(|batch| TraceBatch {
-            results: batch.results,
-            overflow_mask: batch.overflow_mask,
-        }),
-        1 => super::simd_trace_narrow::trace_batch_i16(
-            query,
-            targets,
-            score_matrix,
-            query_cbs,
-            semi_global,
-        )
-        .map(|batch| TraceBatch {
-            results: batch.results,
-            overflow_mask: batch.overflow_mask,
-        }),
-        _ => trace_batch_avx2(query, targets, score_matrix, query_cbs).map(|results| TraceBatch {
-            results,
-            overflow_mask: 0,
-        }),
-    }
-}
-
 #[cfg(target_arch = "x86")]
 use std::arch::x86 as arch;
 #[cfg(target_arch = "x86_64")]
@@ -436,6 +392,27 @@ mod tests {
     use crate::dp::swipe::{banded_sw_cbs_range, TracebackScratch};
     use crate::stats::cbs::TargetMatrix;
     use std::sync::Arc;
+
+    /// The traceback tier of SWIPE score bin `score_bin`: the narrow kernels
+    /// for bins 0 and 1, the 32-bit batch for bin 2.
+    fn trace_batch_tier_avx2(
+        query: &[Letter],
+        targets: &[TraceTarget<'_>],
+        score_matrix: &ScoreMatrix,
+        query_cbs: &[i8],
+        score_bin: usize,
+        semi_global: bool,
+    ) -> Option<TraceBatch> {
+        let narrow = match score_bin {
+            0 => super::super::simd_trace_narrow::trace_batch_i8(query, targets, score_matrix, query_cbs, semi_global),
+            1 => super::super::simd_trace_narrow::trace_batch_i16(query, targets, score_matrix, query_cbs, semi_global),
+            _ => {
+                return trace_batch_avx2(query, targets, score_matrix, query_cbs)
+                    .map(|results| TraceBatch { results, overflow_mask: 0 })
+            }
+        };
+        narrow.map(|batch| TraceBatch { results: batch.results, overflow_mask: batch.overflow_mask })
+    }
 
     fn coalesced_operations(operations: &[(EditOperation, i32)]) -> Vec<(EditOperation, i32)> {
         let mut out = Vec::new();
@@ -937,11 +914,11 @@ mod tests {
                     .collect();
                 for score_bin in [0usize, 1] {
                     let scores = if score_bin == 0 {
-                        super::super::simd_adjusted_narrow::score_batch_avx2_i8(
+                        super::super::simd_trace_narrow::score_batch_i8(
                             &query, &targets, &matrix, &cbs, false,
                         )
                     } else {
-                        super::super::simd_adjusted_narrow::score_batch_avx2_i16(
+                        super::super::simd_trace_narrow::score_batch_i16(
                             &query, &targets, &matrix, &cbs, false,
                         )
                     }
@@ -1004,7 +981,7 @@ mod tests {
                     let portable_len = if score_bin == 0 { 16 } else { 8 };
                     let portable_targets = &targets[..portable_len];
                     let portable_scores = if score_bin == 0 {
-                        super::super::simd_trace_narrow_portable::score_batch_i8(
+                        super::super::simd_trace_narrow::score_batch_i8(
                             &query,
                             portable_targets,
                             &matrix,
@@ -1012,7 +989,7 @@ mod tests {
                             false,
                         )
                     } else {
-                        super::super::simd_trace_narrow_portable::score_batch_i16(
+                        super::super::simd_trace_narrow::score_batch_i16(
                             &query,
                             portable_targets,
                             &matrix,
@@ -1022,7 +999,7 @@ mod tests {
                     }
                     .unwrap();
                     let portable_trace = if score_bin == 0 {
-                        super::super::simd_trace_narrow_portable::trace_batch_i8(
+                        super::super::simd_trace_narrow::trace_batch_i8(
                             &query,
                             portable_targets,
                             &matrix,
@@ -1030,7 +1007,7 @@ mod tests {
                             false,
                         )
                     } else {
-                        super::super::simd_trace_narrow_portable::trace_batch_i16(
+                        super::super::simd_trace_narrow::trace_batch_i16(
                             &query,
                             portable_targets,
                             &matrix,
@@ -1102,7 +1079,7 @@ mod tests {
             matrix: Some(&adjusted),
             matrix_scale: 3,
         };
-        let byte_score = super::super::simd_adjusted_narrow::score_batch_avx2_i8(
+        let byte_score = super::super::simd_trace_narrow::score_batch_i8(
             &query,
             &[target],
             &matrix,
@@ -1121,7 +1098,7 @@ mod tests {
             matrix: Some(&adjusted),
             matrix_scale: 3,
         };
-        let word_score = super::super::simd_adjusted_narrow::score_batch_avx2_i16(
+        let word_score = super::super::simd_trace_narrow::score_batch_i16(
             &query,
             &[target],
             &matrix,
@@ -1183,7 +1160,7 @@ mod tests {
             matrix: Some(&adjusted),
             ..target
         };
-        let adjusted_score = super::super::simd_adjusted_narrow::score_batch_avx2_i8(
+        let adjusted_score = super::super::simd_trace_narrow::score_batch_i8(
             &query,
             &[adjusted_target],
             &matrix,
@@ -1231,7 +1208,7 @@ mod tests {
             semi.results[0].operations
         );
 
-        let portable_adjusted_score = super::super::simd_trace_narrow_portable::score_batch_i8(
+        let portable_adjusted_score = super::super::simd_trace_narrow::score_batch_i8(
             &query,
             &[adjusted_target],
             &matrix,
@@ -1240,7 +1217,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(portable_adjusted_score.scores, vec![69]);
-        let portable_trace = super::super::simd_trace_narrow_portable::trace_batch_i8(
+        let portable_trace = super::super::simd_trace_narrow::trace_batch_i8(
             &trace_query,
             &[adjusted_trace_target],
             &matrix,
@@ -1295,7 +1272,7 @@ mod tests {
                 &format!("AVX2 local bin {score_bin}"),
             );
         }
-        let portable = super::super::simd_trace_narrow_portable::trace_batch_i8(
+        let portable = super::super::simd_trace_narrow::trace_batch_i8(
             &query,
             &[target],
             &matrix,
