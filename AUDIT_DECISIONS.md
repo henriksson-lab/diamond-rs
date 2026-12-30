@@ -5433,3 +5433,219 @@ Dispatch in `dp/swipe.rs` unchanged.
   `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
   and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
   with no warnings in the changed files.
+
+### SIMD migration round 6
+
+Family: SWIPE traceback kernels. Inventory at 784d24a:
+`dp/swipe/simd_trace_upstream.rs` (x86_64: the structural port of upstream's
+AVX2 `banded_swipe.h` byte/word traceback with `Trace8`/`Trace16` matrices
+and BMI2 packers; the narrow traceback tiers on AVX2 hosts),
+`simd_trace_narrow.rs` (its AVX2 wrapper), `simd_trace_narrow_portable.rs`
+(the 16/8-lane SSE4.1/NEON byte/word traceback, score-only adjusted-matrix
+tiers, the scalar semi-global `i32` trace with checkpoints),
+`simd_adjusted_narrow.rs` (AVX2 adjusted-matrix byte/word score tiers),
+`simd_trace.rs` (AVX2 8-lane `i32` traceback and adjusted score) and
+`simd_trace_portable.rs` (the same as SSE2/NEON register pairs); 109
+`#[target_feature]`, 125 `unsafe`, 297 `std::arch` lines in non-test code.
+Committed in two parts; the third family named in the prompt (the `I4`
+lane type of `stat_full.rs` and its kernels) is not migrated (see the end).
+
+**Part 1 (3077461): narrow traceback and adjusted narrow score tiers.**
+
+- **One kernel, written over `SimdLevel`:** `simd_trace_narrow.rs` now holds
+  `trace_core<L, T, SEMI>` (row tracking in word lanes, `clear_live_boundary`
+  of round 25, unmasked full-lane columns and `rows_unmasked` of round 27,
+  the recycled `TRACE_BUFFER`) and `score_core<L, T, SEMI>`, generic over the
+  level and the tier (`trait Tier` for `i8`/`i16`: saturating ops, the trace
+  flags store, row counters as two word vectors for byte lanes). Batches are
+  `I8_LANES` byte / `I16_LANES` word lanes of the level that runs them
+  (32/16 with AVX2, 16/8 with NEON/SSE4.1), so `swipe.rs` forms the same
+  batches as before. The adjusted score tiers (`score_batch_i8/i16`) were
+  the same recurrence in both old files and are one kernel now, at every
+  vector level.
+- **Two promotion rule sets kept (`Rules`):** the AVX2 port and the 128-bit
+  kernel did not promote the same lanes, and their outputs are compared by
+  the tests (merged runs), so AVX2 hosts keep the port's rules
+  (`Rules::Avx2Port`): the bias add saturates silently; a batch whose row
+  counter would wrap (more than 255 / 65535 query rows in a full matrix,
+  band rows otherwise) is promoted whole; empty-band targets are accepted
+  (score 0); runs of equal operations are merged (upstream's
+  `push_operation_run`); no saturation columns (the full-matrix order uses
+  the model, as before). Other hosts keep the 128-bit rules
+  (`Rules::Lane128`): byte lanes whose substitution score plus bias leaves
+  the byte range are promoted, per-lane saturation columns are reported
+  (PM-2, `full_matrix_output_order`), one transcript entry per cell. Where
+  neither rule promotes a lane both give the same result
+  (`every_level_matches_portable_under_both_rules` compares them lane by
+  lane). Tier promotion, lane assignment, `ORDER_CHANNELS` and the
+  kernel-reported saturation columns are unchanged.
+- **Unified on the 128-bit behaviour:** gap-overflow lanes are not traced
+  (the port traced them and could fail the walk; their result was dropped
+  by the promotion anyway). The semi-global walk's running score (for the
+  boundary-gap rule) reads `score(query, subject)`; the port's walk read
+  `matrix32[subject * 32 + query]`, which differs only for an asymmetric
+  custom matrix in `--ext global`, where the port disagreed with its own
+  DP, the scalar paths and every non-AVX2 host (a defect of the port; such
+  AVX2 outputs can change, unverified locally).
+- **Profiles:** standard lanes look up the 32-entry byte profile
+  (`profile_lookup32_i8`) from the column's letter vector when every lane
+  is standard; adjusted lanes gather per lane, as before. The row-profile
+  threshold of round 27 (`TABLE_PROFILE_MIN_ROWS`) applies at every level
+  now (it was aarch64-only; outputs do not depend on it).
+- **`level.rs` ops added:** `or_i8`, `andnot_i8`, `add_i8`, `gt_i8`,
+  `select_i8`, `any_negative_i8`, `set_bits_i8` (`acc | (cmp & bits)` for
+  `acc` without those bits: one `vbslq` on NEON), `set_bits_i16` and
+  `store_narrow_i16` (saturating narrow store: `vqmovn_s16`,
+  `packs_epi16`, AVX2 `packs` + `permute4x64`). `level::tests` cover them.
+- **Removed:** `simd_trace_upstream.rs` (AVX2 port, BMI2 packers),
+  `simd_adjusted_narrow.rs`, the old AVX2 wrapper, the per-arch
+  `v8_*`/`v16_*` intrinsic helpers of the 128-bit file and
+  `trace_batch_tier_avx2` (a test-local helper in `simd_trace.rs` now).
+  The scalar semi-global `i32` trace (`trace_semi_global_i32*`) moved with
+  the file and is no longer arch-gated.
+- **Routing:** unchanged on every host with a vector level. SSE2-only x86
+  CPUs (no SSE4.1) have no vector level and take the scalar paths, as
+  `DIAMOND_SIMD=generic` does (they ran the SSE2 `i32` pair kernel before).
+
+**Part 2 (693dfe5): `i32` traceback and adjusted score tier.**
+
+- `simd_trace_i32.rs` (`trace_batch`, `score_adjusted_batch`): one kernel
+  over `SimdLevel`; a batch of up to eight targets runs in groups of the
+  level's `I32_LANES` (4 on NEON/SSE4.1, 8 on AVX2). Lanes are independent,
+  so each lane is the scalar recurrence whatever the group width. The
+  score-only batch no longer builds the trace (the 128-bit kernel traced
+  and dropped it). Live-row ranges and boundary clearing as the old
+  128-bit kernel. `eq_i32`/`gt_i32` added to the level trait.
+- Removed: the AVX2 `trace_batch_avx2`/`score_adjusted_batch_avx2` kernels
+  and `simd_trace_portable.rs`. `simd_trace.rs` keeps the `TraceTarget` /
+  `TraceBatch` types and its x86 tests.
+- The test levels (`Portable<16>`, `Portable<32>`, detected levels) are one
+  shared `#[cfg(test)] level::testing` module now (used by the endpoint,
+  narrow and `i32` tests).
+
+Counts (non-test lines = before the test module):
+
+| file | lines (non-test) before -> after | `unsafe` | `target_feature` | `std::arch` lines |
+|---|---|---|---|---|
+| `dp/swipe/simd_trace_upstream.rs` | 1538 (1435) -> removed | 16 -> 0 | 11 -> 0 | 102 -> 0 |
+| `dp/swipe/simd_trace_narrow_portable.rs` | 3044 (1756) -> removed | 78 -> 0 | 75 -> 0 | 75 -> 0 |
+| `dp/swipe/simd_trace_narrow.rs` | 81 (80) -> 2572 (1575) | 2 -> 0 | 0 -> 0 | 0 -> 0 |
+| `dp/swipe/simd_adjusted_narrow.rs` | 384 (338) -> removed | 4 -> 0 | 2 -> 0 | 40 -> 0 |
+| `dp/swipe/simd_trace.rs` | 1309 (431) -> 926 (22) | 4 -> 0 | 2 -> 0 | 40 -> 0 |
+| `dp/swipe/simd_trace_portable.rs` / `simd_trace_i32.rs` | 581 (431) -> 461 (294) | 21 -> 0 | 19 -> 0 | 40 -> 0 |
+| `dp/swipe.rs` | 6991 (4358) -> 6889 (4282) | 1 -> 1 | 0 -> 0 | 0 -> 0 |
+| `util/simd/level.rs` | 1840 (1436) -> 2248 (1706) | 132 -> 165 | 4 -> 4 | 3 -> 3 |
+
+Kernel files: non-test 4471 -> 1891 lines, `unsafe` 125 -> 0,
+`target_feature` 109 -> 0, `std::arch` lines 297 -> 0.
+- CLI timing (user+sys seconds, min / median; arm64: 7 alternating runs of
+  the pre-round build (784d24a), part 2 (693dfe5, includes part 1) and
+  upstream 2.1.24 arm64; Rosetta SSE4.1 and `DIAMOND_SIMD=generic` arm64:
+  5 runs). New round-6 cases (`work/simd6/d`, generated): `fam.faa` (1591
+  proteins of 400 families, 150-700 letters, 5-45% substitutions, short
+  indels, low-complexity runs) for `cluster`/`recluster`/`realign` with a
+  696-cluster table; `longq.faa` (40 proteins of 2000-9000 letters) against
+  `longdb` (3 homologs each plus 200 background proteins, 300-3000
+  letters), output fields with `btop`; `long_*` at `--evalue 1e-3`.
+
+  | case | arm64 base | arm64 new | upstream | Rosetta base -> new | generic base -> new |
+  |---|---|---|---|---|---|
+  | `recluster --approx-id 40` | 0.65 / 0.66 | 0.64 / 0.64 | 0.60 / 0.61 | 1.14 / 1.14 -> 1.10 / 1.10 | 1.03 / 1.05 -> 1.02 / 1.03 |
+  | `realign` | 0.54 / 0.56 | 0.55 / 0.56 | 0.52 / 0.52 | (not run) | (not run) |
+  | `cluster --approx-id 40` | 2.67 / 2.69 | 2.67 / 2.69 | 2.27 / 2.28 | (not run) | (not run) |
+  | long, default | 0.53 / 0.54 | 0.54 / 0.56 | 0.55 / 0.56 | 0.90 / 0.91 -> 0.88 / 0.89 | 0.61 / 0.62 -> 0.62 / 0.62 |
+  | long, `--very-sensitive` | 1.37 / 1.37 | 1.38 / 1.39 | 1.21 / 1.22 | 2.27 / 2.29 -> 2.27 / 2.29 | 1.43 / 1.44 -> 1.43 / 1.43 |
+  | long, `--swipe` | 21.59 / 21.91 | 21.66 / 21.94 | 29.86 / 29.89 | (not run) | (not run) |
+  | long, `--sensitive --comp-based-stats 0` | 1.18 / 1.19 | 1.20 / 1.21 | 2.05 / 2.06 | 1.74 / 1.75 -> 1.72 / 1.75 | 1.28 / 1.30 -> 1.30 / 1.30 |
+  | long, `--ext full` | 9.53 / 9.64 | 9.54 / 9.60 | 8.03 / 8.05 | (not run) | (not run) |
+  | blastp default | 0.22 / 0.22 | 0.22 / 0.22 | 0.29 / 0.29 | 0.33 / 0.34 -> 0.31 / 0.31 | 0.27 / 0.28 -> 0.27 / 0.27 |
+  | blastp default `fs` | 0.21 / 0.21 | 0.21 / 0.22 | 0.27 / 0.27 | (not run) | (not run) |
+  | blastp `--sensitive` `fs` | 0.86 / 0.87 | 0.86 / 0.87 | 1.27 / 1.27 | 1.13 / 1.14 -> 1.12 / 1.13 | 0.90 / 0.91 -> 0.91 / 0.91 |
+  | blastp `--ultra-sensitive` | 2.28 / 2.29 | 2.30 / 2.30 | 2.81 / 2.82 | (not run) | (not run) |
+  | blastp `--comp-based-stats 0` | 0.22 / 0.23 | 0.22 / 0.22 | 0.28 / 0.28 | (not run) | (not run) |
+  | `e1` default | 0.06 / 0.06 | 0.06 / 0.06 | 0.09 / 0.09 | (not run) | (not run) |
+  | `e1` `--very-sensitive` | 0.23 / 0.23 | 0.23 / 0.23 | 0.24 / 0.24 | (not run) | (not run) |
+  | `e1` `--very-sensitive` `fs` | 0.13 / 0.13 | 0.13 / 0.13 | 0.18 / 0.18 | 0.17 / 0.17 -> 0.17 / 0.17 | 0.14 / 0.14 -> 0.14 / 0.14 |
+  | `e1` `--sensitive` | 0.18 / 0.18 | 0.19 / 0.19 | 0.32 / 0.33 | 0.25 / 0.25 -> 0.24 / 0.25 | 0.21 / 0.21 -> 0.21 / 0.21 |
+  | `e1_hi` | 0.18 / 0.18 | 0.18 / 0.18 | 0.13 / 0.13 | 0.30 / 0.30 -> 0.30 / 0.30 | 0.18 / 0.18 -> 0.18 / 0.18 |
+  | `q.faa` `--swipe` | 1.31 / 1.32 | 1.31 / 1.31 | 2.46 / 2.46 | 1.77 / 1.78 -> 1.78 / 1.78 | (not run) |
+  | `q.faa` `--swipe -p 2 --comp-based-stats 0` | 1.35 / 1.37 | 1.36 / 1.38 | 2.48 / 2.48 | (not run) | (not run) |
+
+  `e1 --sensitive` reads 0.18 -> 0.19 in every run (the timer has 10 ms
+  steps; 15-run means 0.181 -> 0.190). The same queries repeated 20 times
+  (`e1q20`, 7 runs, base / part 1 / part 2): `--sensitive` 2.64 / 2.64 ->
+  2.68 / 2.68 -> 2.68 / 2.70 (+1.5%), `--very-sensitive` 2.90 / 2.91 ->
+  2.93 / 2.95 -> 2.93 / 2.94 (+1.0-1.4%); from part 1. A 3 s `sample`
+  profile puts the word traceback tier at 141 -> 159 samples (of about
+  1500 busy samples): the generic narrow kernel is somewhat slower on NEON
+  than the intrinsic one in this kernel-bound case. Long default (+1.9%
+  median, one timer step) and `--comp-based-stats 0` (+1.7% min, +0.8%
+  median at 15 runs) are the other cases near the budget; all are within
+  2%, none above. Rosetta SSE4.1 is equal or faster, generic flat.
+- **Not verified locally (AVX2 CI only):** the AVX2 implementations of the
+  new ops (`or/andnot/add/gt/select/any_negative/set_bits_i8`,
+  `set_bits_i16`, `store_narrow_i16`, `eq/gt_i32`), and the generic narrow,
+  adjusted and `i32` kernels running at `Avx2` under `Rules::Avx2Port`,
+  which replace the AVX2 port and the AVX2 adjusted/`i32` kernels on AVX2
+  hosts. Covered here by `Portable<32>` (the AVX2 lane layout and batch
+  sizes) under both rule sets in the unit tests
+  (`every_level_matches_portable_under_both_rules`, `avx2_port_rules`,
+  `unmasked_columns_and_column_best_match_scalar`); the x86 tests in
+  `simd_trace.rs` that compare the AVX2 tiers with the scalar oracle (merged
+  runs, promotion to the next tier, equal-score ties, adjusted lanes) run
+  only on AVX2 hosts. The AVX2 trampolines compile; AVX2 timing is
+  unmeasured.
+- **Not migrated (remaining):** the `I4` lane type of `stat_full.rs`
+  (compile-time NEON / SSE2 / array, 28 `unsafe`, 2 `target_feature`
+  lines) and its kernels `wave_impl` (round 25 PM-3), `lanes_impl`,
+  `banded_impl` and `banded_wave_impl` (round 28). They need lane-shift
+  ops (`shift_up`/`shift_down` with fill, cross-lane on AVX2), `ge`,
+  `mask_to_one` and `sra1` in the level trait, `Row` state sized by
+  `MAX_I32_LANES` and the wavefront's row blocks generic in the lane count
+  (8 on AVX2); they run at the compile-time baseline (also under
+  `DIAMOND_SIMD=generic`) as before.
+- Output (`work/simd6`): `cases.py` (249), `cases2.py` (68), `cases3.py`
+  (142) as in round 5, and the new `cases4.py` (72): long proteins with
+  default, `--sensitive`, `--very-sensitive` (wavefront banded statistics),
+  `--ultra-sensitive`, `--ext full`, `--ext global`, `--swipe`,
+  `--max-hsps 0` and CBS 0-4 with and without `--swipe`; `e1` long
+  proteins with `--very-sensitive` at CBS 0-4, `--ext full/global`,
+  `--swipe`, `--swipe --ext full`, the +-127 matrix (gaps 200/20, `--ext
+  full`, saturating scores) and a low-score matrix; `cluster`, `cluster
+  --ext full`, `recluster` (40% and 80% / 80% cover), `realign`,
+  `reassign`; all at `-p 1` and `-p 2`, traceback fields (pident, nident,
+  mismatch, positive, gapopen, gaps, ppos, btop, cigar,
+  qstart/qend/sstart/send, qcovhsp/scovhsp). Byte-identical (outputs,
+  stdout, return codes) to the pre-round build: part 1 and part 2 at NEON
+  and `DIAMOND_SIMD=generic` (arm64), part 1 under Rosetta at SSE4.1 and
+  generic, part 2 under Rosetta at SSE4.1. Generic runs skip the
+  full-matrix `qdb` and long-protein `--swipe` cases (scalar path, over 5
+  minutes each), as in round 5; the `qdb`/long-protein cases ran as a
+  separate set (`cases5.py`, 158 cases, generic without full-matrix modes)
+  for the pre-round and part-2 builds at NEON, generic, Rosetta SSE4.1 and
+  Rosetta generic (150 / 108 / 150 / 108 outputs, all identical). The cases
+  that exit with an error do so in both builds.
+- Tests: `simd_trace_narrow::tests::every_level_matches_portable_under_both_rules`
+  (160 cases: BLOSUM62 11/1, BLOSUM45 14/2, PAM30 9/1; local and
+  semi-global, query bias inside and outside the byte range, adjusted
+  matrices with gap scales, masked letters, empty and overhanging bands,
+  saturating targets; at `Portable<16>`, `Portable<32>` and every detected
+  level against `Portable` of the same width, under both rule sets, and the
+  two rule sets against each other on every lane neither promotes),
+  `unmasked_columns_and_column_best_match_scalar` (every level and rule set
+  against the scalar oracle), `avx2_port_rules` (whole-batch promotion of a
+  wrapping row counter, empty band, merged runs),
+  `score_tiers_match_scalar_reference_at_every_level` (a scalar `i32`
+  model of the score tiers with the tier's saturation),
+  `dispatched_*`; `simd_trace_i32::tests::every_level_matches_scalar`
+  (banded and full, one to eight targets, bias, adjusted matrices, gap
+  scales, scores past the 16-bit range) and
+  `dispatched_batches_and_invalid_input`; `level::tests` for the new ops;
+  `level::testing::test_levels_report_their_lane_count`.
+- Verification (part 2 tree): `cargo test --release -j 4 --no-fail-fast`
+  2203 passed, 0 failed, same with `DIAMOND_SIMD=generic` (part 1: 2202);
+  Rosetta `cargo test --release --target x86_64-apple-darwin --lib -j 2`
+  2044 passed (also with `DIAMOND_SIMD=generic`); `cargo build
+  --all-targets --all-features -j 4` and `cargo check --target
+  x86_64-apple-darwin --all-targets -j 2` succeed with no warnings in the
+  changed files.
