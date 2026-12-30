@@ -1420,56 +1420,14 @@ fn full_many_stream_at<'t>(
     )
 }
 
-/// A level the tests run the kernels at.
 #[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(super) enum TestLevel {
-    Portable16,
-    /// The AVX2 lane layout (one register per batch).
-    Portable32,
-    #[cfg(target_arch = "aarch64")]
-    Neon,
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    Sse41,
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    Avx2,
-}
+pub(super) use crate::util::simd::level::testing::{test_levels, TestLevel};
 
 #[cfg(test)]
 impl Runner for TestLevel {
     fn run<K: SimdKernel>(self, kernel: K) -> K::Output {
-        match self {
-            TestLevel::Portable16 => level::Portable::<16>.vectorize(kernel),
-            TestLevel::Portable32 => level::Portable::<32>.vectorize(kernel),
-            #[cfg(target_arch = "aarch64")]
-            TestLevel::Neon => level::Neon::detect().unwrap().vectorize(kernel),
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            TestLevel::Sse41 => level::Sse41::detect().unwrap().vectorize(kernel),
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            TestLevel::Avx2 => level::Avx2::detect().unwrap().vectorize(kernel),
-        }
+        TestLevel::run(self, kernel)
     }
-}
-
-/// `Portable<16>`, `Portable<32>` and every detected vector level.
-#[cfg(test)]
-pub(super) fn test_levels() -> Vec<TestLevel> {
-    #[allow(unused_mut)]
-    let mut levels = vec![TestLevel::Portable16, TestLevel::Portable32];
-    #[cfg(target_arch = "aarch64")]
-    if level::Neon::detect().is_some() {
-        levels.push(TestLevel::Neon);
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if level::Sse41::detect().is_some() {
-            levels.push(TestLevel::Sse41);
-        }
-        if level::Avx2::detect().is_some() {
-            levels.push(TestLevel::Avx2);
-        }
-    }
-    levels
 }
 
 #[cfg(test)]

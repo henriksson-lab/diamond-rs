@@ -50,8 +50,8 @@ pub(crate) mod simd_trace;
 #[path = "swipe/simd_trace_narrow.rs"]
 mod simd_trace_narrow;
 
-#[path = "swipe/simd_trace_portable.rs"]
-pub(crate) mod simd_trace_portable;
+#[path = "swipe/simd_trace_i32.rs"]
+mod simd_trace_i32;
 
 #[path = "swipe/stat_full.rs"]
 mod stat_full;
@@ -1779,20 +1779,7 @@ fn dispatch_swipe_with_scratch(
                 .map(|x| (Some(x.scores), x.overflow_mask))
                 .unwrap_or((None, 0)),
                 _ => (
-                    simd_trace::score_adjusted_batch_avx2(
-                        p.query,
-                        score_targets,
-                        p.score_matrix,
-                        bias,
-                    )
-                    .or_else(|| {
-                        simd_trace_portable::score_adjusted_batch_portable(
-                            p.query,
-                            score_targets,
-                            p.score_matrix,
-                            bias,
-                        )
-                    }),
+                    simd_trace_i32::score_adjusted_batch(p.query, score_targets, p.score_matrix, bias),
                     0,
                 ),
             };
@@ -2512,26 +2499,14 @@ fn dispatch_swipe_with_scratch(
                     }
                 })
                 .or_else(|| {
-                    (score_bin == 2)
-                        .then(|| simd_trace::trace_batch_avx2(p.query, trace_targets, p.score_matrix, bias))
-                        .flatten()
-                        .map(|results| simd_trace::TraceBatch {
+                    simd_trace_i32::trace_batch(p.query, trace_targets, p.score_matrix, bias).map(
+                        |results| simd_trace::TraceBatch {
                             results,
                             overflow_mask: 0,
-                        })
+                        },
+                    )
                 })
-            .or_else(|| {
-                simd_trace_portable::trace_batch_portable(
-                    p.query,
-                    trace_targets,
-                    p.score_matrix,
-                    bias,
-                )
-                .map(|results| simd_trace::TraceBatch {
-                    results,
-                    overflow_mask: 0,
-                })
-            }) else {
+            else {
                 // Runtime fallback is handled by the scalar loop below. This
                 // only occurs on a non-AVX2 host or unsupported input.
                 for (&target, trace_target) in lane_targets.iter().zip(trace_targets) {
@@ -3476,10 +3451,10 @@ fn assign_stats(hsp: &mut Hsp, kind: stat_full::StatKind, r: &stat_full::StatRes
 ///
 /// The 32-bit tier has no saturation, so the scalar recurrence is exactly the
 /// tier (upstream runs it with one channel too). The narrow tiers take this
-/// path where the portable SSE4.1/NEON traceback kernel is the one that would
-/// run (`portable_narrow_kernel_selected`), with that kernel's promotion
-/// rules (`banded_stat_target`); on AVX2 hosts they keep the AVX2 traceback
-/// port. Targets are processed, promoted and reported in input order, as by
+/// path where the narrow traceback kernel follows the 128-bit rules
+/// (`portable_narrow_kernel_selected`), with those promotion rules
+/// (`banded_stat_target`); on AVX2 hosts they keep the kernel under the AVX2
+/// port's rules. Targets are processed, promoted and reported in input order, as by
 /// the lane batches.
 fn banded_stat_swipe(
     subject_begin: &[DpTarget],
@@ -3700,10 +3675,10 @@ fn scalar_lane_plan(
         return Some(ScalarLane::Run(ScalarTable::Word));
     }
     // The narrow-tier rules below (gap limits, bias overflow, saturation at
-    // 255/65535) are those of the portable SSE4.1/NEON kernel. On AVX2 hosts
-    // the narrow tiers run the upstream AVX2 port instead, which saturates the
-    // bias add and has its own promotion rules; a lone target must then use
-    // that kernel too, or the result would depend on batch composition.
+    // 255/65535) are the narrow kernel's 128-bit rules. On AVX2 hosts the
+    // narrow tiers follow the upstream AVX2 port's rules instead, which
+    // saturate the bias add and promote differently; a lone target must then
+    // use that kernel too, or the result would depend on batch composition.
     if !portable_narrow_kernel_selected() {
         return None;
     }

@@ -1933,73 +1933,7 @@ mod tests {
     use super::*;
     use crate::dp::swipe::{banded_sw_cbs_range, TracebackScratch};
     use crate::stats::cbs::TargetMatrix;
-
-    /// A level the tests run the kernels at.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum TestLevel {
-        Portable16,
-        /// The AVX2 lane layout.
-        Portable32,
-        #[cfg(target_arch = "aarch64")]
-        Neon,
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Sse41,
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        Avx2,
-    }
-
-    impl TestLevel {
-        fn run<K: SimdKernel>(self, kernel: K) -> K::Output {
-            match self {
-                TestLevel::Portable16 => level::Portable::<16>.vectorize(kernel),
-                TestLevel::Portable32 => level::Portable::<32>.vectorize(kernel),
-                #[cfg(target_arch = "aarch64")]
-                TestLevel::Neon => level::Neon::detect().unwrap().vectorize(kernel),
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                TestLevel::Sse41 => level::Sse41::detect().unwrap().vectorize(kernel),
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                TestLevel::Avx2 => level::Avx2::detect().unwrap().vectorize(kernel),
-            }
-        }
-
-        fn byte_lanes(self) -> usize {
-            match self {
-                TestLevel::Portable32 => 32,
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                TestLevel::Avx2 => 32,
-                _ => 16,
-            }
-        }
-
-        /// The `Portable` level of the same width.
-        fn reference(self) -> TestLevel {
-            if self.byte_lanes() == 32 {
-                TestLevel::Portable32
-            } else {
-                TestLevel::Portable16
-            }
-        }
-    }
-
-    /// `Portable<16>`, `Portable<32>` and every detected vector level.
-    fn test_levels() -> Vec<TestLevel> {
-        #[allow(unused_mut)]
-        let mut levels = vec![TestLevel::Portable16, TestLevel::Portable32];
-        #[cfg(target_arch = "aarch64")]
-        if level::Neon::detect().is_some() {
-            levels.push(TestLevel::Neon);
-        }
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if level::Sse41::detect().is_some() {
-                levels.push(TestLevel::Sse41);
-            }
-            if level::Avx2::detect().is_some() {
-                levels.push(TestLevel::Avx2);
-            }
-        }
-        levels
-    }
+    use crate::util::simd::level::testing::{test_levels, TestLevel};
 
     fn trace_at<T: Tier>(level: TestLevel, rules: Rules, args: Args<'_, '_>) -> NarrowTraceBatch {
         level.run(TraceKernel::<T> { args, rules, tier: std::marker::PhantomData })
@@ -2238,7 +2172,7 @@ mod tests {
                     })
                     .collect();
                 for &level in &levels {
-                    let lanes = if bin == 0 { level.byte_lanes() } else { level.byte_lanes() / 2 };
+                    let lanes = if bin == 0 { level.i8_lanes() } else { level.i8_lanes() / 2 };
                     for chunk in (0..count).collect::<Vec<_>>().chunks(lanes) {
                         let batch = &targets[chunk[0]..chunk[0] + chunk.len()];
                         let args = Args { query: &query, targets: batch, matrix: &matrix, cbs: &cbs, semi_global: false };
@@ -2342,7 +2276,7 @@ mod tests {
                 .collect();
             for bin in 0..2 {
                 for &level in &levels {
-                    let lanes = if bin == 0 { level.byte_lanes() } else { level.byte_lanes() / 2 };
+                    let lanes = if bin == 0 { level.i8_lanes() } else { level.i8_lanes() / 2 };
                     let count = 1 + next() as usize % lanes;
                     let batch = &targets[..count];
                     let args = Args { query: &query, targets: batch, matrix, cbs: &cbs, semi_global: semi };
@@ -2621,12 +2555,12 @@ mod tests {
                 .collect();
             for semi in [false, true] {
                 for &level in &levels {
-                    for lanes in [1usize, 5, level.byte_lanes() / 2, level.byte_lanes()] {
+                    for lanes in [1usize, 5, level.i8_lanes() / 2, level.i8_lanes()] {
                         let t = &targets[..lanes];
                         let args = Args { query: &query, targets: t, matrix: &matrix, cbs: &cbs, semi_global: semi };
                         let want = reference_scores(&query, t, &matrix, &cbs, semi, true);
                         assert_eq!(score_at::<i8>(level, args), want, "i8 case {case} semi {semi} lanes {lanes} {level:?}");
-                        if lanes <= level.byte_lanes() / 2 {
+                        if lanes <= level.i8_lanes() / 2 {
                             let want = reference_scores(&query, t, &matrix, &cbs, semi, false);
                             assert_eq!(score_at::<i16>(level, args), want, "i16 case {case} semi {semi} lanes {lanes} {level:?}");
                         }

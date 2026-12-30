@@ -130,6 +130,10 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     /// Lane-wise bit select `(mask & a) | (!mask & b)`; with lanes of `mask`
     /// all ones or zero, `a` where set and `b` elsewhere.
     fn select_i32(self, mask: Self::I32, a: Self::I32, b: Self::I32) -> Self::I32;
+    /// Lane-wise `a == b` as all ones or zero.
+    fn eq_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
+    /// Lane-wise `a > b` (signed) as all ones or zero.
+    fn gt_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
 
     /// The level's native vector of `I16_LANES` signed 16-bit lanes.
     type I16: Copy;
@@ -472,6 +476,16 @@ impl<const N: usize> SimdLevel for Portable<N> {
         b: [i32; MAX_I32_LANES],
     ) -> [i32; MAX_I32_LANES] {
         std::array::from_fn(|k| (mask[k] & a[k]) | (!mask[k] & b[k]))
+    }
+
+    #[inline(always)]
+    fn eq_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| -i32::from(a[k] == b[k]))
+    }
+
+    #[inline(always)]
+    fn gt_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| -i32::from(a[k] > b[k]))
     }
 
     // `I16` holds `MAX_I16_LANES` values, like `I32`; the lanes past
@@ -866,6 +880,16 @@ mod neon {
             unsafe { vbslq_s32(vreinterpretq_u32_s32(mask), a, b) }
         }
 
+        #[inline(always)]
+        fn eq_i32(self, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vreinterpretq_s32_u32(vceqq_s32(a, b)) }
+        }
+
+        #[inline(always)]
+        fn gt_i32(self, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vreinterpretq_s32_u32(vcgtq_s32(a, b)) }
+        }
+
         type I16 = int16x8_t;
         const I16_LANES: usize = 8;
 
@@ -1205,6 +1229,16 @@ mod x86 {
             unsafe { _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b)) }
         }
 
+        #[inline(always)]
+        fn eq_i32(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_cmpeq_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn gt_i32(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_cmpgt_epi32(a, b) }
+        }
+
         type I16 = __m128i;
         const I16_LANES: usize = 8;
 
@@ -1540,6 +1574,16 @@ mod x86 {
             unsafe { _mm256_or_si256(_mm256_and_si256(mask, a), _mm256_andnot_si256(mask, b)) }
         }
 
+        #[inline(always)]
+        fn eq_i32(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_cmpeq_epi32(a, b) }
+        }
+
+        #[inline(always)]
+        fn gt_i32(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_cmpgt_epi32(a, b) }
+        }
+
         type I16 = __m256i;
         const I16_LANES: usize = 16;
 
@@ -1658,6 +1702,94 @@ mod x86 {
     }
 }
 
+/// The levels kernel tests run at: `Portable<16>`, `Portable<32>` (the AVX2
+/// lane layout) and every detected vector level.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum TestLevel {
+        Portable16,
+        /// The AVX2 lane layout.
+        Portable32,
+        #[cfg(target_arch = "aarch64")]
+        Neon,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Sse41,
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Avx2,
+    }
+
+    impl TestLevel {
+        pub(crate) fn run<K: SimdKernel>(self, kernel: K) -> K::Output {
+            match self {
+                TestLevel::Portable16 => Portable::<16>.vectorize(kernel),
+                TestLevel::Portable32 => Portable::<32>.vectorize(kernel),
+                #[cfg(target_arch = "aarch64")]
+                TestLevel::Neon => Neon::detect().unwrap().vectorize(kernel),
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                TestLevel::Sse41 => Sse41::detect().unwrap().vectorize(kernel),
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                TestLevel::Avx2 => Avx2::detect().unwrap().vectorize(kernel),
+            }
+        }
+
+        /// The level's `I8_LANES`.
+        pub(crate) fn i8_lanes(self) -> usize {
+            match self {
+                TestLevel::Portable32 => 32,
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                TestLevel::Avx2 => 32,
+                _ => 16,
+            }
+        }
+
+        /// The `Portable` level of the same width.
+        pub(crate) fn reference(self) -> TestLevel {
+            if self.i8_lanes() == 32 {
+                TestLevel::Portable32
+            } else {
+                TestLevel::Portable16
+            }
+        }
+    }
+
+    pub(crate) fn test_levels() -> Vec<TestLevel> {
+        #[allow(unused_mut)]
+        let mut levels = vec![TestLevel::Portable16, TestLevel::Portable32];
+        #[cfg(target_arch = "aarch64")]
+        if Neon::detect().is_some() {
+            levels.push(TestLevel::Neon);
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if Sse41::detect().is_some() {
+                levels.push(TestLevel::Sse41);
+            }
+            if Avx2::detect().is_some() {
+                levels.push(TestLevel::Avx2);
+            }
+        }
+        levels
+    }
+
+    #[test]
+    fn test_levels_report_their_lane_count() {
+        struct Lanes;
+        impl SimdKernel for Lanes {
+            type Output = usize;
+            fn run<L: SimdLevel>(self, _: L) -> usize {
+                L::I8_LANES
+            }
+        }
+        for level in test_levels() {
+            assert_eq!(level.run(Lanes), level.i8_lanes(), "{level:?}");
+            assert_eq!(level.reference().run(Lanes), level.i8_lanes(), "{level:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1750,6 +1882,9 @@ mod tests {
                 level.sub_i32(a, b),
                 level.max_i32(a, b),
                 level.select_i32(mask, a, b),
+                level.eq_i32(a, level.select_i32(mask, a, b)),
+                level.gt_i32(a, b),
+                level.gt_i32(b, a),
             ];
             let words = results
                 .iter()
@@ -2015,14 +2150,18 @@ mod tests {
             } else {
                 Portable::<32>.vectorize(ops)
             };
-            assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [width / 4; 5]);
+            assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [width / 4; 8]);
             for k in 0..width / 4 {
                 assert_eq!(words[0][k], -123_456);
                 assert_eq!(words[1][k], a[k].wrapping_add(b[k]));
                 assert_eq!(words[2][k], a[k].wrapping_sub(b[k]));
                 assert_eq!(words[3][k], a[k].max(b[k]));
                 assert_eq!(words[4][k], (mask[k] & a[k]) | (!mask[k] & b[k]));
+                assert_eq!(words[5][k], -i32::from(a[k] == words[4][k]));
+                assert_eq!(words[6][k], -i32::from(a[k] > b[k]));
+                assert_eq!(words[7][k], -i32::from(b[k] > a[k]));
             }
+            assert!(words[5].contains(&-1) && words[6].contains(&-1) && words[7].contains(&-1));
             assert!(widened.iter().zip(&bytes).all(|(&w, &b)| w == i16::from(b)));
             assert_eq!(low, widened[..width / 2]);
             assert_eq!(high, widened[width / 2..]);
