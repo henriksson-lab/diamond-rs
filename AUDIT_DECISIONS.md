@@ -5872,3 +5872,17 @@ semi-global walk's `score(query, subject)`) are unchanged.
   UPSTREAM_BUGS.md "Composition-based score corrections wrap in `int8_t` on non-AVX2 paths"), which the port already
   replaced with saturation on every ISA plus `Lane128` promotion of the
   affected byte lanes. No new upstream entry.
+- **CI failure at 29cd184 (x86 AVX2 runners), fixed by this change:**
+  `dp::swipe::tests::semi_global_kernels_score_targets_as_if_alone_and_agree`
+  failed on every AVX2 runner ("transcript score it 0 lane 2, left: 10,
+  right: 16"); macOS arm64 passed. Cause: under `Rules::Avx2Port` the
+  narrow traceback merged runs of equal operations, and the test rescores a
+  transcript assuming one `Match`/`Substitution` entry per cell, so a merged
+  run of n cells was scored as one. Established locally by emulating an
+  AVX2 host on arm64 in scratch trees whose `level::dispatch` and
+  `best_*_lanes` use `Portable<32>` (the AVX2 lane layout) in place of NEON
+  (`work/simd7/emul_avx2.py`): 29cd184 with the AVX2 rules forced fails
+  with exactly the CI message (iteration 0, lane 2, 10 vs 16); c191cbc
+  passes it, and its whole `--lib` suite passes in that mode (2039 passed;
+  the only failure is `best_level_follows_the_predicates`, which checks the
+  patched lane count itself).
