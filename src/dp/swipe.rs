@@ -2492,7 +2492,7 @@ fn dispatch_swipe_with_scratch(
             };
             let Some(batch) = narrow
                 .map(|batch| {
-                    narrow_saturation = batch.saturation_columns;
+                    narrow_saturation = Some(batch.saturation_columns);
                     simd_trace::TraceBatch {
                         results: batch.results,
                         overflow_mask: batch.overflow_mask,
@@ -2545,9 +2545,9 @@ fn dispatch_swipe_with_scratch(
                 .enumerate()
             {
                 if batch.overflow_mask & (1 << lane) != 0 {
-                    // The narrow kernels under the 128-bit rules report where
-                    // a local lane saturated: the full-matrix output order
-                    // needs nothing else (see `record_saturation_column`).
+                    // The narrow kernels report where a local lane
+                    // saturated: the full-matrix output order needs nothing
+                    // else (see `record_saturation_column`).
                     // These kernels add no query bias to adjusted lanes; the
                     // scalar model does, so such lanes keep the model.
                     if let Some(columns) = narrow_saturation
@@ -3451,11 +3451,9 @@ fn assign_stats(hsp: &mut Hsp, kind: stat_full::StatKind, r: &stat_full::StatRes
 ///
 /// The 32-bit tier has no saturation, so the scalar recurrence is exactly the
 /// tier (upstream runs it with one channel too). The narrow tiers take this
-/// path where the narrow traceback kernel follows the 128-bit rules
-/// (`portable_narrow_kernel_selected`), with those promotion rules
-/// (`banded_stat_target`); on AVX2 hosts they keep the kernel under the AVX2
-/// port's rules. Targets are processed, promoted and reported in input order, as by
-/// the lane batches.
+/// path too, with the narrow traceback kernel's promotion rules
+/// (`banded_stat_target`). Targets are processed, promoted and reported in
+/// input order, as by the lane batches.
 fn banded_stat_swipe(
     subject_begin: &[DpTarget],
     overflow: &mut TargetVec,
@@ -3469,7 +3467,6 @@ fn banded_stat_swipe(
         || p.flags.any(Flags::FULL_MATRIX)
         || p.flags.any(Flags::SEMI_GLOBAL)
         || !p.v.only(NO_TRACEBACK)
-        || (score_bin < 2 && !portable_narrow_kernel_selected())
         || (!bias.is_empty() && bias.len() < p.query.len())
         || subject_begin.iter().any(|t| t.matrix_scale() < 1)
     {
@@ -3675,13 +3672,7 @@ fn scalar_lane_plan(
         return Some(ScalarLane::Run(ScalarTable::Word));
     }
     // The narrow-tier rules below (gap limits, bias overflow, saturation at
-    // 255/65535) are the narrow kernel's 128-bit rules. On AVX2 hosts the
-    // narrow tiers follow the upstream AVX2 port's rules instead, which
-    // saturate the bias add and promote differently; a lone target must then
-    // use that kernel too, or the result would depend on batch composition.
-    if !portable_narrow_kernel_selected() {
-        return None;
-    }
+    // 255/65535) are the narrow kernel's rules, the same at every level.
     let full = target.d_begin + target.subject.len() as i32 - 1 <= 0
         && target.d_end >= query.len() as i32;
     if semi_global || !full || (!cbs.is_empty() && cbs.len() < query.len()) {
@@ -3720,15 +3711,6 @@ fn scalar_lane_plan(
         }
     }
     Some(ScalarLane::Run(ScalarTable::Byte))
-}
-
-/// Whether the narrow SWIPE traceback tiers follow the 128-bit kernel's
-/// rules (`simd_trace_narrow::Rules::Lane128`): every host but AVX2 ones,
-/// which keep the upstream AVX2 port's rules. Without a SIMD level (e.g.
-/// `DIAMOND_SIMD=generic`) the scalar model of those rules
-/// (`scalar_lane_plan`) stands in for the kernel.
-fn portable_narrow_kernel_selected() -> bool {
-    !crate::util::simd::avx2()
 }
 
 /// Whether no SWIPE kernel can run on this host (no SIMD level, e.g.
@@ -5372,9 +5354,6 @@ mod tests {
         if !simd_trace_narrow::available() {
             return;
         }
-        if !portable_narrow_kernel_selected() {
-            return;
-        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
         let byte_table: [i32; 32 * 32] = std::array::from_fn(|k| i32::from(matrix.matrix8()[k]));
         let mut state = 0xfeed_beef_u64;
@@ -5580,23 +5559,6 @@ mod tests {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
-        if !portable_narrow_kernel_selected() {
-            // Round 4 R4-3: on AVX2 hosts the narrow tiers run the AVX2 port,
-            // whose bias saturation and promotion rules differ; a lone target
-            // must take that kernel, not the scalar replacement.
-            let query: Vec<Letter> = vec![0, 1, 2, 3];
-            let target = simd_trace::TraceTarget {
-                subject: &query,
-                d_begin: -3,
-                d_end: 4,
-                matrix: None,
-                matrix_scale: 1,
-            };
-            for bin in 0..2 {
-                assert!(scalar_lane_plan(&query, &target, &matrix, &[], bin, false).is_none());
-            }
-            return;
-        }
         let byte_table: [i32; 32 * 32] = std::array::from_fn(|k| i32::from(matrix.matrix8()[k]));
         let mut state = 0x5ca1_ab1e_u64;
         let mut next = || {
@@ -6088,7 +6050,7 @@ mod tests {
     /// model's.
     #[test]
     fn narrow_trace_saturation_column_matches_model() {
-        if !simd_trace_narrow::available() || !portable_narrow_kernel_selected() {
+        if !simd_trace_narrow::available() {
             return;
         }
         let sm = ScoreMatrix::new("blosum62", 11, 1, 0, 1, 0).unwrap();

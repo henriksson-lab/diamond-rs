@@ -5,10 +5,14 @@
 //! A batch has one lane per target: `I8_LANES` byte or `I16_LANES` word
 //! lanes of the level that runs it (16/8 with NEON or SSE4.1, 32/16 with
 //! AVX2), so the callers form the same batches as before the kernels were
-//! merged (AUDIT_DECISIONS, SIMD migration round 6). The traceback tiers
-//! follow one of two promotion rule sets ([`Rules`]): AVX2 hosts keep the
-//! rules of the upstream AVX2 port they ran before, the other hosts those of
-//! the 128-bit kernel (and of the scalar model `swipe::scalar_lane_plan`).
+//! merged (AUDIT_DECISIONS, SIMD migration round 6). Every level follows the
+//! promotion rules of the former 128-bit (SSE4.1/NEON) kernel, which the
+//! scalar model `swipe::scalar_lane_plan` also follows: a byte lane whose
+//! substitution score plus query bias leaves the byte range is promoted, the
+//! end cell's row is tracked in word lanes, saturation columns are reported
+//! and the transcript has one entry per cell (AUDIT_DECISIONS,
+//! "CPU-independent traceback rules"; AVX2 hosts used to keep the rules of
+//! the upstream AVX2 port).
 
 use super::simd_trace::TraceTarget;
 use crate::basic::packed_transcript::EditOperation;
@@ -20,49 +24,16 @@ use crate::util::simd::level::{self, SimdKernel, SimdLevel, MAX_I8_LANES};
 pub struct NarrowTraceBatch {
     pub results: Vec<SwResult>,
     pub overflow_mask: u32,
-    /// Local tiers under [`Rules::Lane128`]: per lane, the 1-based subject
-    /// column in which a cell first reached the lane maximum (0: never). A
-    /// lane saturates exactly there, so this is the column
-    /// `full_matrix_output_order` needs. `None` under [`Rules::Avx2Port`],
-    /// whose kernel did not report it.
-    pub saturation_columns: Option<[u32; MAX_I8_LANES]>,
+    /// Local tiers: per lane, the 1-based subject column in which a cell
+    /// first reached the lane maximum (0: never). A lane saturates exactly
+    /// there, so this is the column `full_matrix_output_order` needs.
+    pub saturation_columns: [u32; MAX_I8_LANES],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarrowScores {
     pub scores: Vec<i32>,
     pub overflow_mask: u32,
-}
-
-/// Promotion rules of the narrow traceback tiers. Wherever neither rule
-/// promotes a lane, both give the same result (score, end cell, transcript).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Rules {
-    /// The 128-bit (SSE4.1/NEON) kernel's rules, also modelled by the scalar
-    /// paths: a byte lane whose substitution score plus query bias leaves the
-    /// byte range is promoted; the end cell's row is tracked in word lanes;
-    /// saturation columns are reported; one transcript entry per cell.
-    Lane128,
-    /// The rules of the structural port of upstream's AVX2 `banded_swipe.h`
-    /// that AVX2 hosts ran: the bias add saturates silently; a batch whose
-    /// row counter (query rows in a full matrix, band rows otherwise) does
-    /// not fit the lane type (more than 255 / 65535 rows) is promoted as a
-    /// whole; targets with an empty band are accepted (they score 0); runs
-    /// of equal operations are merged in the transcript (upstream's
-    /// `push_operation_run`; the printed transcript differs only for two
-    /// adjacent insertion runs, which `traceback_hsp` keeps apart).
-    Avx2Port,
-}
-
-impl Rules {
-    /// The rules of the kernel this host ran before the merge.
-    fn host() -> Rules {
-        if crate::util::simd::avx2() {
-            Rules::Avx2Port
-        } else {
-            Rules::Lane128
-        }
-    }
 }
 
 const ACTIVE: i8 = 1;
@@ -88,11 +59,11 @@ pub fn available() -> bool {
     level::has_vector_level()
 }
 
-fn valid(query: &[Letter], targets: &[TraceTarget<'_>], cbs: &[i8], lanes: usize, rules: Rules) -> bool {
+fn valid(query: &[Letter], targets: &[TraceTarget<'_>], cbs: &[i8], lanes: usize) -> bool {
     !targets.is_empty()
         && targets.len() <= lanes
         && (cbs.is_empty() || cbs.len() >= query.len())
-        && (rules == Rules::Avx2Port || targets.iter().all(|t| t.d_end > t.d_begin))
+        && targets.iter().all(|t| t.d_end > t.d_begin)
 }
 
 /// Byte-tier traceback of one batch (at most `lane_width(0)` targets).
@@ -103,13 +74,11 @@ pub fn trace_batch_i8(
     cbs: &[i8],
     semi_global: bool,
 ) -> Option<NarrowTraceBatch> {
-    let rules = Rules::host();
-    if !available() || !valid(query, targets, cbs, level::best_i8_lanes(), rules) {
+    if !available() || !valid(query, targets, cbs, level::best_i8_lanes()) {
         return None;
     }
     Some(level::dispatch(TraceKernel::<i8> {
         args: Args { query, targets, matrix, cbs, semi_global },
-        rules,
         tier: std::marker::PhantomData,
     }))
 }
@@ -122,13 +91,11 @@ pub fn trace_batch_i16(
     cbs: &[i8],
     semi_global: bool,
 ) -> Option<NarrowTraceBatch> {
-    let rules = Rules::host();
-    if !available() || !valid(query, targets, cbs, level::best_i16_lanes(), rules) {
+    if !available() || !valid(query, targets, cbs, level::best_i16_lanes()) {
         return None;
     }
     Some(level::dispatch(TraceKernel::<i16> {
         args: Args { query, targets, matrix, cbs, semi_global },
-        rules,
         tier: std::marker::PhantomData,
     }))
 }
@@ -141,7 +108,7 @@ pub fn score_batch_i8(
     cbs: &[i8],
     semi_global: bool,
 ) -> Option<NarrowScores> {
-    if !available() || !valid(query, targets, cbs, level::best_i8_lanes(), Rules::Lane128) {
+    if !available() || !valid(query, targets, cbs, level::best_i8_lanes()) {
         return None;
     }
     Some(level::dispatch(ScoreKernel::<i8> {
@@ -158,7 +125,7 @@ pub fn score_batch_i16(
     cbs: &[i8],
     semi_global: bool,
 ) -> Option<NarrowScores> {
-    if !available() || !valid(query, targets, cbs, level::best_i16_lanes(), Rules::Lane128) {
+    if !available() || !valid(query, targets, cbs, level::best_i16_lanes()) {
         return None;
     }
     Some(level::dispatch(ScoreKernel::<i16> {
@@ -179,7 +146,6 @@ struct Args<'a, 't> {
 
 struct TraceKernel<'a, 't, T> {
     args: Args<'a, 't>,
-    rules: Rules,
     tier: std::marker::PhantomData<T>,
 }
 
@@ -189,9 +155,9 @@ impl<T: Tier> SimdKernel for TraceKernel<'_, '_, T> {
     #[inline(always)]
     fn run<L: SimdLevel>(self, level: L) -> NarrowTraceBatch {
         if self.args.semi_global {
-            trace_core::<L, T, true>(level, self.rules, self.args)
+            trace_core::<L, T, true>(level, self.args)
         } else {
-            trace_core::<L, T, false>(level, self.rules, self.args)
+            trace_core::<L, T, false>(level, self.args)
         }
     }
 }
@@ -963,37 +929,12 @@ fn rows_unmasked<L: SimdLevel, T: Tier, const SEMI_GLOBAL: bool, const CBS: bool
 #[inline(always)]
 fn trace_core<L: SimdLevel, T: Tier, const SEMI_GLOBAL: bool>(
     l: L,
-    rules: Rules,
     args: Args<'_, '_>,
 ) -> NarrowTraceBatch {
     let Args { query, targets, matrix, cbs, .. } = args;
     let lanes = targets.len();
     let pad = T::lanes::<L>();
     let (band, i0, subject_start, band_offset, cols) = geometry(query.len(), targets);
-    if rules == Rules::Avx2Port {
-        if band == 0 {
-            return NarrowTraceBatch {
-                results: vec![SwResult::default(); lanes],
-                overflow_mask: 0,
-                saturation_columns: None,
-            };
-        }
-        // Upstream's full_swipe row counter counts query rows, the banded
-        // one band rows; a batch whose counter would wrap the lane type is
-        // promoted as a whole.
-        let full_matrix = targets.iter().all(|target| {
-            target.d_begin == -(target.subject.len() as i32 - 1) && target.d_end == query.len() as i32
-        });
-        let counter_rows = if full_matrix { query.len() } else { band };
-        let counter_limit = (T::MAX.into() as usize) * 2 + 1;
-        if counter_rows > counter_limit {
-            return NarrowTraceBatch {
-                results: vec![SwResult::default(); lanes],
-                overflow_mask: u32::MAX >> (32 - lanes),
-                saturation_columns: None,
-            };
-        }
-    }
     let delta = if SEMI_GLOBAL { T::default() } else { T::MIN };
     let zero = T::splat(l, delta);
     let none = T::splat(l, T::default());
@@ -1021,8 +962,8 @@ fn trace_core<L: SimdLevel, T: Tier, const SEMI_GLOBAL: bool>(
     let mut used = [T::default(); MAX_I8_LANES];
     used[..lanes].fill(T::from_i8(-1));
     let used_v = T::load(l, &used);
-    // Byte lanes whose score plus bias leaves the byte range (`Lane128`).
-    let bias_check = T::BIAS_OVERFLOWS && !cbs.is_empty() && rules == Rules::Lane128;
+    // Byte lanes whose score plus bias leaves the byte range are promoted.
+    let bias_check = T::BIAS_OVERFLOWS && !cbs.is_empty();
     // Row indices of the column maximum are kept in word lanes.
     let row_counter = band < i16::MAX as usize;
     let saturated = T::splat(l, T::MAX);
@@ -1241,12 +1182,11 @@ fn trace_core<L: SimdLevel, T: Tier, const SEMI_GLOBAL: bool>(
         &best_i,
         &best_j,
         overflow_mask,
-        rules == Rules::Avx2Port,
     );
     NarrowTraceBatch {
         results,
         overflow_mask: overflow_mask | promote,
-        saturation_columns: (rules == Rules::Lane128).then_some(saturation_columns),
+        saturation_columns,
     }
 }
 /// Trace column stride. A column holds at most `min(band, qlen)` live cells
@@ -1385,7 +1325,6 @@ fn finish_results<const SEMI_GLOBAL: bool>(
     best_i: &[usize],
     best_j: &[usize],
     overflow_mask: u32,
-    merge_runs: bool,
 ) -> (Vec<SwResult>, u32) {
     let mut promote = 0u32;
     let results = targets
@@ -1439,7 +1378,7 @@ fn finish_results<const SEMI_GLOBAL: bool>(
                         boundary_gap = true;
                         break;
                     }
-                    push_operation(&mut operations, EditOperation::Insertion, n, merge_runs);
+                    operations.push((EditOperation::Insertion, n));
                     out.gap_openings += 1;
                     out.gaps += n;
                     out.length += n;
@@ -1467,7 +1406,7 @@ fn finish_results<const SEMI_GLOBAL: bool>(
                         boundary_gap = true;
                         break;
                     }
-                    push_operation(&mut operations, EditOperation::Deletion, n, merge_runs);
+                    operations.push((EditOperation::Deletion, n));
                     out.gap_openings += 1;
                     out.gaps += n;
                     out.length += n;
@@ -1486,10 +1425,10 @@ fn finish_results<const SEMI_GLOBAL: bool>(
                             + cbs.get(qpos).copied().unwrap_or(0) as i32
                     };
                     if query[i - 1] & LETTER_MASK == target.subject[j - 1] & LETTER_MASK {
-                        push_operation(&mut operations, EditOperation::Match, 1, merge_runs);
+                        operations.push((EditOperation::Match, 1));
                         out.identities += 1;
                     } else {
-                        push_operation(&mut operations, EditOperation::Substitution, 1, merge_runs);
+                        operations.push((EditOperation::Substitution, 1));
                         out.mismatches += 1;
                     }
                     out.length += 1;
@@ -1599,7 +1538,7 @@ fn trace_semi_global_i32_impl(
     force_checkpoint: bool,
 ) -> Option<SwResult> {
     let targets = std::slice::from_ref(target);
-    if !valid(query, targets, cbs, 1, Rules::Lane128) {
+    if !valid(query, targets, cbs, 1) {
         return None;
     }
     let (band, i0, subject_start, _band_offset, cols) = geometry(query.len(), targets);
@@ -1664,7 +1603,6 @@ fn trace_semi_global_i32_impl(
             &[best.i],
             &[best.j],
             0,
-            false,
         )
     } else {
         let mut checkpoints = Checkpoints {
@@ -1703,7 +1641,6 @@ fn trace_semi_global_i32_impl(
             &[best.i],
             &[best.j],
             0,
-            false,
         )
     };
     (promote == 0).then(|| results.pop().unwrap_or_default())
@@ -1913,21 +1850,6 @@ impl TraceFlags for CheckpointTrace<'_, '_, '_> {
 }
 
 
-/// Appends a transcript entry; with `merge`, a run of the same operation as
-/// the last entry extends it (upstream AVX2 port, `Rules::Avx2Port`).
-#[inline]
-fn push_operation(operations: &mut Vec<(EditOperation, i32)>, op: EditOperation, count: i32, merge: bool) {
-    if merge {
-        if let Some((last, total)) = operations.last_mut() {
-            if *last == op {
-                *total += count;
-                return;
-            }
-        }
-    }
-    operations.push((op, count));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1935,8 +1857,8 @@ mod tests {
     use crate::stats::cbs::TargetMatrix;
     use crate::util::simd::level::testing::{test_levels, TestLevel};
 
-    fn trace_at<T: Tier>(level: TestLevel, rules: Rules, args: Args<'_, '_>) -> NarrowTraceBatch {
-        level.run(TraceKernel::<T> { args, rules, tier: std::marker::PhantomData })
+    fn trace_at<T: Tier>(level: TestLevel, args: Args<'_, '_>) -> NarrowTraceBatch {
+        level.run(TraceKernel::<T> { args, tier: std::marker::PhantomData })
     }
 
     fn score_at<T: Tier>(level: TestLevel, args: Args<'_, '_>) -> NarrowScores {
@@ -1992,7 +1914,7 @@ mod tests {
         )
     }
 
-    fn key(batch: &NarrowTraceBatch) -> (Vec<(i32, i32, i32, i32, i32, Vec<(EditOperation, i32)>)>, u32, Option<[u32; 32]>) {
+    fn key(batch: &NarrowTraceBatch) -> (Vec<(i32, i32, i32, i32, i32, Vec<(EditOperation, i32)>)>, u32, [u32; 32]) {
         (
             batch
                 .results
@@ -2081,11 +2003,7 @@ mod tests {
                         1,
                         &mut TracebackScratch::default(),
                     );
-                    if Rules::host() == Rules::Avx2Port {
-                        assert_eq!(summary(&got.results[lane]), summary(&expected));
-                    } else {
-                        assert_same(&got.results[lane], &expected);
-                    }
+                    assert_same(&got.results[lane], &expected);
                 }
             }
         }
@@ -2176,22 +2094,16 @@ mod tests {
                     for chunk in (0..count).collect::<Vec<_>>().chunks(lanes) {
                         let batch = &targets[chunk[0]..chunk[0] + chunk.len()];
                         let args = Args { query: &query, targets: batch, matrix: &matrix, cbs: &cbs, semi_global: false };
-                        for rules in [Rules::Lane128, Rules::Avx2Port] {
-                            let got = if bin == 0 {
-                                trace_at::<i8>(level, rules, args)
-                            } else {
-                                trace_at::<i16>(level, rules, args)
-                            };
-                            for (k, &lane) in chunk.iter().enumerate() {
-                                if got.overflow_mask & (1 << k) != 0 {
-                                    continue;
-                                }
-                                if rules == Rules::Lane128 {
-                                    assert_same(&got.results[k], &expected[lane]);
-                                } else {
-                                    assert_eq!(summary(&got.results[k]), summary(&expected[lane]));
-                                }
+                        let got = if bin == 0 {
+                            trace_at::<i8>(level, args)
+                        } else {
+                            trace_at::<i16>(level, args)
+                        };
+                        for (k, &lane) in chunk.iter().enumerate() {
+                            if got.overflow_mask & (1 << k) != 0 {
+                                continue;
                             }
+                            assert_same(&got.results[k], &expected[lane]);
                         }
                     }
                 }
@@ -2199,14 +2111,15 @@ mod tests {
         }
     }
 
-    /// Every level gives the batch result of `Portable` of its width under
-    /// both rule sets (results, transcripts, overflow lanes, saturation
-    /// columns), for local and semi-global batches with query bias (also
-    /// outside the byte range), adjusted matrices with gap scales, masked
-    /// letters, empty and overhanging bands and saturating targets; the two
-    /// rule sets agree on every lane neither promotes.
+    /// Every level gives the batch result of `Portable` of its width
+    /// (results, transcripts, overflow lanes, saturation columns), for local
+    /// and semi-global batches with query bias (also outside the byte
+    /// range), adjusted matrices with gap scales, masked letters,
+    /// overhanging bands and saturating targets; and every lane that is not
+    /// promoted has the same result at both widths (`Portable<16>` and
+    /// `Portable<32>`, the AVX2 lane layout).
     #[test]
-    fn every_level_matches_portable_under_both_rules() {
+    fn every_level_matches_portable() {
         let mut next = rng(0x6a09_e667_f3bc_c908);
         let matrices = [
             ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap(),
@@ -2254,14 +2167,12 @@ mod tests {
             let full = case % 3 == 0;
             let targets: Vec<TraceTarget<'_>> = subjects
                 .iter()
-                .enumerate()
-                .map(|(lane, s)| {
+                .map(|s| {
                     let (d_begin, d_end) = if full {
                         (-(s.len() as i32 - 1), qlen as i32)
                     } else {
                         let b = (next() % 60) as i32 - 30;
-                        // An empty band now and then (accepted by the AVX2 port's rules only).
-                        let w = if case % 7 == 6 && lane == 3 { 0 } else { 1 + (next() % 70) as i32 };
+                        let w = 1 + (next() % 70) as i32;
                         (b, b + w)
                     };
                     let pick = next() % 5;
@@ -2280,34 +2191,32 @@ mod tests {
                     let count = 1 + next() as usize % lanes;
                     let batch = &targets[..count];
                     let args = Args { query: &query, targets: batch, matrix, cbs: &cbs, semi_global: semi };
-                    let empty_band = batch.iter().any(|t| t.d_end <= t.d_begin);
-                    let mut by_rules = Vec::new();
-                    for rules in [Rules::Lane128, Rules::Avx2Port] {
-                        // Byte sums outside the byte range promote under the
-                        // 128-bit rules; the AVX2 port saturates them and its
-                        // walk then fails ("Traceback error.", as before the
-                        // merge; CBS biases stay far inside the range).
-                        let wide_bias = case % 4 == 2 && bin == 0 && rules == Rules::Avx2Port;
-                        if (empty_band && rules == Rules::Lane128) || wide_bias {
-                            by_rules.push(None);
-                            continue;
-                        }
-                        let (got, want) = if bin == 0 {
-                            (trace_at::<i8>(level, rules, args), trace_at::<i8>(level.reference(), rules, args))
-                        } else {
-                            (trace_at::<i16>(level, rules, args), trace_at::<i16>(level.reference(), rules, args))
-                        };
-                        assert_eq!(key(&got), key(&want), "case {case} bin {bin} {level:?} {rules:?}");
-                        by_rules.push(Some(got));
-                    }
-                    if let [Some(lane128), Some(avx2)] = &by_rules[..] {
-                        for k in 0..count {
+                    let (got, want) = if bin == 0 {
+                        (trace_at::<i8>(level, args), trace_at::<i8>(level.reference(), args))
+                    } else {
+                        (trace_at::<i16>(level, args), trace_at::<i16>(level.reference(), args))
+                    };
+                    assert_eq!(key(&got), key(&want), "case {case} bin {bin} {level:?}");
+                    // The same lanes in the other width's batches.
+                    let other = if level.i8_lanes() == 16 { TestLevel::Portable32 } else { TestLevel::Portable16 };
+                    let other_lanes = if bin == 0 { other.i8_lanes() } else { other.i8_lanes() / 2 };
+                    for start in (0..count).step_by(other_lanes) {
+                        let end = count.min(start + other_lanes);
+                        let args = Args { targets: &batch[start..end], ..args };
+                        let wide = if bin == 0 { trace_at::<i8>(other, args) } else { trace_at::<i16>(other, args) };
+                        for k in start..end {
                             let bit = 1 << k;
-                            if (lane128.overflow_mask | avx2.overflow_mask) & bit != 0 {
+                            if (got.overflow_mask & bit) != 0 || (wide.overflow_mask & (1 << (k - start))) != 0 {
+                                assert_eq!(
+                                    got.overflow_mask & bit != 0,
+                                    wide.overflow_mask & (1 << (k - start)) != 0,
+                                    "case {case} lane {k}: promotion depends on the batch"
+                                );
                                 promoted += 1;
                                 continue;
                             }
-                            assert_eq!(summary(&lane128.results[k]), summary(&avx2.results[k]), "case {case} lane {k}");
+                            assert_same(&got.results[k], &wide.results[k - start]);
+                            assert_eq!(got.saturation_columns[k], wide.saturation_columns[k - start]);
                             compared[bin] += 1;
                         }
                     }
@@ -2315,45 +2224,6 @@ mod tests {
             }
         }
         assert!(compared[0] > 500 && compared[1] > 500 && promoted > 100, "{compared:?} {promoted}");
-    }
-
-    /// The AVX2 port's rules: a byte batch whose row counter would wrap is
-    /// promoted as a whole (no saturation columns), a target with an empty
-    /// band scores 0, and equal operations are merged.
-    #[test]
-    fn avx2_port_rules() {
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
-        let mut next = rng(0x3c6e_f372_fe94_f82b);
-        let query: Vec<Letter> = (0..300).map(|_| (next() % 20) as Letter).collect();
-        let subject = query[100..130].to_vec();
-        let target = TraceTarget {
-            subject: &subject,
-            d_begin: -(subject.len() as i32 - 1),
-            d_end: query.len() as i32,
-            matrix: None,
-            matrix_scale: 1,
-        };
-        let args = Args { query: &query, targets: &[target], matrix: &matrix, cbs: &[], semi_global: false };
-        for level in test_levels() {
-            let avx2 = trace_at::<i8>(level, Rules::Avx2Port, args);
-            assert_eq!(avx2.overflow_mask, 1);
-            assert_eq!(avx2.saturation_columns, None);
-            let lane128 = trace_at::<i8>(level, Rules::Lane128, args);
-            assert_eq!(lane128.overflow_mask, 0);
-            assert_eq!((lane128.results[0].query_begin, lane128.results[0].query_end), (100, 130));
-            assert_eq!(lane128.results[0].operations, vec![(EditOperation::Match, 1); 30]);
-            let word = trace_at::<i16>(level, Rules::Avx2Port, args);
-            assert_eq!(word.overflow_mask, 0);
-            assert_eq!(word.results[0].operations, [(EditOperation::Match, 30)]);
-            assert_eq!(summary(&word.results[0]), summary(&lane128.results[0]));
-
-            let empty = TraceTarget { d_begin: 5, d_end: 5, ..target };
-            let args = Args { targets: &[empty, target], ..args };
-            let word = trace_at::<i16>(level, Rules::Avx2Port, args);
-            assert_eq!(word.overflow_mask, 0);
-            assert_eq!(word.results[0].score, 0);
-            assert_eq!(word.results[1].operations, [(EditOperation::Match, 30)]);
-        }
     }
 
     #[test]

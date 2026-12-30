@@ -20,11 +20,13 @@ pub struct TraceBatch {
     pub overflow_mask: u32,
 }
 
-#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+/// The traceback tiers at the dispatched level against the scalar oracle
+/// (AVX2-only tests before the traceback rules became CPU-independent; they
+/// now run at every vector level).
+#[cfg(test)]
 mod tests {
-    use super::super::simd_trace_i32::{
-        score_adjusted_batch as score_adjusted_batch_avx2, trace_batch as trace_batch_avx2,
-    };
+    use super::super::simd_trace_i32::{score_adjusted_batch, trace_batch};
+    use crate::util::simd::level;
     use super::*;
     use crate::basic::packed_transcript::EditOperation;
     use crate::basic::value::SEED_MASK;
@@ -35,7 +37,7 @@ mod tests {
 
     /// The traceback tier of SWIPE score bin `score_bin`: the narrow kernels
     /// for bins 0 and 1, the 32-bit batch for bin 2.
-    fn trace_batch_tier_avx2(
+    fn trace_batch_tier(
         query: &[Letter],
         targets: &[TraceTarget<'_>],
         score_matrix: &ScoreMatrix,
@@ -47,7 +49,7 @@ mod tests {
             0 => super::super::simd_trace_narrow::trace_batch_i8(query, targets, score_matrix, query_cbs, semi_global),
             1 => super::super::simd_trace_narrow::trace_batch_i16(query, targets, score_matrix, query_cbs, semi_global),
             _ => {
-                return trace_batch_avx2(query, targets, score_matrix, query_cbs)
+                return trace_batch(query, targets, score_matrix, query_cbs)
                     .map(|results| TraceBatch { results, overflow_mask: 0 })
             }
         };
@@ -104,8 +106,7 @@ mod tests {
 
     #[test]
     fn randomized_traceback_matches_scalar() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -142,7 +143,7 @@ mod tests {
                     matrix_scale: 1,
                 })
                 .collect();
-            let got = trace_batch_avx2(&query, &targets, &matrix, &cbs).unwrap();
+            let got = trace_batch(&query, &targets, &matrix, &cbs).unwrap();
             for lane in 0..count {
                 let mut scratch = TracebackScratch::default();
                 let expected = banded_sw_cbs_range(
@@ -188,7 +189,7 @@ mod tests {
 
     #[test]
     fn avx2_trace_treats_seed_mask_as_lookup_only_metadata() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -211,9 +212,9 @@ mod tests {
                 matrix_scale: 1,
             },
         ];
-        let scored = score_adjusted_batch_avx2(&query, &targets, &matrix, &[]).unwrap();
+        let scored = score_adjusted_batch(&query, &targets, &matrix, &[]).unwrap();
         assert_eq!(scored[0], scored[1]);
-        let traced = trace_batch_avx2(&query, &targets, &matrix, &[]).unwrap();
+        let traced = trace_batch(&query, &targets, &matrix, &[]).unwrap();
         assert_sw_result_eq(&traced[0], &traced[1], "plain vs SEED_MASK");
 
         let adjusted = TargetMatrix::new(
@@ -227,9 +228,9 @@ mod tests {
             matrix: Some(&adjusted),
             ..target
         });
-        let scored = score_adjusted_batch_avx2(&query, &adjusted_targets, &matrix, &[]).unwrap();
+        let scored = score_adjusted_batch(&query, &adjusted_targets, &matrix, &[]).unwrap();
         assert_eq!(scored[0], scored[1]);
-        let traced = trace_batch_avx2(&query, &adjusted_targets, &matrix, &[]).unwrap();
+        let traced = trace_batch(&query, &adjusted_targets, &matrix, &[]).unwrap();
         assert_sw_result_eq(
             &traced[0],
             &traced[1],
@@ -239,7 +240,7 @@ mod tests {
 
     #[test]
     fn randomized_narrow_traceback_matches_scalar() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -249,7 +250,7 @@ mod tests {
             (state >> 32) as u32
         };
         for score_bin in [0usize, 1] {
-            let max_lanes = if score_bin == 0 { 32 } else { 16 };
+            let max_lanes = super::super::simd_trace_narrow::lane_width(score_bin);
             for case in 0..48 {
                 let qlen = 8 + next() as usize % 37;
                 let query: Vec<Letter> = (0..qlen)
@@ -299,7 +300,7 @@ mod tests {
                         matrix_scale: 1,
                     })
                     .collect();
-                let got = trace_batch_tier_avx2(&query, &targets, &matrix, &cbs, score_bin, false)
+                let got = trace_batch_tier(&query, &targets, &matrix, &cbs, score_bin, false)
                     .expect("AVX2 narrow tier");
                 for lane in 0..count {
                     if got.overflow_mask & (1 << lane) != 0 {
@@ -329,7 +330,7 @@ mod tests {
 
     #[test]
     fn narrow_overflow_promotes_to_exact_next_tier() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -349,9 +350,9 @@ mod tests {
             matrix: None,
             matrix_scale: 1,
         };
-        let byte = trace_batch_tier_avx2(&query, &[target], &matrix, &[], 0, false).unwrap();
+        let byte = trace_batch_tier(&query, &[target], &matrix, &[], 0, false).unwrap();
         assert_eq!(byte.overflow_mask, 1);
-        let word = trace_batch_tier_avx2(&query, &[target], &matrix, &[], 1, false).unwrap();
+        let word = trace_batch_tier(&query, &[target], &matrix, &[], 1, false).unwrap();
         assert_eq!(word.overflow_mask, 0);
         let mut scratch = TracebackScratch::default();
         let expected =
@@ -368,9 +369,9 @@ mod tests {
             matrix: None,
             matrix_scale: 1,
         };
-        let word = trace_batch_tier_avx2(&query, &[target], &matrix, &[], 1, false).unwrap();
+        let word = trace_batch_tier(&query, &[target], &matrix, &[], 1, false).unwrap();
         assert_eq!(word.overflow_mask, 1);
-        let exact = trace_batch_tier_avx2(&query, &[target], &matrix, &[], 2, false).unwrap();
+        let exact = trace_batch_tier(&query, &[target], &matrix, &[], 2, false).unwrap();
         assert_eq!(exact.overflow_mask, 0);
         let mut scratch = TracebackScratch::default();
         let expected =
@@ -380,7 +381,7 @@ mod tests {
 
     #[test]
     fn narrow_traceback_preserves_equal_score_tie_coordinates() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -408,7 +409,7 @@ mod tests {
             .collect();
         for score_bin in [0, 1] {
             let got =
-                trace_batch_tier_avx2(&query, &targets, &matrix, &[], score_bin, false).unwrap();
+                trace_batch_tier(&query, &targets, &matrix, &[], score_bin, false).unwrap();
             assert_eq!(got.overflow_mask, 0);
             for lane in 0..targets.len() {
                 let mut scratch = TracebackScratch::default();
@@ -434,8 +435,7 @@ mod tests {
 
     #[test]
     fn adjusted_score_avx2_matches_scalar_with_lane_scales() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -474,7 +474,7 @@ mod tests {
                 matrix_scale: 1 + lane as i32 % 2,
             })
             .collect();
-        let got = score_adjusted_batch_avx2(&query, &targets, &matrix, &[]).unwrap();
+        let got = score_adjusted_batch(&query, &targets, &matrix, &[]).unwrap();
         for lane in 0..targets.len() {
             let mut scratch = TracebackScratch::default();
             let expected = banded_sw_cbs_range(
@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn adjusted_narrow_mixed_lanes_match_scalar_score_and_trace() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -553,6 +553,9 @@ mod tests {
                     })
                     .collect();
                 for score_bin in [0usize, 1] {
+                    // A batch of the dispatched level's width.
+                    let width = super::super::simd_trace_narrow::lane_width(score_bin);
+                    let targets = &targets[..targets.len().min(width)];
                     let scores = if score_bin == 0 {
                         super::super::simd_trace_narrow::score_batch_i8(
                             &query, &targets, &matrix, &cbs, false,
@@ -589,7 +592,7 @@ mod tests {
                     // lanes together; only full-matrix SWIPE rejects an
                     // adjusted traceback.
                     let traced =
-                        trace_batch_tier_avx2(&query, &targets, &matrix, &cbs, score_bin, false)
+                        trace_batch_tier(&query, &targets, &matrix, &cbs, score_bin, false)
                             .unwrap();
                     for lane in 0..targets.len() {
                         if traced.overflow_mask & (1 << lane) != 0 {
@@ -702,7 +705,7 @@ mod tests {
 
     #[test]
     fn adjusted_score_saturation_promotes_through_both_bins() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 100_000).unwrap();
@@ -747,13 +750,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(word_score.overflow_mask, 1);
-        let exact = score_adjusted_batch_avx2(&query, &[target], &matrix, &[]).unwrap();
+        let exact = score_adjusted_batch(&query, &[target], &matrix, &[]).unwrap();
         assert_eq!(exact[0], 70_000);
     }
 
     #[test]
     fn semi_global_narrow_trace_and_adjusted_score_use_delta_zero() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -774,7 +777,7 @@ mod tests {
             matrix: None,
             matrix_scale: 1,
         };
-        let local = trace_batch_tier_avx2(&query, &[target], &matrix, &[], 0, false).unwrap();
+        let local = trace_batch_tier(&query, &[target], &matrix, &[], 0, false).unwrap();
         assert_eq!(local.overflow_mask, 0);
         let expected_local = banded_sw_cbs_range(
             &query,
@@ -824,15 +827,15 @@ mod tests {
             matrix_scale: 1,
         };
         let semi =
-            trace_batch_tier_avx2(&trace_query, &[trace_target], &matrix, &[], 0, true).unwrap();
+            trace_batch_tier(&trace_query, &[trace_target], &matrix, &[], 0, true).unwrap();
         assert_eq!(semi.overflow_mask, 0);
         assert_eq!(semi.results[0].score, 55);
-        assert_eq!(semi.results[0].operations, vec![(EditOperation::Match, 5)]);
+        assert_eq!(coalesced_operations(&semi.results[0].operations), vec![(EditOperation::Match, 5)]);
         let adjusted_trace_target = TraceTarget {
             matrix: Some(&adjusted),
             ..trace_target
         };
-        let adjusted_trace = trace_batch_tier_avx2(
+        let adjusted_trace = trace_batch_tier(
             &trace_query,
             &[adjusted_trace_target],
             &matrix,
@@ -875,7 +878,7 @@ mod tests {
 
     #[test]
     fn local_narrow_trace_stops_at_nonzero_alignment_start() {
-        if !crate::util::simd::avx2() {
+        if !level::has_vector_level() {
             return;
         }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
@@ -904,7 +907,7 @@ mod tests {
 
         for score_bin in [0, 1] {
             let got =
-                trace_batch_tier_avx2(&query, &[target], &matrix, &[], score_bin, false).unwrap();
+                trace_batch_tier(&query, &[target], &matrix, &[], score_bin, false).unwrap();
             assert_eq!(got.overflow_mask, 0);
             assert_sw_result_eq(
                 &got.results[0],

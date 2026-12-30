@@ -5787,3 +5787,88 @@ Counts (non-test lines = before the test module):
   at `Avx2`. `Portable<32>` (eight lanes) covers the eight-lane wavefront,
   the `I32_LANES / 2` job limit and the lane shifts in the unit tests; the
   AVX2 trampoline compiles; AVX2 timing is unmeasured.
+
+### CPU-independent traceback rules
+
+Round 6 kept two promotion rule sets in the narrow SWIPE traceback kernel
+(`simd_trace_narrow::Rules`): `Avx2Port` on AVX2 hosts (the rules of the
+removed structural port of upstream's AVX2 `banded_swipe.h`) and `Lane128`
+everywhere else (the former SSE4.1/NEON kernel, also modelled by the scalar
+`swipe::scalar_lane_plan`). With `swipe::portable_narrow_kernel_selected`
+(false on AVX2) they made SWIPE output depend on the CPU, against the
+owner's "identical output at every level" and the earlier decisions that
+removed such dependencies (`ORDER_CHANNELS`, round 4 ES; CBS saturation on
+every ISA, "Behavior changes for previously broken modes"). The switch is
+removed: every level follows the `Lane128` rules.
+
+**Every difference, and whether it reaches the output:**
+
+| `Avx2Port` behaviour | user-visible? |
+|---|---|
+| The query-bias (CBS) add of the byte tier saturates silently instead of promoting the lane. | Yes, for scores and alignments of byte-tier targets whose substitution score plus bias leaves -128..127: only with custom matrices and CBS bias near the byte limits (BLOSUM-family scores stay far inside). The saturated cell scores were wrong (lower than the exact DP); `Lane128` promotes to the word tier and is exact. |
+| A batch whose row counter would wrap (more than 255 / 65535 query rows in a full matrix, band rows otherwise) is promoted whole. | Scores and alignments no (the next tier is exact either way). The order in which promoted targets come back can change which of two equal-score HSPs is kept or printed first only through the full-matrix output order, which since round 4 uses the saturation columns (next row). |
+| No saturation columns: the full-matrix output order (`full_matrix_output_order`, PM-2) used the scalar model. | No: the model and the kernel's columns agree (`narrow_trace_saturation_column_matches_model`, now on every host). |
+| Targets with an empty band (`d_end <= d_begin`) are accepted and score 0. | No: no HSP either way; such targets now take the caller's fallback, as on other hosts. |
+| Runs of equal operations are merged in the transcript (upstream's `push_operation_run`). | Only for two adjacent insertion runs (`traceback_hsp` emits each run with the C++ reversal of gaps over 63 cells, so a merged run of two openings prints as one); requires a zero gap-open cost. Matches and deletions are expanded per cell either way. |
+| `portable_narrow_kernel_selected` = false: `scalar_lane_plan` returned `None`, so lone full-matrix statistics targets and `banded_stat_swipe` narrow tiers ran the traceback kernel instead of the scalar recurrence. | Possibly, for statistics ties: the scalar statistics path and the traceback kernel can break equal-score end cells differently (the stat path keeps upstream's statistics tie order, round 4 R4-2/R4-3), so `--ext full`/banded `--very-sensitive` statistics (identities, length) of tied alignments could differ. Not reproducible locally; by construction AVX2 hosts now take the same scalar paths as SSE4.1/NEON. |
+
+The round-6 unification items (gap-overflow lanes not traced, the
+semi-global walk's `score(query, subject)`) are unchanged.
+
+- **Changes:** `Rules`, `Rules::host`, the `rules` argument of the kernels
+  and of `valid`, the `Avx2Port` early returns in `trace_core`,
+  `push_operation`/`merge_runs` and `portable_narrow_kernel_selected` are
+  removed; `NarrowTraceBatch::saturation_columns` is always present (no
+  `Option`); `scalar_lane_plan` and `banded_stat_swipe` no longer return
+  early on AVX2 hosts. The R4-2/R4-3 AVX2 exceptions (round 4) and the
+  "two rule sets" item of round 6 are superseded.
+- **Tests:** `every_level_matches_portable` (was
+  `every_level_matches_portable_under_both_rules`, 160 cases) now also
+  compares `Portable<16>` with `Portable<32>` (the AVX2 lane layout and
+  batch widths): the same lanes promoted, identical results on the others,
+  identical saturation columns. `avx2_port_rules` is removed. The tests of
+  `simd_trace.rs` that compared the tiers with the scalar oracle only on
+  AVX2 hosts (`randomized_narrow_traceback_matches_scalar`,
+  `narrow_overflow_promotes_to_exact_next_tier`,
+  `narrow_traceback_preserves_equal_score_tie_coordinates`, the adjusted
+  and semi-global tests) run on every host with a vector level now (batch
+  widths taken from the running level; the merged-run expectation is
+  compared after coalescing); `swipe.rs` tests guarded by
+  `portable_narrow_kernel_selected` run everywhere.
+- Test runs: `cargo test --release` native 2212 passed (2203 before: the
+  ten former x86/AVX2-only `simd_trace.rs` tests now run on arm64,
+  `avx2_port_rules` is gone), also with
+  `DIAMOND_SIMD=generic`; Rosetta `--lib` 2044 passed (`avx2_port_rules`
+  removed), also generic; `cargo build --all-targets --all-features` and
+  `cargo check --target x86_64-apple-darwin --all-targets` pass, no new
+  warnings.
+- Counts (non-test lines): `simd_trace_narrow.rs` 2572 (1575) -> 2442
+  (1514), `swipe.rs` 6889 (4282) -> 6851 (4264), `simd_trace.rs` 926 (22)
+  -> 929 (25); no `unsafe`/`target_feature` change.
+- Timing: no code is added on any level (the round-6b benchmark binary
+  already contained this change).
+- **Output:** NEON, SSE4.1 and generic were already on these rules:
+  byte-identical to the round-6b build at NEON and `DIAMOND_SIMD=generic`
+  (arm64) and under Rosetta at SSE4.1: the round-6b build and this change
+  were checked together against 29cd184 (`cases.py`-`cases6.py` at NEON,
+  `cases3`-`cases6` at generic, `cases3`-`cases6` at Rosetta SSE4.1; all
+  identical, see round 6b), and this change alone adds no code path on
+  those levels. The old AVX2 behaviour
+  was emulated on arm64 by a scratch build with `Rules::Avx2Port` and
+  `portable_narrow_kernel_selected() == false` forced (NEON batch widths,
+  `work/simd7/avx2rule_src`): byte-identical to the unified rules on
+  `cases2.py`-`cases6.py` (526 outputs at NEON, including CBS 0-4, the
+  +-127 matrix with `--ext full`, long proteins with `--swipe`, `--ext
+  full`/`global` and `cluster`/`realign`). The differences of the table
+  need byte-range bias overflow, row counters past 255 with tied end cells,
+  or zero gap-open costs, which ordinary runs do not reach.
+- **Not verified locally (AVX2 CI only):** the AVX2 outputs themselves;
+  AVX2 hosts change wherever the table above says "yes". Stand-in:
+  `Portable<32>` under the unified rules in the unit tests, and the forced
+  old-rules build above.
+- Upstream: one `banded_swipe.h` template serves every tier, so the
+  promotion rules themselves do not depend on its SIMD build; the CBS add
+  does (it wraps in the scalar/SSE4.1 profile and saturates on AVX2,
+  UPSTREAM_BUGS.md "Composition-based score corrections wrap in `int8_t` on non-AVX2 paths"), which the port already
+  replaced with saturation on every ISA plus `Lane128` promotion of the
+  affected byte lanes. No new upstream entry.
