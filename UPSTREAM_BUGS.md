@@ -512,6 +512,13 @@ These come from reading the v2.1.24 source while auditing; none was triggered wi
 - The port applies the correction to every row on every CPU, including AVX2 (owner decision, AUDIT_DECISIONS.md "CBS for ambiguous letters on every CPU"; like `ORDER_CHANNELS`, which fixes the full-matrix order for every level). Output on non-AVX2 hosts is unchanged; on AVX2 hosts it now equals them and no longer equals upstream's AVX2 build where an ambiguous row's profile score matters.
 - Suggested fix: apply CBS to the same rows in every build.
 
+### Gapped-filter diagonal scores saturate at 255 only in SIMD builds
+- Affects: the gapped filter (`--sensitive` and above, or `--gapped-filter-evalue`) with a matrix whose diagonal runs pass 255 inside the filter window, e.g. a `--custom-matrix` with +-127 scores. Severity: output depends on the build's SIMD tier
+- Upstream location: `src/dp/scan_diags.cpp`. `scan_diags64/128` accumulate in saturating `int8_t` lanes biased by `SCHAR_MIN` in the SSE4.1, AVX2 and NEON branches (a local score in 0..=255) and in unbounded `int` in the generic `#else` branch. The same window then scores up to 255 in one build and higher in the other, so `diag_alignment` passes different scores to the stage-1/2 cutoffs.
+- Seen with upstream 2.1.24 arm64 (NEON): the long `e1` proteins with a +-127 identity matrix, `--gapopen 200 --gapextend 20 --sensitive` report no hits (the saturated windows never pass the cutoff); the port at `DIAMOND_SIMD=generic` followed the generic branch and reported 53.
+- The port uses the saturating SIMD arithmetic at every level, including the generic one, so its output no longer depends on `DIAMOND_SIMD` and equals the production (SIMD) builds.
+- Suggested fix: use the same arithmetic in every build.
+
 ### Truncated zstd input is accepted as complete
 - Affects: `.zst` FASTA input. Severity: wrong output
 - Upstream location: `src/util/io/zstd_stream.cpp:105` sets `eos_ = true` at end of input even mid-frame. The truncation check at `:127` is commented out (`//throw runtime_error("truncated zstd stream (need more input)")`).

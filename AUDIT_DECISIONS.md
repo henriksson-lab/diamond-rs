@@ -5249,3 +5249,37 @@ saturated lanes to the 32-bit bin, scalar `i32` fallback.
   and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
   with no new warnings (the two `unreachable statement` warnings in
   `dp::swipe` tests are older).
+
+### Gapped-filter diagonal scan saturates at every level
+
+Found in round 4: with a +-127 custom matrix, `--gapopen 200 --gapextend
+20 --sensitive` on the long `e1`/`e2` proteins, `DIAMOND_SIMD=generic`
+reported 53 / 48 hits where NEON, SSE4.1 and upstream 2.1.24 arm64 report
+none (identical before and after round 4).
+
+- Cause: `dp/scan_diags.rs` (the gapped filter's `scan_diags64/128`)
+  chose its arithmetic from `arch()`: saturating biased `i8` lanes
+  (0..=255) on SSE4.1/AVX2/NEON as upstream's SIMD branches, unbounded
+  `i32` on the generic level as upstream's generic `#else` branch. Windows
+  whose diagonal score passes 255 therefore reached `diag_alignment` with
+  different scores, and the stage-1/2 cutoffs kept other targets.
+- Fix: every level uses the saturating SIMD arithmetic (the generic level
+  runs the same kernel at `Portable<16>`); `ScanArithmetic` and the scalar
+  accumulation are gone. Same rule as the CBS and `ORDER_CHANNELS`
+  decisions: one behaviour at every level, equal to the production builds.
+  UPSTREAM_BUGS.md: "Gapped-filter diagonal scores saturate at 255 only in
+  SIMD builds". The non-fixed `scan_diags` (tests only) keeps upstream's
+  AVX2/other `j0` rule.
+- Test: `scan_diags::tests::dispatched_scans_saturate_like_the_cpp_simd_builds`
+  (dispatched `scan_diags64/128` give 255 for a window whose unbounded
+  score is above 255, equal to `Portable<16>`; it fails on the old code
+  under `DIAMOND_SIMD=generic`).
+- Output (`work/simd5`): the 68-case `cases2.py` set (gap penalties,
+  BLOSUM45, the +-127 matrix with default, `--swipe`, `--ext full`,
+  `--sensitive`, CBS 0/1) is byte-identical to the pre-fix build at NEON
+  and under Rosetta at SSE4.1; at `DIAMOND_SIMD=generic` (arm64 and
+  Rosetta; 40 cases without the full-matrix modes) it now equals NEON,
+  including the 12 `--sensitive` +-127 cases (no hits, as upstream). The
+  149 non-full-matrix cases of `cases.py` (blastp all sensitivities, CBS
+  0-4, blastx, long proteins, custom matrices, clustering, `-p 1/2`) at
+  generic are identical before and after and equal NEON.

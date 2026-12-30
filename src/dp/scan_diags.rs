@@ -7,21 +7,12 @@ use crate::stats::score_matrix::ScoreMatrix;
 use crate::util::simd::level::{self, SimdKernel, SimdLevel};
 use crate::util::simd::{arch, Arch};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScanArithmetic {
-    /// C++ fallback branch: unbounded `int` accumulation.
-    Scalar,
-    /// C++ SSE4.1/AVX2/NEON branches: signed-saturating `int8_t`, represented
-    /// as a local score in the inclusive range 0..=255.
-    Saturating8,
-}
-
-fn native_arithmetic() -> ScanArithmetic {
-    match arch() {
-        Arch::Sse4_1 | Arch::Avx2 | Arch::Avx512 | Arch::Neon => ScanArithmetic::Saturating8,
-        Arch::None | Arch::Generic => ScanArithmetic::Scalar,
-    }
-}
+// Every level uses the arithmetic of upstream's SIMD builds (SSE4.1, AVX2,
+// NEON: signed-saturating `int8_t` lanes, a local score in 0..=255).
+// Upstream's generic build accumulates in unbounded `int`, so with a matrix
+// whose diagonals pass 255 (e.g. +-127 scores) the generic build kept hits
+// that every SIMD build filters; one rule keeps the output independent of
+// `DIAMOND_SIMD` and equal to the production builds.
 
 pub fn scan_diags128(
     qp: &LongScoreProfile<i8>,
@@ -35,8 +26,7 @@ pub fn scan_diags128(
     assert!(qp.padding >= 128);
     assert!(j_begin >= 0);
     assert!(j_end >= j_begin);
-    let arithmetic = native_arithmetic();
-    scan_diags_fixed::<128>(qp, subject, d_begin, j_begin, j_end, out, arithmetic);
+    scan_diags_fixed::<128>(qp, subject, d_begin, j_begin, j_end, out);
 }
 
 pub fn scan_diags64(
@@ -51,27 +41,7 @@ pub fn scan_diags64(
     assert!(qp.padding >= 128);
     assert!(j_begin >= 0);
     assert!(j_end >= j_begin);
-    scan_diags64_with_arithmetic(
-        qp,
-        subject,
-        d_begin,
-        j_begin,
-        j_end,
-        out,
-        native_arithmetic(),
-    );
-}
-
-pub fn scan_diags64_with_arithmetic(
-    qp: &LongScoreProfile<i8>,
-    subject: &[Letter],
-    d_begin: i32,
-    j_begin: i32,
-    j_end: i32,
-    out: &mut [i32],
-    arithmetic: ScanArithmetic,
-) {
-    scan_diags_fixed::<64>(qp, subject, d_begin, j_begin, j_end, out, arithmetic);
+    scan_diags_fixed::<64>(qp, subject, d_begin, j_begin, j_end, out);
 }
 
 pub fn scan_diags(
@@ -93,7 +63,7 @@ pub fn scan_diags(
     } else {
         j_begin.max(-(d_begin + 64 - 1))
     };
-    scan_diags_fixed_from::<64>(qp, subject, d_begin, j0, j_end, out, native_arithmetic());
+    scan_diags_fixed_from::<64>(qp, subject, d_begin, j0, j_end, out);
 }
 
 fn scan_diags_fixed<const LANES: usize>(
@@ -103,10 +73,9 @@ fn scan_diags_fixed<const LANES: usize>(
     j_begin: i32,
     j_end: i32,
     out: &mut [i32],
-    arithmetic: ScanArithmetic,
 ) {
     let j0 = j_begin.max(-(d_begin + LANES as i32 - 1));
-    scan_diags_fixed_from::<LANES>(qp, subject, d_begin, j0, j_end, out, arithmetic);
+    scan_diags_fixed_from::<LANES>(qp, subject, d_begin, j0, j_end, out);
 }
 
 fn scan_diags_fixed_from<const LANES: usize>(
@@ -116,7 +85,6 @@ fn scan_diags_fixed_from<const LANES: usize>(
     j0: i32,
     j_end: i32,
     out: &mut [i32],
-    arithmetic: ScanArithmetic,
 ) {
     assert!(out.len() >= LANES);
     assert!(j0 >= 0, "subject window begins before the sequence");
@@ -125,32 +93,14 @@ fn scan_diags_fixed_from<const LANES: usize>(
     let j1 = (qlen - d_begin).min(j_end);
     assert!(j1 <= subject.len() as i32);
 
-    if arithmetic == ScanArithmetic::Saturating8 {
-        level::dispatch(ScanDiags::<LANES> {
-            qp,
-            subject,
-            i0,
-            j0,
-            j1,
-            out,
-        });
-        return;
-    }
-
-    let mut v = [0i32; LANES];
-    let mut max = [0i32; LANES];
-    let mut i = i0;
-    let mut j = j0;
-    while j < j1 {
-        let q = profile_get_signed(qp, subject[j as usize], i);
-        for k in 0..LANES {
-            v[k] = (v[k] + q[k] as i32).max(0);
-            max[k] = max[k].max(v[k]);
-        }
-        i += 1;
-        j += 1;
-    }
-    out[..LANES].copy_from_slice(&max);
+    level::dispatch(ScanDiags::<LANES> {
+        qp,
+        subject,
+        i0,
+        j0,
+        j1,
+        out,
+    });
 }
 
 /// C++ SSE4.1/AVX2/NEON `scan_diags{,64,128}` for every level: `LANES`
@@ -311,33 +261,34 @@ mod tests {
     }
 
     #[test]
-    fn scalar_and_simd_byte_arithmetic_match_cpp_saturation() {
+    fn dispatched_scans_saturate_like_the_cpp_simd_builds() {
+        // Regression: the generic level (DIAMOND_SIMD=generic) used
+        // upstream's unbounded generic-build accumulation, so with a +-127
+        // matrix the gapped filter kept hits that NEON/SSE4.1/AVX2 (and
+        // upstream arm64) filter. Every level now saturates at 255.
         let sm = ScoreMatrix::new("BLOSUM62", -1, -1, -1, 1, 0).unwrap();
         let query = vec![17; 40]; // W/W is sufficiently positive to exceed 255.
         let subject = query.clone();
         let qp = make_profile8(&query, None, 128, &sm);
-        let mut scalar = [0; 64];
-        let mut simd = [0; 64];
-        scan_diags64_with_arithmetic(
-            &qp,
-            &subject,
-            0,
-            0,
-            subject.len() as i32,
-            &mut scalar,
-            ScanArithmetic::Scalar,
-        );
-        scan_diags64_with_arithmetic(
-            &qp,
-            &subject,
-            0,
-            0,
-            subject.len() as i32,
-            &mut simd,
-            ScanArithmetic::Saturating8,
-        );
-        assert!(scalar[0] > 255);
-        assert_eq!(simd[0], 255);
+        let mut out64 = [0; 64];
+        let mut out128 = [0; 128];
+        scan_diags64(&qp, &subject, 0, 0, subject.len() as i32, &mut out64);
+        scan_diags128(&qp, &subject, 0, 0, subject.len() as i32, &mut out128);
+        let unbounded: i32 = query.iter().map(|&l| sm.score(l, l)).sum();
+        assert!(unbounded > 255);
+        assert_eq!(out64[0], 255);
+        assert_eq!(out128[0], 255);
+        // Same result as the vector levels' portable reference.
+        let mut portable = [0; 64];
+        level::Portable::<16>.vectorize(ScanDiags::<64> {
+            qp: &qp,
+            subject: &subject,
+            i0: 0,
+            j0: 0,
+            j1: subject.len() as i32,
+            out: &mut portable,
+        });
+        assert_eq!(out64, portable);
     }
 
     #[test]
@@ -349,16 +300,8 @@ mod tests {
         let qp = make_profile8(&query, None, 128, &sm);
         let mut plain = [0; 64];
         let mut masked_out = [0; 64];
-        scan_diags64_with_arithmetic(&qp, &subject, 0, 0, 4, &mut plain, ScanArithmetic::Scalar);
-        scan_diags64_with_arithmetic(
-            &qp,
-            &masked,
-            0,
-            0,
-            4,
-            &mut masked_out,
-            ScanArithmetic::Scalar,
-        );
+        scan_diags64(&qp, &subject, 0, 0, 4, &mut plain);
+        scan_diags64(&qp, &masked, 0, 0, 4, &mut masked_out);
         assert_eq!(masked_out, plain);
     }
 
