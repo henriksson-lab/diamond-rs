@@ -5649,3 +5649,141 @@ Kernel files: non-test 4471 -> 1891 lines, `unsafe` 125 -> 0,
   --all-targets --all-features -j 4` and `cargo check --target
   x86_64-apple-darwin --all-targets -j 2` succeed with no warnings in the
   changed files.
+
+### SIMD migration round 6b
+
+Family: the statistics lane type and kernels of `dp/swipe/stat_full.rs`,
+the part of round 6 left open (see its last item). Inventory at 29cd184: a
+compile-time lane type `I4` (`mod lane`: NEON `int32x4_t`, SSE2 `__m128i`
+or a `[i32; 4]` array, chosen by `cfg`, so also used under
+`DIAMOND_SIMD=generic`), 28 `unsafe`, 2 `#[target_feature]` lines, 3
+`std::arch` lines; its kernels `wave_impl` (full-matrix wavefront, round 25
+PM-3), `lanes_impl` (one target per lane), `banded_impl` and
+`banded_wave_impl` (round-28 banded wavefront).
+
+- **Written once over `SimdLevel`:** `stat_full_sw_lane_jobs` and
+  `stat_banded_sw` now call `level::dispatch` (`LaneJobs`, `BandWave`
+  kernels); `wave_impl<L, K>`, `lanes_impl<L, K>`, `banded_wave_impl<L, K>`
+  and the row helpers (`wave_row`, `Cell6`, `WaveCarry`, `WaveConsts`) are
+  generic over the level's `I32` vector (`I32_LANES` = 4 on NEON/SSE4.1, 8
+  on AVX2, 4 or 8 for `Portable<16>`/`Portable<32>`). `lanes_impl` takes
+  `I32_LANES` targets per group; the wavefront runs `I32_LANES` row blocks
+  (lane `b` computes block `b` of column `t - b`; the carry passes between
+  lanes with the new lane shifts), and `LaneJobs` takes the wavefront for
+  queries of at least `WAVE_MIN_ROWS` rows with up to `I32_LANES / 2` live
+  jobs, as before at four lanes. All arithmetic is exact `i32` with the
+  scalar tie rules, so results do not depend on the lane count (the
+  per-lane recurrences are the scalar ones).
+- **Row state:** one flat `Vec<i32>` per scratch (`ROW_FIELDS` = 6 fields
+  of `I32_LANES` lanes per row, stride `ROW_FIELDS * I32_LANES`), sized for
+  the running level, instead of `Row` structs of four-lane vectors; at four
+  lanes it uses the same memory as before (no doubling for
+  `MAX_I32_LANES`). Hot loops take plain slices of known length
+  (`&rows[r * stride..][..stride]`, the query rows zipped with their
+  letters and bias, a stack profile of `32 x MAX_I32_LANES` scores) and
+  `#[inline(always)]` helpers (`block_row`, `profile_entries`, `row_mask`)
+  instead of closures: a first
+  generic version that kept a `&mut Vec` and an `entries` closure was about
+  50% slower on long `--very-sensitive` (the closure was not inlined and the
+  vector header was reloaded per cell).
+- **`level.rs` ops added:** `ge_i32`, `and_i32`, `shr1_i32` (arithmetic
+  `>> 1`), `shift_lanes_up_i32(a, fill)` (lane `k` takes lane `k - 1`, lane
+  0 takes `fill`'s last lane) and `shift_lanes_down_i32(a, fill)` (lane `k`
+  takes lane `k + 1`, the last lane takes `fill`'s lane 0). NEON
+  `vcgeq`/`vandq`/`vshrq_n`/`vextq`; SSE4.1 `cmpgt` + xor, `and`, `srai`,
+  `alignr`; AVX2 the same plus `permute2x128` to cross the 128-bit halves
+  (`alignr` works per half). `Portable` keeps inert lanes past `I32_LANES`
+  unchanged. `level::tests` checks them against scalar expectations at every
+  test level.
+- **Removed:** `mod lane` (`I4`, `LANES`, the per-arch `V` helpers).
+- **Routing:** unchanged on NEON and SSE4.1 (four lanes as before). AVX2
+  hosts run eight lanes (the old type was SSE2 there). Without a vector
+  level (`DIAMOND_SIMD=generic`, SSE2-only x86) the old build still ran the
+  compile-time NEON/SSE2 type; the kernels at `Portable<16>` were 2.5-4x
+  slower there (long `--very-sensitive` 0.55 -> 1.60 s), so these hosts now
+  take the scalar recurrences instead, as the other SWIPE families do
+  without a level: `stat_full_sw` per target (the lane kernels' test
+  reference) for lane jobs and `banded_impl`/`banded_score_impl` for bands
+  (already used below `BAND_WAVE_MIN_WIDTH`). Same results.
+
+Counts (non-test lines = before the test module):
+
+| file | lines (non-test) before -> after | `unsafe` | `target_feature` | `std::arch` lines |
+|---|---|---|---|---|
+| `dp/swipe/stat_full.rs` | 2364 (1840) -> 2396 (1797) | 28 -> 0 | 2 -> 0 | 3 -> 0 |
+| `util/simd/level.rs` | 2248 (1706) -> 2398 (1841) | 165 -> 180 | 4 -> 4 | 3 -> 3 |
+
+- CLI timing (user+sys seconds, min / median, 5 alternating runs of the
+  pre-round build (29cd184), this round and upstream 2.1.24 arm64; the host
+  was running other verification jobs, so absolute times are higher than in
+  round 6). New cases (`work/simd7/d`): `longq` (the 12 very long queries
+  above), `ind`, `ind2`; `long_*`, `e1`, `q.faa` and `recl` as in round 6.
+
+  | case | arm64 base | arm64 new | upstream | generic base -> new |
+  |---|---|---|---|---|
+  | `longq --very-sensitive` | 0.59 / 0.64 | 0.59 / 0.64 | 0.82 / 0.88 | 0.53 / 0.54 -> 0.96 / 0.98 |
+  | `longq --very-sensitive -p 2` | 0.61 / 0.66 | 0.61 / 0.67 | 1.36 / 1.46 | (not run) |
+  | `longq` default | 0.27 / 0.29 | 0.27 / 0.29 | 0.47 / 0.49 | 0.24 / 0.24 -> 0.47 / 0.48 |
+  | `longq --ultra-sensitive` | 1.44 / 1.54 | 1.47 / 1.53 | 1.88 / 1.95 | (not run) |
+  | `ind --very-sensitive` | 0.38 / 0.39 | 0.38 / 0.38 | 0.65 / 0.66 | 0.29 / 0.30 -> 0.49 / 0.50 |
+  | `ind --very-sensitive --comp-based-stats 3` | 0.37 / 0.40 | 0.38 / 0.40 | 0.64 / 0.67 | 0.30 / 0.30 -> 0.50 / 0.51 |
+  | `ind2` default | 0.48 / 0.50 | 0.48 / 0.49 | 0.99 / 1.02 | 0.30 / 0.32 -> 0.73 / 0.76 |
+  | long, `--very-sensitive` | 1.08 / 1.13 | 1.11 / 1.13 | 1.32 / 1.36 | 1.09 / 1.12 -> 1.78 / 1.83 |
+  | long, default | 0.45 / 0.47 | 0.45 / 0.47 | 0.65 / 0.67 | 0.50 / 0.51 -> 0.79 / 0.81 |
+  | long, `--ext full` | 8.67 / 9.35 | 8.70 / 9.68 | 8.44 / 9.35 | (not run) |
+  | `e1 --very-sensitive` | 0.19 / 0.20 | 0.20 / 0.20 | 0.27 / 0.28 | 0.20 / 0.21 -> 0.30 / 0.31 |
+  | `q.faa` default | 0.12 / 0.13 | 0.12 / 0.13 | 0.15 / 0.16 | 0.13 / 0.14 -> 0.14 / 0.14 |
+  | `q.faa --comp-based-stats 2` | 0.12 / 0.13 | 0.12 / 0.13 | 0.15 / 0.17 | 0.14 / 0.14 -> 0.14 / 0.14 |
+  | `recluster --approx-id 40` | 0.70 / 0.72 | 0.69 / 0.73 | 0.65 / 0.68 | 1.06 / 1.11 -> 1.07 / 1.09 |
+
+  Long `--ext full` (bound by the `LaneJobs` kernel: 3645 of about 5000
+  busy samples) is the case nearest the budget; separate 7-run
+  measurements gave base 9.32 / 9.38 vs 9.44 / 9.52 for the first generic
+  version and 8.40 / 9.02 vs 8.48 / 8.92 for the final one (+1.0% min,
+  medians within the noise); all native cases are within 2%.
+  **Generic level (deviation):** without a vector level the old build ran
+  these kernels with the compile-time NEON type although
+  `DIAMOND_SIMD=generic` asked for no SIMD; now nothing vectorized runs
+  there, and statistics-heavy cases are 1.5-2.4x slower at
+  `DIAMOND_SIMD=generic` (the scalar recurrences; `Portable<16>` arrays were
+  slower still). NEON, SSE4.1 and AVX2 hosts are unaffected; the generic
+  level is the reference/fallback level (SSE2-only x86 CPUs), as in rounds
+  5-6, where the other SWIPE families also moved to the scalar paths
+  there. Rosetta timing was not measured this round.
+
+- **Output:** byte-identical (outputs, stdout, return codes) to the
+  pre-round build (`work/simd7`, `diamond.base` = 29cd184) on every case
+  set of round 6 (`cases.py` 229, `cases2.py` 68, `cases3.py` 126,
+  `cases4.py` 72, `cases5.py` 150 outputs) and the new `cases6.py` (110
+  outputs, generated data in `work/simd7/d`: 12 very long queries of
+  10450-16951 letters against `longdb`, and two independent query/database
+  sets `ind` (30 queries) and `ind2` (6); default, `--sensitive`,
+  `--very-sensitive` and `--ultra-sensitive` (banded and wavefront
+  statistics) with four output formats, `--very-sensitive` at CBS 0-4,
+  BLOSUM45 14/2, `--ext full` (the full-matrix `LaneJobs` kernel, confirmed
+  by a profile) on `ind` and the round-6 long set, at `-p 1` and `-p 2`):
+  at NEON (the first version of this change on all sets, the final one on
+  `cases3`-`cases6`), at `DIAMOND_SIMD=generic` (`cases3`-`cases6`,
+  without the full-matrix/`--swipe` modes as in round 6, plus the `ind
+  --ext full` statistics cases, which take the new scalar route) and under
+  Rosetta at SSE4.1 (`cases3`-`cases6` for the first version, `cases4` and
+  `cases6` for the final one; the final changes touch only the lane-job
+  row loop and the no-level routing). Cases that exit with an error do so in both
+  builds.
+- **Tests:** the lane-job, wavefront and banded-wavefront tests run at every
+  test level (`Portable<16>`, `Portable<32>`, NEON or SSE4.1/AVX2) and
+  compare across levels and with the scalar statistics (`count = 1 +
+  rnd(4)` live jobs, over 30 waved queries; band wavefront widths across the
+  `BAND_WAVE_MIN_WIDTH` threshold of 8 rows at four lanes, 16 at eight).
+  On the part-A tree: `cargo test --release` native 2203 passed; on
+  the tree with the next change (CPU-independent traceback rules) applied:
+  native 2212 and `DIAMOND_SIMD=generic` 2212 passed, Rosetta `--lib` 2044
+  passed (also generic), `cargo build --all-targets --all-features` and
+  `cargo check --target x86_64-apple-darwin --all-targets` pass with no
+  warnings in the changed files.
+- **Not verified locally (AVX2 CI only):** the AVX2 implementations of
+  `ge/and/shr1/shift_lanes_up/shift_lanes_down_i32` (the lane shifts cross
+  the 128-bit halves) and the eight-lane wavefront and lane groups running
+  at `Avx2`. `Portable<32>` (eight lanes) covers the eight-lane wavefront,
+  the `I32_LANES / 2` job limit and the lane shifts in the unit tests; the
+  AVX2 trampoline compiles; AVX2 timing is unmeasured.

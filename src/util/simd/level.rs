@@ -134,6 +134,17 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     fn eq_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
     /// Lane-wise `a > b` (signed) as all ones or zero.
     fn gt_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
+    /// Lane-wise `a >= b` (signed) as all ones or zero.
+    fn ge_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
+    fn and_i32(self, a: Self::I32, b: Self::I32) -> Self::I32;
+    /// Lane-wise arithmetic shift right by one (`a >> 1`).
+    fn shr1_i32(self, a: Self::I32) -> Self::I32;
+    /// Lane `k` takes lane `k - 1` of `a`; lane 0 takes the last lane
+    /// (`I32_LANES - 1`) of `fill` (crosses the 128-bit halves on AVX2).
+    fn shift_lanes_up_i32(self, a: Self::I32, fill: Self::I32) -> Self::I32;
+    /// Lane `k` takes lane `k + 1` of `a`; the last lane takes lane 0 of
+    /// `fill`.
+    fn shift_lanes_down_i32(self, a: Self::I32, fill: Self::I32) -> Self::I32;
 
     /// The level's native vector of `I16_LANES` signed 16-bit lanes.
     type I16: Copy;
@@ -486,6 +497,51 @@ impl<const N: usize> SimdLevel for Portable<N> {
     #[inline(always)]
     fn gt_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
         std::array::from_fn(|k| -i32::from(a[k] > b[k]))
+    }
+
+    #[inline(always)]
+    fn ge_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| -i32::from(a[k] >= b[k]))
+    }
+
+    #[inline(always)]
+    fn and_i32(self, a: [i32; MAX_I32_LANES], b: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| a[k] & b[k])
+    }
+
+    #[inline(always)]
+    fn shr1_i32(self, a: [i32; MAX_I32_LANES]) -> [i32; MAX_I32_LANES] {
+        std::array::from_fn(|k| a[k] >> 1)
+    }
+
+    // The lane shifts move the first `I32_LANES` lanes; the inert lanes
+    // past them keep their values.
+    #[inline(always)]
+    fn shift_lanes_up_i32(
+        self,
+        a: [i32; MAX_I32_LANES],
+        fill: [i32; MAX_I32_LANES],
+    ) -> [i32; MAX_I32_LANES] {
+        let n = Self::I32_LANES;
+        std::array::from_fn(|k| match k {
+            0 => fill[n - 1],
+            k if k < n => a[k - 1],
+            k => a[k],
+        })
+    }
+
+    #[inline(always)]
+    fn shift_lanes_down_i32(
+        self,
+        a: [i32; MAX_I32_LANES],
+        fill: [i32; MAX_I32_LANES],
+    ) -> [i32; MAX_I32_LANES] {
+        let n = Self::I32_LANES;
+        std::array::from_fn(|k| match k {
+            k if k + 1 < n => a[k + 1],
+            k if k + 1 == n => fill[0],
+            k => a[k],
+        })
     }
 
     // `I16` holds `MAX_I16_LANES` values, like `I32`; the lanes past
@@ -890,6 +946,31 @@ mod neon {
             unsafe { vreinterpretq_s32_u32(vcgtq_s32(a, b)) }
         }
 
+        #[inline(always)]
+        fn ge_i32(self, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vreinterpretq_s32_u32(vcgeq_s32(a, b)) }
+        }
+
+        #[inline(always)]
+        fn and_i32(self, a: int32x4_t, b: int32x4_t) -> int32x4_t {
+            unsafe { vandq_s32(a, b) }
+        }
+
+        #[inline(always)]
+        fn shr1_i32(self, a: int32x4_t) -> int32x4_t {
+            unsafe { vshrq_n_s32::<1>(a) }
+        }
+
+        #[inline(always)]
+        fn shift_lanes_up_i32(self, a: int32x4_t, fill: int32x4_t) -> int32x4_t {
+            unsafe { vextq_s32::<3>(fill, a) }
+        }
+
+        #[inline(always)]
+        fn shift_lanes_down_i32(self, a: int32x4_t, fill: int32x4_t) -> int32x4_t {
+            unsafe { vextq_s32::<1>(a, fill) }
+        }
+
         type I16 = int16x8_t;
         const I16_LANES: usize = 8;
 
@@ -1239,6 +1320,31 @@ mod x86 {
             unsafe { _mm_cmpgt_epi32(a, b) }
         }
 
+        #[inline(always)]
+        fn ge_i32(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_xor_si128(_mm_cmpgt_epi32(b, a), _mm_set1_epi32(-1)) }
+        }
+
+        #[inline(always)]
+        fn and_i32(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_and_si128(a, b) }
+        }
+
+        #[inline(always)]
+        fn shr1_i32(self, a: __m128i) -> __m128i {
+            unsafe { _mm_srai_epi32::<1>(a) }
+        }
+
+        #[inline(always)]
+        fn shift_lanes_up_i32(self, a: __m128i, fill: __m128i) -> __m128i {
+            unsafe { _mm_alignr_epi8::<12>(a, fill) }
+        }
+
+        #[inline(always)]
+        fn shift_lanes_down_i32(self, a: __m128i, fill: __m128i) -> __m128i {
+            unsafe { _mm_alignr_epi8::<4>(fill, a) }
+        }
+
         type I16 = __m128i;
         const I16_LANES: usize = 8;
 
@@ -1584,6 +1690,35 @@ mod x86 {
             unsafe { _mm256_cmpgt_epi32(a, b) }
         }
 
+        #[inline(always)]
+        fn ge_i32(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_xor_si256(_mm256_cmpgt_epi32(b, a), _mm256_set1_epi32(-1)) }
+        }
+
+        #[inline(always)]
+        fn and_i32(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_and_si256(a, b) }
+        }
+
+        #[inline(always)]
+        fn shr1_i32(self, a: __m256i) -> __m256i {
+            unsafe { _mm256_srai_epi32::<1>(a) }
+        }
+
+        // `alignr` shifts within each 128-bit half; the permute supplies the
+        // lane that crosses between the halves.
+        #[inline(always)]
+        fn shift_lanes_up_i32(self, a: __m256i, fill: __m256i) -> __m256i {
+            // Low half: fill's high half; high half: a's low half.
+            unsafe { _mm256_alignr_epi8::<12>(a, _mm256_permute2x128_si256::<0x21>(fill, a)) }
+        }
+
+        #[inline(always)]
+        fn shift_lanes_down_i32(self, a: __m256i, fill: __m256i) -> __m256i {
+            // Low half: a's high half; high half: fill's low half.
+            unsafe { _mm256_alignr_epi8::<4>(_mm256_permute2x128_si256::<0x21>(a, fill), a) }
+        }
+
         type I16 = __m256i;
         const I16_LANES: usize = 16;
 
@@ -1885,6 +2020,13 @@ mod tests {
                 level.eq_i32(a, level.select_i32(mask, a, b)),
                 level.gt_i32(a, b),
                 level.gt_i32(b, a),
+                level.ge_i32(a, b),
+                level.ge_i32(b, a),
+                level.ge_i32(a, level.select_i32(mask, a, b)),
+                level.and_i32(a, b),
+                level.shr1_i32(a),
+                level.shift_lanes_up_i32(a, b),
+                level.shift_lanes_down_i32(a, b),
             ];
             let words = results
                 .iter()
@@ -2150,8 +2292,16 @@ mod tests {
             } else {
                 Portable::<32>.vectorize(ops)
             };
-            assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [width / 4; 8]);
-            for k in 0..width / 4 {
+            assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [width / 4; 15]);
+            let n = width / 4;
+            for k in 0..n {
+                assert_eq!(words[8][k], -i32::from(a[k] >= b[k]));
+                assert_eq!(words[9][k], -i32::from(b[k] >= a[k]));
+                assert_eq!(words[10][k], -i32::from(a[k] >= words[4][k]));
+                assert_eq!(words[11][k], a[k] & b[k]);
+                assert_eq!(words[12][k], a[k] >> 1);
+                assert_eq!(words[13][k], if k == 0 { b[n - 1] } else { a[k - 1] });
+                assert_eq!(words[14][k], if k + 1 == n { b[0] } else { a[k + 1] });
                 assert_eq!(words[0][k], -123_456);
                 assert_eq!(words[1][k], a[k].wrapping_add(b[k]));
                 assert_eq!(words[2][k], a[k].wrapping_sub(b[k]));
