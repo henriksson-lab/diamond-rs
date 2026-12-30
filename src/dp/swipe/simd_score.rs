@@ -1,752 +1,722 @@
-//! AVX2 score-only Smith-Waterman over up to sixteen target lanes.
+//! Score-only banded SWIPE in signed 16-bit lanes: upstream
+//! `dp/swipe/banded_swipe.h` in its score-only `int16_t` configuration.
 //!
-//! The lanes share a query, but may have different lengths and diagonal
-//! bands.  Invalid band cells are masked before their horizontal/vertical
-//! gap state can escape into a valid cell.  Scores which reach the `i16`
-//! ceiling are reported in `overflow_mask` and must be recomputed with the
-//! scalar `i32` kernel.
+//! One target per lane (16 with AVX2, 8 with SSE4.1 or NEON, and 8 on the
+//! scalar `Portable` level, same arithmetic; SWIPE scores with the scalar
+//! `i32` kernel instead when no vector level is detected). The lanes share a
+//! query but may have different lengths and diagonal bands: every lane is
+//! expanded to a common moving band, so each row addresses one query letter
+//! for all lanes and the substitution profile stays in vector form, and the
+//! cells of a lane outside its own band are masked before their gap state can
+//! reach a cell of the band. A lane whose score reaches `i16::MAX` is
+//! reported in `overflow_mask` and must be recomputed in a wider tier. The
+//! kernel is written once over [`SimdLevel`]; the byte tier
+//! ([`super::simd_score8`]) shares the band geometry.
 
 use crate::basic::value::{Letter, AMINO_ACID_COUNT, LETTER_MASK};
 use crate::stats::score_matrix::ScoreMatrix;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use std::mem::MaybeUninit;
+use crate::util::simd::level::{self, SimdKernel, SimdLevel, MAX_I16_LANES, MAX_I8_LANES};
 
-/// One target lane for [`score_batch_avx2`].
+/// One target lane of a batch.
 #[derive(Clone, Copy, Debug)]
-pub struct ScoreTarget<'a> {
+pub(crate) struct ScoreTarget<'a> {
     pub subject: &'a [Letter],
     pub d_begin: i32,
     pub d_end: i32,
 }
 
-/// Result from one SIMD batch. Only the first `len` entries are meaningful.
+/// Scores of one batch, lane `k` for target `k` (both tiers): only the lanes
+/// of the batch's targets are meaningful. Bit `k` of `overflow_mask` is set
+/// when lane `k` saturated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatchScores {
-    pub scores: [i32; 16],
-    pub overflow_mask: u16,
-    pub len: usize,
+pub(crate) struct LaneScores {
+    pub scores: [i32; MAX_I8_LANES],
+    pub overflow_mask: u32,
 }
 
-/// Reusable aligned DP rows for the AVX2 kernel.
-///
-/// Keeping this at the caller avoids allocating three query-sized rows for
-/// every group of sixteen targets.
-#[derive(Default)]
-pub struct SimdScoreScratch {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    prev_h: Vec<ArchVector>,
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    prev_e: Vec<ArchVector>,
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    cbs: Vec<ArchVector>,
-}
-
-#[cfg(target_arch = "x86")]
-use std::arch::x86 as arch;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64 as arch;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-type ArchVector = arch::__m256i;
-
-/// Score at most sixteen targets with AVX2.
-///
-/// Returns `None` when AVX2 is unavailable, the batch is empty or too large,
-/// or the penalties cannot be represented safely by this `i16` kernel.
-/// Lanes selected by `overflow_mask` have to be recomputed in `i32`.
-/// Adjusted target matrices use different score scaling and must stay on the
-/// scalar path; this entry point always uses the standard matrix scale.
-pub fn score_batch_avx2(
-    query: &[Letter],
-    targets: &[ScoreTarget<'_>],
-    score_matrix: &ScoreMatrix,
-    query_cbs: &[i8],
-    semi_global: bool,
-    scratch: &mut SimdScoreScratch,
-) -> Option<BatchScores> {
-    if targets.is_empty()
-        || targets.len() > 16
-        || (!query_cbs.is_empty() && query_cbs.len() < query.len())
-    {
-        return None;
-    }
-    let valid_query = query.iter().all(|&letter| {
-        let letter = (letter & LETTER_MASK) as usize;
-        letter < AMINO_ACID_COUNT
-    });
-    if !valid_query {
-        return None;
-    }
-    let gap_open = score_matrix
-        .gap_open()
-        .checked_add(score_matrix.gap_extend())?;
-    let gap_extend = score_matrix.gap_extend();
-    // NEG below is -16384. Keeping penalties below this limit means all
-    // deliberately unreachable-state subtraction remains representable.
-    if !(0..=16_000).contains(&gap_open) || !(0..=16_000).contains(&gap_extend) {
-        return None;
-    }
-
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if !crate::util::simd::avx2() {
-            return None;
-        }
-        // SAFETY: guarded by runtime AVX2 detection; all memory accesses in
-        // the implementation are bounds checked or use fixed-size arrays.
-        return Some(unsafe {
-            if semi_global && query_cbs.is_empty() {
-                score_batch_avx2_impl::<true, false>(
-                    query,
-                    targets,
-                    score_matrix.matrix8u_low(),
-                    score_matrix.matrix8u_high(),
-                    score_matrix.bias(),
-                    query_cbs,
-                    gap_open as i16,
-                    gap_extend as i16,
-                    scratch,
-                )
-            } else if semi_global {
-                score_batch_avx2_impl::<true, true>(
-                    query,
-                    targets,
-                    score_matrix.matrix8u_low(),
-                    score_matrix.matrix8u_high(),
-                    score_matrix.bias(),
-                    query_cbs,
-                    gap_open as i16,
-                    gap_extend as i16,
-                    scratch,
-                )
-            } else if query_cbs.is_empty() {
-                score_batch_avx2_impl::<false, false>(
-                    query,
-                    targets,
-                    score_matrix.matrix8u_low(),
-                    score_matrix.matrix8u_high(),
-                    score_matrix.bias(),
-                    query_cbs,
-                    gap_open as i16,
-                    gap_extend as i16,
-                    scratch,
-                )
-            } else {
-                score_batch_avx2_impl::<false, true>(
-                    query,
-                    targets,
-                    score_matrix.matrix8u_low(),
-                    score_matrix.matrix8u_high(),
-                    score_matrix.bias(),
-                    query_cbs,
-                    gap_open as i16,
-                    gap_extend as i16,
-                    scratch,
-                )
-            }
-        });
-    }
-
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        let _ = (
-            query,
-            targets,
-            score_matrix,
-            query_cbs,
-            semi_global,
-            scratch,
-        );
-        None
-    }
-}
-
-/// Score up to sixteen complete Smith-Waterman matrices in AVX2 lanes.
-///
-/// This is the SIMD counterpart of C++ `dp/swipe/full_swipe.h` for the
-/// score-only configuration. Unlike [`score_batch_avx2`], it walks query rows
-/// directly and therefore does not spend work on the triangular padding of a
-/// synthetic full-width diagonal band.
-pub fn score_full_batch_avx2(
-    query: &[Letter],
-    targets: &[&[Letter]],
-    score_matrix: &ScoreMatrix,
-    query_cbs: &[i8],
-    semi_global: bool,
-    scratch: &mut SimdScoreScratch,
-) -> Option<BatchScores> {
-    if targets.is_empty()
-        || targets.len() > 16
-        || (!query_cbs.is_empty() && query_cbs.len() < query.len())
-    {
-        return None;
-    }
-    let gap_open = score_matrix
-        .gap_open()
-        .checked_add(score_matrix.gap_extend())?;
-    let gap_extend = score_matrix.gap_extend();
-    if !(0..=16_000).contains(&gap_open) || !(0..=16_000).contains(&gap_extend) {
-        return None;
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if !crate::util::simd::avx2() {
-            return None;
-        }
-        // SAFETY: guarded by runtime AVX2 detection.
-        return Some(unsafe {
-            if semi_global {
-                score_full_batch_avx2_impl::<true>(
-                    query,
-                    targets,
-                    score_matrix.matrix16(),
-                    query_cbs,
-                    gap_open as i16,
-                    gap_extend as i16,
-                    scratch,
-                )
-            } else {
-                score_full_batch_avx2_impl::<false>(
-                    query,
-                    targets,
-                    score_matrix.matrix16(),
-                    query_cbs,
-                    gap_open as i16,
-                    gap_extend as i16,
-                    scratch,
-                )
-            }
-        });
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        let _ = (
-            query,
-            targets,
-            score_matrix,
-            query_cbs,
-            semi_global,
-            scratch,
-        );
-        None
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn score_full_batch_avx2_impl<const SEMI_GLOBAL: bool>(
-    query: &[Letter],
-    targets: &[&[Letter]],
-    matrix: &[i16; 32 * 32],
-    query_cbs: &[i8],
-    gap_open: i16,
-    gap_extend: i16,
-    scratch: &mut SimdScoreScratch,
-) -> BatchScores {
-    let rows = query.len() + 1;
-    let delta = if SEMI_GLOBAL { 0 } else { i16::MIN };
-    let zero = arch::_mm256_set1_epi16(delta);
-    let bits_zero = arch::_mm256_setzero_si256();
-    scratch.prev_h.resize(rows, zero);
-    scratch.prev_e.resize(rows, zero);
-    scratch.prev_h.fill(zero);
-    scratch.prev_e.fill(zero);
-    let go = arch::_mm256_set1_epi16(gap_open);
-    let ge = arch::_mm256_set1_epi16(gap_extend);
-
-    let max_i16 = arch::_mm256_set1_epi16(i16::MAX);
-    let mut best = zero;
-    let mut overflow = bits_zero;
-    let max_subject_len = targets.iter().map(|target| target.len()).max().unwrap_or(0);
-
-    for j in 0..max_subject_len {
-        // Match upstream's two-row Matrix: update score/hgap in place and
-        // retain the overwritten score as the next cell's diagonal input.
-        let mut diagonal = scratch.prev_h[0];
-        scratch.prev_h[0] = zero;
-        scratch.prev_e[0] = zero;
-        let mut vertical = zero;
-        for (qpos, &ql) in query.iter().enumerate() {
-            let next_diagonal = scratch.prev_h[qpos + 1];
-            let mut subst = [0i16; 16];
-            let mut valid = [0i16; 16];
-            for lane in 0..targets.len() {
-                if j >= targets[lane].len() {
-                    continue;
-                }
-                valid[lane] = -1;
-                let sl = targets[lane][j];
-                let base = matrix[((ql & crate::basic::value::LETTER_MASK) as usize) * 32
-                    + (sl & crate::basic::value::LETTER_MASK) as usize]
-                    as i32;
-                let value = base + query_cbs.get(qpos).copied().unwrap_or(0) as i32;
-                if !(i16::MIN as i32..=i16::MAX as i32).contains(&value) {
-                    let mut lane_mask = [0i16; 16];
-                    lane_mask[lane] = -1;
-                    overflow = arch::_mm256_or_si256(
-                        overflow,
-                        arch::_mm256_loadu_si256(lane_mask.as_ptr().cast()),
-                    );
-                }
-                subst[lane] = value.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            }
-            let mask = arch::_mm256_loadu_si256(valid.as_ptr().cast());
-            let substitution = arch::_mm256_loadu_si256(subst.as_ptr().cast());
-            let diag = arch::_mm256_adds_epi16(diagonal, substitution);
-            let horizontal = scratch.prev_e[qpos + 1];
-            let mut score = arch::_mm256_max_epi16(diag, horizontal);
-            score = arch::_mm256_max_epi16(score, vertical);
-            score = arch::_mm256_or_si256(
-                arch::_mm256_and_si256(mask, score),
-                arch::_mm256_andnot_si256(mask, zero),
-            );
-            overflow = arch::_mm256_or_si256(overflow, arch::_mm256_cmpeq_epi16(score, max_i16));
-            let open = arch::_mm256_subs_epi16(score, go);
-            let next_horizontal =
-                arch::_mm256_max_epi16(arch::_mm256_subs_epi16(horizontal, ge), open);
-            vertical = arch::_mm256_max_epi16(arch::_mm256_subs_epi16(vertical, ge), open);
-            scratch.prev_h[qpos + 1] = score;
-            scratch.prev_e[qpos + 1] = arch::_mm256_or_si256(
-                arch::_mm256_and_si256(mask, next_horizontal),
-                arch::_mm256_andnot_si256(mask, zero),
-            );
-            vertical = arch::_mm256_or_si256(
-                arch::_mm256_and_si256(mask, vertical),
-                arch::_mm256_andnot_si256(mask, zero),
-            );
-            best = arch::_mm256_max_epi16(best, score);
-            diagonal = next_diagonal;
-        }
-    }
-
-    let mut raw_scores = [0i16; 16];
-    let mut raw_overflow = [0i16; 16];
-    arch::_mm256_storeu_si256(raw_scores.as_mut_ptr().cast(), best);
-    arch::_mm256_storeu_si256(raw_overflow.as_mut_ptr().cast(), overflow);
-    let mut scores = [0i32; 16];
-    let mut overflow_mask = 0u16;
-    for lane in 0..targets.len() {
-        scores[lane] = raw_scores[lane] as i32 - delta as i32;
-        if raw_overflow[lane] != 0 {
-            overflow_mask |= 1 << lane;
-        }
-    }
-    BatchScores {
-        scores,
-        overflow_mask,
-        len: targets.len(),
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn score_batch_avx2_impl<const SEMI_GLOBAL: bool, const HAS_CBS: bool>(
-    query: &[Letter],
-    targets: &[ScoreTarget<'_>],
-    matrix_low: &[i8; 32 * 32],
-    matrix_high: &[i8; 32 * 32],
-    matrix_bias: i8,
-    query_cbs: &[i8],
-    gap_open: i16,
-    gap_extend: i16,
-    scratch: &mut SimdScoreScratch,
-) -> BatchScores {
-    score_batch_avx2_upstream_impl::<SEMI_GLOBAL, HAS_CBS>(
-        query,
-        targets,
-        matrix_low,
-        matrix_high,
-        matrix_bias,
-        query_cbs,
-        gap_open,
-        gap_extend,
-        scratch,
-    )
-}
-
-/// Direct structural port of `dp/swipe/banded_swipe.h` for the AVX2 i16
-/// score-only specialization. The common moving band is essential: it keeps
-/// the query coordinate uniform across lanes and the substitution profile in
-/// vector form throughout the cell loop.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-// The final unrolled cell advances the row pointers past the column;
-// older rustc (e.g. 1.85) flags that last increment as an unused assignment.
-#[allow(unused_assignments)]
-unsafe fn score_batch_avx2_upstream_impl<const SEMI_GLOBAL: bool, const HAS_CBS: bool>(
-    query: &[Letter],
-    targets: &[ScoreTarget<'_>],
-    matrix_low: &[i8; 32 * 32],
-    matrix_high: &[i8; 32 * 32],
-    matrix_bias: i8,
-    query_cbs: &[i8],
-    gap_open: i16,
-    gap_extend: i16,
-    scratch: &mut SimdScoreScratch,
-) -> BatchScores {
-    const LANES: usize = 16;
-    let band = targets
-        .iter()
-        .map(|target| (target.d_end - target.d_begin).max(0) as usize)
-        .max()
-        .unwrap_or(0);
-    if band == 0 {
-        return BatchScores {
-            scores: [0; LANES],
+impl LaneScores {
+    pub(crate) fn empty() -> Self {
+        Self {
+            scores: [0; MAX_I8_LANES],
             overflow_mask: 0,
-            len: targets.len(),
-        };
-    }
-    let i1 = targets
-        .iter()
-        .map(|target| (target.d_end - 1).max(0))
-        .min()
-        .unwrap_or(0);
-    let i0 = i1 + 1 - band as i32;
-    let mut subject_start = [0i32; LANES];
-    let mut band_offset = [0usize; LANES];
-    let mut columns = 0usize;
-    for lane in 0..targets.len() {
-        let target = &targets[lane];
-        let expanded_begin = target.d_end - band as i32;
-        subject_start[lane] = i1 - (target.d_end - 1);
-        band_offset[lane] = (target.d_begin - expanded_begin).max(0) as usize;
-        let subject_end =
-            ((query.len() as i32 - 1 - expanded_begin).min(target.subject.len() as i32 - 1) + 1)
-                .max(0);
-        columns = columns.max((subject_end - subject_start[lane]).max(0) as usize);
-    }
-
-    let delta = if SEMI_GLOBAL { 0 } else { i16::MIN };
-    let zero = arch::_mm256_setzero_si256();
-    let dp_zero = arch::_mm256_set1_epi16(delta);
-    let lane_off = arch::_mm256_set1_epi16(i16::MIN);
-    scratch.prev_h.resize(band, dp_zero);
-    scratch.prev_e.resize(band + 1, dp_zero);
-    scratch.prev_h.fill(dp_zero);
-    scratch.prev_e.fill(dp_zero);
-    if HAS_CBS {
-        scratch.cbs.clear();
-        scratch.cbs.reserve(query.len());
-        for &bias in query_cbs.get_unchecked(..query.len()) {
-            scratch.cbs.push(arch::_mm256_set1_epi16(bias as i16));
         }
-    }
-    let go = arch::_mm256_set1_epi16(gap_open);
-    let ge = arch::_mm256_set1_epi16(gap_extend);
-
-    // A query normally contains only the 20 canonical residue codes.  The
-    // substitution profile is rebuilt for every target column, so avoiding
-    // ambiguity-code rows which this query cannot select is worthwhile.  Do
-    // this once per batch, outside the column loop.
-    // Direct port of RangePartition: each segment has a constant lane mask,
-    // with 0 for lanes whose strict band has begun and i16::MIN otherwise.
-    let mut ordered_offsets = [(0usize, 0usize); LANES];
-    for lane in 0..targets.len() {
-        ordered_offsets[lane] = (band_offset[lane], lane);
-    }
-    ordered_offsets[..targets.len()].sort_unstable();
-    let mut segment_begin = [0usize; LANES];
-    let mut segment_end = [0usize; LANES];
-    let mut segment_masks = [lane_off; LANES];
-    let mut segment_count = 0usize;
-    let mut lanes = [i16::MIN; LANES];
-    let mut cursor = 0usize;
-    while cursor < targets.len() {
-        let begin = ordered_offsets[cursor].0;
-        while cursor < targets.len() && ordered_offsets[cursor].0 == begin {
-            lanes[ordered_offsets[cursor].1] = 0;
-            cursor += 1;
-        }
-        segment_begin[segment_count] = begin;
-        segment_masks[segment_count] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
-        segment_count += 1;
-    }
-    for segment in 0..segment_count {
-        segment_end[segment] = if segment + 1 < segment_count {
-            segment_begin[segment + 1]
-        } else {
-            band
-        };
-    }
-    let mut best = dp_zero;
-    // Semi-global: all-ones lanes inside their own band in each segment.
-    let mut segment_in_band = [zero; LANES];
-    if SEMI_GLOBAL {
-        for segment in 0..segment_count {
-            let mut lanes = [0i16; LANES];
-            for lane in 0..targets.len() {
-                if segment_begin[segment] >= band_offset[lane] {
-                    lanes[lane] = -1;
-                }
-            }
-            segment_in_band[segment] = arch::_mm256_loadu_si256(lanes.as_ptr().cast());
-        }
-    }
-
-    for column in 0..columns {
-        // Semi-global mode holds every cell of a lane outside its subject or
-        // its own band at zero, the boundary of a lone target, so a score
-        // does not depend on the other targets of the batch (round 9; see
-        // `simd_endpoint_pair::banded_impl`).
-        let mut subject = [0i16; LANES];
-        let mut inactive_lanes = [i16::MIN; LANES];
-        let mut started = [0i16; LANES];
-        for lane in 0..targets.len() {
-            let pos = subject_start[lane] + column as i32;
-            if pos >= 0 && pos < targets[lane].subject.len() as i32 {
-                let letter = targets[lane].subject[pos as usize];
-                subject[lane] = (letter & crate::basic::value::LETTER_MASK) as i16;
-                inactive_lanes[lane] = 0;
-                started[lane] = -1;
-            }
-        }
-        let subject = arch::_mm256_loadu_si256(subject.as_ptr().cast());
-        let inactive = arch::_mm256_loadu_si256(inactive_lanes.as_ptr().cast());
-        let started = arch::_mm256_loadu_si256(started.as_ptr().cast());
-        let mut profile: [MaybeUninit<ArchVector>; AMINO_ACID_COUNT] =
-            [const { MaybeUninit::uninit() }; AMINO_ACID_COUNT];
-        // Direct port of AVX2 ScoreVector<int16_t>(letter, subject-vector):
-        // select the low/high 16-residue table with byte shuffles, expand the
-        // biased u8 scores to i16, then remove the matrix bias. This replaces
-        // 512 scalar indexed loads per target column.
-        let high_mask = arch::_mm256_slli_epi16(
-            arch::_mm256_and_si256(subject, arch::_mm256_set1_epi8(0x10)),
-            3,
-        );
-        let seq_low = arch::_mm256_or_si256(subject, high_mask);
-        let seq_high = arch::_mm256_or_si256(
-            subject,
-            arch::_mm256_xor_si256(high_mask, arch::_mm256_set1_epi8(i8::MIN)),
-        );
-        let byte_mask = arch::_mm256_set1_epi16(255);
-        let bias = arch::_mm256_set1_epi16(matrix_bias as i16);
-        // Match upstream's fixed 26-row profile loop. Iterating a sparse query
-        // mask looked attractive, but tzcnt/blsr and loop-control overhead
-        // retired about 0.2% more instructions end-to-end.
-        for query_letter in 0..AMINO_ACID_COUNT {
-            let row = query_letter * 32;
-            // ScoreMatrix mirrors C++ `alignas(32)` and each row is exactly
-            // 32 bytes, so these are aligned loads just like upstream.
-            let low = arch::_mm256_load_si256(matrix_low.as_ptr().add(row).cast());
-            let high = arch::_mm256_load_si256(matrix_high.as_ptr().add(row).cast());
-            let lo_score = arch::_mm256_shuffle_epi8(low, seq_low);
-            let hi_score = arch::_mm256_shuffle_epi8(high, seq_high);
-            let expanded =
-                arch::_mm256_and_si256(arch::_mm256_or_si256(lo_score, hi_score), byte_mask);
-            profile
-                .get_unchecked_mut(query_letter)
-                .write(arch::_mm256_subs_epi16(expanded, bias));
-        }
-
-        let moving_i0 = i0 + column as i32;
-        let query_begin = moving_i0.max(0);
-        let query_end = (i1 + column as i32).min(query.len() as i32 - 1) + 1;
-        let query_row_begin = (query_begin - moving_i0) as usize;
-        let query_row_end = (query_end - moving_i0) as usize;
-        let mut vertical = dp_zero;
-        let mut col_best = dp_zero;
-        for segment in 0..segment_count {
-            let row_begin = segment_begin[segment].max(query_row_begin);
-            let row_end = segment_end[segment].min(query_row_end);
-            if row_begin >= row_end {
-                continue;
-            }
-            let target_mask = arch::_mm256_or_si256(segment_masks[segment], inactive);
-            let keep = arch::_mm256_and_si256(segment_in_band[segment], started);
-            vertical = arch::_mm256_adds_epi16(vertical, target_mask);
-            if SEMI_GLOBAL {
-                vertical = arch::_mm256_and_si256(vertical, keep);
-            }
-            let q_start = (moving_i0 + row_begin as i32) as usize;
-            let mut query_ptr = query.as_ptr().add(q_start);
-            let mut cbs_ptr = if HAS_CBS {
-                scratch.cbs.as_ptr().add(q_start)
-            } else {
-                std::ptr::NonNull::<ArchVector>::dangling().as_ptr()
-            };
-            let mut row = row_begin;
-            macro_rules! update_cell {
-                () => {{
-                    let query_letter = *query_ptr & crate::basic::value::LETTER_MASK;
-                    let base = *profile
-                        .get_unchecked(query_letter as usize)
-                        .assume_init_ref();
-                    let query_bias = if HAS_CBS { *cbs_ptr } else { zero };
-                    let substitution = arch::_mm256_adds_epi16(
-                        arch::_mm256_adds_epi16(base, query_bias),
-                        target_mask,
-                    );
-                    let diagonal =
-                        arch::_mm256_adds_epi16(*scratch.prev_h.get_unchecked(row), substitution);
-                    let horizontal = arch::_mm256_adds_epi16(
-                        *scratch.prev_e.get_unchecked(row + 1),
-                        target_mask,
-                    );
-                    let mut score = arch::_mm256_max_epi16(diagonal, horizontal);
-                    score = arch::_mm256_max_epi16(score, vertical);
-                    if SEMI_GLOBAL {
-                        score = arch::_mm256_and_si256(score, keep);
-                    }
-                    let open = arch::_mm256_subs_epi16(score, go);
-                    let mut next_horizontal =
-                        arch::_mm256_max_epi16(arch::_mm256_subs_epi16(horizontal, ge), open);
-                    vertical = arch::_mm256_max_epi16(arch::_mm256_subs_epi16(vertical, ge), open);
-                    if SEMI_GLOBAL {
-                        next_horizontal = arch::_mm256_and_si256(next_horizontal, keep);
-                        vertical = arch::_mm256_and_si256(vertical, keep);
-                    }
-                    *scratch.prev_h.get_unchecked_mut(row) = score;
-                    *scratch.prev_e.get_unchecked_mut(row) = next_horizontal;
-                    col_best = arch::_mm256_max_epi16(col_best, score);
-                    query_ptr = query_ptr.add(1);
-                    if HAS_CBS {
-                        cbs_ptr = cbs_ptr.add(1);
-                    }
-                    row += 1;
-                }};
-            }
-            while row + 1 < row_end {
-                update_cell!();
-                update_cell!();
-            }
-            if row < row_end {
-                update_cell!();
-            }
-            debug_assert_eq!(row, row_end);
-        }
-        best = arch::_mm256_max_epi16(best, col_best);
-    }
-
-    let mut raw_scores = [0i16; LANES];
-    let mut raw_overflow = [0i16; LANES];
-    arch::_mm256_storeu_si256(raw_scores.as_mut_ptr().cast(), best);
-    let overflow = arch::_mm256_cmpeq_epi16(best, arch::_mm256_set1_epi16(i16::MAX));
-    arch::_mm256_storeu_si256(raw_overflow.as_mut_ptr().cast(), overflow);
-    let mut scores = [0i32; LANES];
-    let mut overflow_mask = 0u16;
-    for lane in 0..targets.len() {
-        scores[lane] = raw_scores[lane] as i32 - delta as i32;
-        if raw_overflow[lane] != 0 {
-            overflow_mask |= 1 << lane;
-        }
-    }
-    BatchScores {
-        scores,
-        overflow_mask,
-        len: targets.len(),
     }
 }
 
-#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
-mod tests {
-    use super::*;
-    use crate::basic::value::{LETTER_MASK, SEED_MASK};
+/// One DP row of all lanes, aligned for whole-vector loads at every level.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct Row([i16; MAX_I16_LANES]);
 
-    fn scalar(query: &[Letter], target: ScoreTarget<'_>, matrix: &ScoreMatrix, cbs: &[i8]) -> i32 {
-        let qlen = query.len();
-        let neg = i32::MIN / 4;
-        let go = matrix.gap_open() + matrix.gap_extend();
-        let ge = matrix.gap_extend();
-        let mut ph = vec![0; qlen + 1];
-        let mut pe = vec![neg; qlen + 1];
-        let mut best = 0;
-        for (spos, &s) in target.subject.iter().enumerate() {
-            let mut ch = vec![0; qlen + 1];
-            let mut ce = vec![neg; qlen + 1];
-            let mut f = neg;
-            for i in 1..=qlen {
-                let qpos = i - 1;
-                let valid = qpos as i32 >= target.d_begin + spos as i32
-                    && (qpos as i32) < target.d_end + spos as i32;
-                if !valid {
+/// DP rows reused across batches (score row, horizontal-gap row, and the
+/// composition-based bias of every query position in all lanes).
+#[derive(Default)]
+pub(crate) struct ScoreScratch {
+    h: Vec<Row>,
+    e: Vec<Row>,
+    cbs: Vec<Row>,
+}
+
+/// Number of target lanes [`score_batch_i16`] accepts on this machine.
+pub(crate) fn lanes() -> usize {
+    level::best_i16_lanes()
+}
+
+/// Score at most [`lanes`] targets in `i16` lanes.
+///
+/// `None` when the batch is empty or too large, `cbs` is shorter than the
+/// query, the query has a letter outside the amino-acid profile, or the
+/// penalties are outside the kernel's range; the caller then uses the scalar
+/// `i32` kernel. `semi_global` selects upstream's `DELTA = 0`
+/// specialization, local alignment the `SHRT_MIN`-biased one. Adjusted
+/// target matrices use other score scaling and stay on the scalar path.
+pub(crate) fn score_batch_i16(
+    query: &[Letter],
+    targets: &[ScoreTarget<'_>],
+    score_matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    scratch: &mut ScoreScratch,
+) -> Option<LaneScores> {
+    let kernel = Banded16::new(query, targets, score_matrix, cbs, semi_global, scratch, lanes())?;
+    Some(level::dispatch(kernel))
+}
+
+/// The common moving band of a batch (upstream `banded_swipe.h`): every
+/// lane's band is widened to the batch's widest, aligned at its end, and the
+/// rows of a column are query positions `i0 + column ..= i1 + column`.
+pub(super) struct BandGeometry {
+    pub band: usize,
+    pub i0: i32,
+    pub i1: i32,
+    /// Subject position of lane `k` in column 0 (negative: starts later).
+    pub subject_start: [i32; MAX_I8_LANES],
+    /// First row of lane `k`'s own band.
+    pub band_offset: [usize; MAX_I8_LANES],
+    pub columns: usize,
+}
+
+impl BandGeometry {
+    /// `None` if no target has a non-empty band.
+    #[inline(always)]
+    pub fn new(query_len: usize, targets: &[ScoreTarget<'_>]) -> Option<Self> {
+        let band = targets
+            .iter()
+            .map(|target| (target.d_end - target.d_begin).max(0) as usize)
+            .max()
+            .unwrap_or(0);
+        if band == 0 {
+            return None;
+        }
+        let i1 = targets
+            .iter()
+            .map(|target| (target.d_end - 1).max(0))
+            .min()
+            .unwrap_or(0);
+        let i0 = i1 + 1 - band as i32;
+        let mut subject_start = [0i32; MAX_I8_LANES];
+        let mut band_offset = [0usize; MAX_I8_LANES];
+        let mut columns = 0usize;
+        for (lane, target) in targets.iter().enumerate() {
+            let expanded_begin = target.d_end - band as i32;
+            subject_start[lane] = i1 - (target.d_end - 1);
+            band_offset[lane] = (target.d_begin - expanded_begin).max(0) as usize;
+            let subject_end = ((query_len as i32 - 1 - expanded_begin)
+                .min(target.subject.len() as i32 - 1)
+                + 1)
+            .max(0);
+            columns = columns.max((subject_end - subject_start[lane]).max(0) as usize);
+        }
+        Some(Self {
+            band,
+            i0,
+            i1,
+            subject_start,
+            band_offset,
+            columns,
+        })
+    }
+
+    /// Rows of `column` inside the query.
+    #[inline(always)]
+    pub fn query_rows(&self, column: usize, query_len: usize) -> (i32, usize, usize) {
+        let moving_i0 = self.i0 + column as i32;
+        let query_begin = moving_i0.max(0);
+        let query_end = (self.i1 + column as i32).min(query_len as i32 - 1) + 1;
+        (
+            moving_i0,
+            (query_begin - moving_i0) as usize,
+            (query_end - moving_i0).max(0) as usize,
+        )
+    }
+}
+
+/// Row `letter` of a 32-column score table.
+#[inline(always)]
+pub(super) fn table_row(matrix: &[i8; 32 * 32], letter: usize) -> &[i8; 32] {
+    matrix[letter * 32..letter * 32 + 32].try_into().unwrap()
+}
+
+struct Banded16<'a> {
+    query: &'a [Letter],
+    targets: &'a [ScoreTarget<'a>],
+    matrix: &'a [i8; 32 * 32],
+    cbs: &'a [i8],
+    semi_global: bool,
+    gap_open: i16,
+    gap_extend: i16,
+    scratch: &'a mut ScoreScratch,
+}
+
+impl<'a> Banded16<'a> {
+    fn new(
+        query: &'a [Letter],
+        targets: &'a [ScoreTarget<'a>],
+        score_matrix: &'a ScoreMatrix,
+        cbs: &'a [i8],
+        semi_global: bool,
+        scratch: &'a mut ScoreScratch,
+        lanes: usize,
+    ) -> Option<Self> {
+        if targets.is_empty()
+            || targets.len() > lanes
+            || (!cbs.is_empty() && cbs.len() < query.len())
+        {
+            return None;
+        }
+        // The profile holds the amino-acid rows only.
+        if query
+            .iter()
+            .any(|&letter| (letter & LETTER_MASK) as usize >= AMINO_ACID_COUNT)
+        {
+            return None;
+        }
+        let gap_open = score_matrix
+            .gap_open()
+            .checked_add(score_matrix.gap_extend())?;
+        let gap_extend = score_matrix.gap_extend();
+        // Unreachable states sit near `i16::MIN`; penalties up to this
+        // bound keep their saturating subtraction exact where it matters.
+        if !(0..=16_000).contains(&gap_open) || !(0..=16_000).contains(&gap_extend) {
+            return None;
+        }
+        Some(Self {
+            query,
+            targets,
+            // The `i8` table (equal to the 16-bit scores for the 26 letters,
+            // `score_matrix::tests`), looked up per subject vector as
+            // upstream's AVX2 `ScoreVector<int16_t>` does.
+            matrix: score_matrix.matrix8(),
+            cbs,
+            semi_global,
+            gap_open: gap_open as i16,
+            gap_extend: gap_extend as i16,
+            scratch,
+        })
+    }
+
+    #[inline(always)]
+    fn run_at<L: SimdLevel, const SEMI_GLOBAL: bool, const HAS_CBS: bool>(
+        self,
+        level: L,
+    ) -> LaneScores {
+        let Self {
+            query,
+            targets,
+            matrix,
+            cbs,
+            gap_open,
+            gap_extend,
+            scratch,
+            ..
+        } = self;
+        let Some(geometry) = BandGeometry::new(query.len(), targets) else {
+            return LaneScores::empty();
+        };
+        let band = geometry.band;
+        let lane_count = targets.len();
+        let delta = if SEMI_GLOBAL { 0 } else { i16::MIN };
+        let zero = level.splat_i16(0);
+        let dp_zero = level.splat_i16(delta);
+        let lane_off = level.splat_i16(i16::MIN);
+        let go = level.splat_i16(gap_open);
+        let ge = level.splat_i16(gap_extend);
+        scratch.h.clear();
+        scratch.h.resize(band, Row([delta; MAX_I16_LANES]));
+        scratch.e.clear();
+        scratch.e.resize(band + 1, Row([delta; MAX_I16_LANES]));
+        if HAS_CBS {
+            scratch.cbs.clear();
+            scratch
+                .cbs
+                .extend(cbs[..query.len()].iter().map(|&bias| Row([i16::from(bias); MAX_I16_LANES])));
+        }
+
+        // Upstream `RangePartition`: each segment of rows has a constant
+        // lane mask, 0 for lanes whose own band has begun and `i16::MIN`
+        // otherwise.
+        let mut ordered_offsets = [(0usize, 0usize); MAX_I16_LANES];
+        for lane in 0..lane_count {
+            ordered_offsets[lane] = (geometry.band_offset[lane], lane);
+        }
+        ordered_offsets[..lane_count].sort_unstable();
+        let mut segment_begin = [0usize; MAX_I16_LANES];
+        let mut segment_end = [0usize; MAX_I16_LANES];
+        let mut segment_masks = [lane_off; MAX_I16_LANES];
+        let mut segment_count = 0usize;
+        let mut lanes = [i16::MIN; MAX_I16_LANES];
+        let mut cursor = 0usize;
+        while cursor < lane_count {
+            let begin = ordered_offsets[cursor].0;
+            while cursor < lane_count && ordered_offsets[cursor].0 == begin {
+                lanes[ordered_offsets[cursor].1] = 0;
+                cursor += 1;
+            }
+            segment_begin[segment_count] = begin;
+            segment_masks[segment_count] = level.load_i16(&lanes);
+            segment_count += 1;
+        }
+        for segment in 0..segment_count {
+            segment_end[segment] = if segment + 1 < segment_count {
+                segment_begin[segment + 1]
+            } else {
+                band
+            };
+        }
+        // Semi-global: all ones in the lanes inside their own band.
+        let mut segment_in_band = [zero; MAX_I16_LANES];
+        if SEMI_GLOBAL {
+            for segment in 0..segment_count {
+                let mut lanes = [0i16; MAX_I16_LANES];
+                for lane in 0..lane_count {
+                    if segment_begin[segment] >= geometry.band_offset[lane] {
+                        lanes[lane] = -1;
+                    }
+                }
+                segment_in_band[segment] = level.load_i16(&lanes);
+            }
+        }
+
+        let mut best = dp_zero;
+        for column in 0..geometry.columns {
+            // Semi-global mode holds every cell of a lane outside its subject
+            // or its own band at zero, the boundary of a lone target, so a
+            // score does not depend on the other targets of the batch (round
+            // 9; see `simd_endpoint_pair::banded_impl`).
+            let mut subject = [0i8; MAX_I8_LANES];
+            let mut inactive = [i16::MIN; MAX_I16_LANES];
+            let mut started = [0i16; MAX_I16_LANES];
+            for (lane, target) in targets.iter().enumerate() {
+                let pos = geometry.subject_start[lane] + column as i32;
+                if pos >= 0 && pos < target.subject.len() as i32 {
+                    subject[lane] = target.subject[pos as usize] & LETTER_MASK;
+                    inactive[lane] = 0;
+                    started[lane] = -1;
+                }
+            }
+            let inactive = level.load_i16(&inactive);
+            let started = level.load_i16(&started);
+            // Upstream's AVX2 `ScoreVector<int16_t>(letter, subject)`: one
+            // table lookup per query letter for all lanes.
+            let subject = level.load_i8(&subject);
+            let mut profile = [zero; 32];
+            for (letter, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
+                *slot = level.widen_low_i8(level.lookup32_i8(table_row(matrix, letter), subject));
+            }
+
+            let (moving_i0, query_row_begin, query_row_end) =
+                geometry.query_rows(column, query.len());
+            let mut vertical = dp_zero;
+            let mut col_best = dp_zero;
+            for segment in 0..segment_count {
+                let row_begin = segment_begin[segment].max(query_row_begin);
+                let row_end = segment_end[segment].min(query_row_end);
+                if row_begin >= row_end {
                     continue;
                 }
-                let subst = matrix.score(query[qpos] & LETTER_MASK, s & LETTER_MASK)
-                    + if cbs.is_empty() { 0 } else { cbs[qpos] as i32 };
-                let h = (ph[i - 1] + subst).max(pe[i]).max(f).max(0);
-                ch[i] = h;
-                ce[i] = (pe[i] - ge).max(h - go);
-                f = (f - ge).max(h - go);
-                best = best.max(h);
+                let target_mask = level.or_i16(segment_masks[segment], inactive);
+                let keep = level.and_i16(segment_in_band[segment], started);
+                vertical = level.adds_i16(vertical, target_mask);
+                if SEMI_GLOBAL {
+                    vertical = level.and_i16(vertical, keep);
+                }
+                let rows = row_end - row_begin;
+                let q_start = (moving_i0 + row_begin as i32) as usize;
+                let letters = &query[q_start..q_start + rows];
+                let biases = if HAS_CBS {
+                    &scratch.cbs[q_start..q_start + rows]
+                } else {
+                    &[][..]
+                };
+                let h = &mut scratch.h[row_begin..row_end];
+                let e = &mut scratch.e[row_begin..row_end + 1];
+                for row in 0..rows {
+                    let mut substitution = profile[(letters[row] & LETTER_MASK) as usize];
+                    if HAS_CBS {
+                        substitution = level.adds_i16(substitution, level.load_i16(&biases[row].0));
+                    }
+                    let substitution = level.adds_i16(substitution, target_mask);
+                    let diagonal = level.adds_i16(level.load_i16(&h[row].0), substitution);
+                    let horizontal = level.adds_i16(level.load_i16(&e[row + 1].0), target_mask);
+                    let mut score = level.max_i16(diagonal, horizontal);
+                    score = level.max_i16(score, vertical);
+                    if SEMI_GLOBAL {
+                        score = level.and_i16(score, keep);
+                    }
+                    let open = level.subs_i16(score, go);
+                    let mut next_horizontal = level.max_i16(level.subs_i16(horizontal, ge), open);
+                    vertical = level.max_i16(level.subs_i16(vertical, ge), open);
+                    if SEMI_GLOBAL {
+                        next_horizontal = level.and_i16(next_horizontal, keep);
+                        vertical = level.and_i16(vertical, keep);
+                    }
+                    level.store_i16(&mut h[row].0, score);
+                    level.store_i16(&mut e[row].0, next_horizontal);
+                    col_best = level.max_i16(col_best, score);
+                }
             }
-            ph = ch;
-            pe = ce;
+            best = level.max_i16(best, col_best);
+        }
+
+        let mut raw = [0i16; MAX_I16_LANES];
+        level.store_i16(&mut raw, best);
+        let saturated =
+            level.negative_lanes_i16(level.eq_i16(best, level.splat_i16(i16::MAX)));
+        let mut result = LaneScores::empty();
+        for lane in 0..lane_count {
+            result.scores[lane] = i32::from(raw[lane]) - i32::from(delta);
+        }
+        result.overflow_mask = saturated & lane_mask(lane_count);
+        result
+    }
+}
+
+/// The low `lanes` bits.
+pub(super) fn lane_mask(lanes: usize) -> u32 {
+    if lanes >= 32 {
+        u32::MAX
+    } else {
+        (1 << lanes) - 1
+    }
+}
+
+impl SimdKernel for Banded16<'_> {
+    type Output = LaneScores;
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) -> LaneScores {
+        match (self.semi_global, !self.cbs.is_empty()) {
+            (true, true) => self.run_at::<L, true, true>(level),
+            (true, false) => self.run_at::<L, true, false>(level),
+            (false, true) => self.run_at::<L, false, true>(level),
+            (false, false) => self.run_at::<L, false, false>(level),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn score_batch_i16_at<L: SimdLevel>(
+    level: L,
+    query: &[Letter],
+    targets: &[ScoreTarget<'_>],
+    score_matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    scratch: &mut ScoreScratch,
+) -> Option<LaneScores> {
+    let kernel =
+        Banded16::new(query, targets, score_matrix, cbs, semi_global, scratch, L::I16_LANES)?;
+    Some(level.vectorize(kernel))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::basic::value::{SEED_MASK, SUPER_HARD_MASK};
+
+    /// Exact local strict-band Smith-Waterman score in `i32`.
+    pub(in crate::dp::swipe) fn scalar_local(
+        query: &[Letter],
+        target: ScoreTarget<'_>,
+        matrix: &ScoreMatrix,
+        cbs: &[i8],
+    ) -> i32 {
+        let neg = i32::MIN / 4;
+        let open = matrix.gap_open() + matrix.gap_extend();
+        let extend = matrix.gap_extend();
+        let mut prev_h = vec![0; query.len() + 1];
+        let mut prev_e = vec![neg; query.len() + 1];
+        let mut best = 0;
+        for (j, &subject_letter) in target.subject.iter().enumerate() {
+            let mut h = vec![0; query.len() + 1];
+            let mut e = vec![neg; query.len() + 1];
+            let mut vertical = neg;
+            for i in 1..=query.len() {
+                let q = i - 1;
+                if (q as i32) < target.d_begin + j as i32 || q as i32 >= target.d_end + j as i32 {
+                    continue;
+                }
+                let substitution = matrix.score(query[q] & LETTER_MASK, subject_letter & LETTER_MASK)
+                    + cbs.get(q).copied().map_or(0, i32::from);
+                let score = (prev_h[i - 1] + substitution).max(prev_e[i]).max(vertical).max(0);
+                h[i] = score;
+                e[i] = (prev_e[i] - extend).max(score - open);
+                vertical = (vertical - extend).max(score - open);
+                best = best.max(score);
+            }
+            prev_h = h;
+            prev_e = e;
         }
         best
     }
 
-    #[test]
-    fn randomized_avx2_matches_i32_scalar_with_strict_bands() {
-        if !crate::util::simd::avx2() {
-            return;
+    pub(in crate::dp::swipe) struct Rng(pub u64);
+
+    impl Rng {
+        pub fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
         }
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
-        let mut state = 0x5eed_cafe_u64;
-        let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (state >> 32) as u32
-        };
-        let mut scratch = SimdScoreScratch::default();
-        for _ in 0..80 {
-            let qlen = 1 + next() as usize % 73;
-            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 25) as Letter).collect();
-            let cbs: Vec<i8> = (0..qlen).map(|_| (next() % 5) as i8 - 2).collect();
-            let lane_count = 1 + next() as usize % 16;
-            let mut subjects = Vec::with_capacity(lane_count);
-            let mut bands = Vec::with_capacity(lane_count);
-            for _ in 0..lane_count {
-                let len = 1 + next() as usize % 81;
-                let mut subject: Vec<Letter> = (0..len).map(|_| (next() % 25) as Letter).collect();
-                if next() % 3 == 0 {
-                    let pos = next() as usize % len;
-                    subject[pos] |= SEED_MASK;
-                }
-                subjects.push(subject);
-                let begin = next() as i32 % 31 - 15;
-                let width = 1 + next() as i32 % 40;
-                bands.push((begin, begin + width));
+
+        /// Mostly the 20 amino acids; also X, `*`, the hard mask and
+        /// seed-marked letters.
+        pub fn letter(&mut self) -> Letter {
+            match self.next() % 40 {
+                0 => SUPER_HARD_MASK,
+                1 => 23,
+                2 => 24,
+                3 => (self.next() % 20) as Letter | SEED_MASK,
+                v => (v % 20) as Letter,
             }
-            let targets: Vec<_> = subjects
-                .iter()
-                .zip(&bands)
-                .map(|(subject, &(d_begin, d_end))| ScoreTarget {
-                    subject,
-                    d_begin,
-                    d_end,
-                })
-                .collect();
-            let got =
-                score_batch_avx2(&query, &targets, &matrix, &cbs, false, &mut scratch).unwrap();
-            let got_without_cbs =
-                score_batch_avx2(&query, &targets, &matrix, &[], false, &mut scratch).unwrap();
-            assert_eq!(got.overflow_mask, 0);
-            assert_eq!(got_without_cbs.overflow_mask, 0);
-            for lane in 0..lane_count {
+        }
+    }
+
+    /// A random batch: subjects (some homologous to the query) and bands
+    /// inside, overhanging and outside the matrix, empty ones included.
+    pub(in crate::dp::swipe) fn random_batch(
+        rng: &mut Rng,
+        lanes: usize,
+        max_qlen: usize,
+    ) -> (Vec<Letter>, Vec<Vec<Letter>>, Vec<(i32, i32)>, Vec<i8>) {
+        let qlen = 1 + rng.next() as usize % max_qlen;
+        let query: Vec<Letter> = (0..qlen).map(|_| rng.letter()).collect();
+        let count = 1 + rng.next() as usize % lanes;
+        let mut subjects = Vec::with_capacity(count);
+        let mut bands = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut diagonal = None;
+            let subject: Vec<Letter> = if rng.next() % 3 == 0 {
+                let start = rng.next() as usize % qlen;
+                diagonal = Some(start as i32);
+                let mut s = query[start..].repeat(1 + rng.next() as usize % 3);
+                for letter in s.iter_mut() {
+                    if rng.next() % 8 == 0 {
+                        *letter = rng.letter();
+                    }
+                }
+                s.truncate(1 + rng.next() as usize % s.len());
+                s
+            } else {
+                (0..1 + rng.next() as usize % (max_qlen + 20)).map(|_| rng.letter()).collect()
+            };
+            let lo = 1 - subject.len() as i32;
+            let hi = qlen as i32;
+            let width = match rng.next() % 8 {
+                0 => -(rng.next() as i32 % 3),
+                1 => 1 + rng.next() as i32 % (2 * max_qlen as i32),
+                _ => 1 + rng.next() as i32 % 40,
+            };
+            let d_begin = match diagonal {
+                // Around the homologous diagonal (high scores).
+                Some(diagonal) if rng.next() % 2 == 0 => diagonal - rng.next() as i32 % 8,
+                _ => (rng.next() as i32).rem_euclid(hi - lo + 40) + lo - 20,
+            };
+            subjects.push(subject);
+            bands.push((d_begin, d_begin + width));
+        }
+        let cbs = if rng.next() % 3 == 0 {
+            Vec::new()
+        } else {
+            (0..qlen).map(|_| (rng.next() % 9) as i8 - 4).collect()
+        };
+        (query, subjects, bands, cbs)
+    }
+
+    pub(in crate::dp::swipe) fn targets<'a>(
+        subjects: &'a [Vec<Letter>],
+        bands: &[(i32, i32)],
+    ) -> Vec<ScoreTarget<'a>> {
+        subjects
+            .iter()
+            .zip(bands)
+            .map(|(subject, &(d_begin, d_end))| ScoreTarget {
+                subject,
+                d_begin,
+                d_end,
+            })
+            .collect()
+    }
+
+    fn portable_reference(
+        lanes: usize,
+        query: &[Letter],
+        targets: &[ScoreTarget<'_>],
+        matrix: &ScoreMatrix,
+        cbs: &[i8],
+        semi_global: bool,
+    ) -> Option<LaneScores> {
+        let mut scratch = ScoreScratch::default();
+        match lanes {
+            8 => score_batch_i16_at(level::Portable::<16>, query, targets, matrix, cbs, semi_global, &mut scratch),
+            16 => score_batch_i16_at(level::Portable::<32>, query, targets, matrix, cbs, semi_global, &mut scratch),
+            other => panic!("no portable reference for {other} lanes"),
+        }
+    }
+
+    fn check_level<L: SimdLevel>(level: L) {
+        let matrices = [
+            ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap(),
+            ScoreMatrix::new("BLOSUM45", 14, 2, 0, 1, 0).unwrap(),
+        ];
+        let mut rng = Rng(0x5eed_cafe_1616);
+        // One scratch across batches of every shape.
+        let mut scratch = ScoreScratch::default();
+        let mut compared = 0;
+        for case in 0..400 {
+            let matrix = &matrices[case % 2];
+            let (query, subjects, bands, cbs) =
+                random_batch(&mut rng, L::I16_LANES, if case % 10 == 0 { 400 } else { 90 });
+            let targets = targets(&subjects, &bands);
+            for semi_global in [false, true] {
+                let got = score_batch_i16_at(level, &query, &targets, matrix, &cbs, semi_global, &mut scratch)
+                    .unwrap();
+                let context = format!("case {case} semi {semi_global} bands {bands:?}");
                 assert_eq!(
-                    got.scores[lane],
-                    scalar(&query, targets[lane], &matrix, &cbs),
-                    "lane {lane}, qlen {qlen}, band {:?}",
-                    bands[lane]
+                    Some(got),
+                    portable_reference(L::I16_LANES, &query, &targets, matrix, &cbs, semi_global),
+                    "{context}"
                 );
-                assert_eq!(
-                    got_without_cbs.scores[lane],
-                    scalar(&query, targets[lane], &matrix, &[]),
-                    "no-CBS lane {lane}, qlen {qlen}, band {:?}",
-                    bands[lane]
-                );
+                assert_eq!(got.overflow_mask, 0, "{context}");
+                for (lane, &target) in targets.iter().enumerate() {
+                    if semi_global {
+                        // A lane scores as if alone in its batch.
+                        let alone = score_batch_i16_at(
+                            level,
+                            &query,
+                            &[target],
+                            matrix,
+                            &cbs,
+                            true,
+                            &mut ScoreScratch::default(),
+                        )
+                        .unwrap();
+                        assert_eq!(got.scores[lane], alone.scores[0], "{context} lane {lane}");
+                    } else {
+                        assert_eq!(
+                            got.scores[lane],
+                            scalar_local(&query, target, matrix, &cbs),
+                            "{context} lane {lane}"
+                        );
+                    }
+                    compared += 1;
+                }
+                assert!(got.scores[targets.len()..].iter().all(|&score| score == 0));
+            }
+        }
+        assert!(compared > 2000, "{compared}");
+    }
+
+    #[test]
+    fn every_level_matches_scalar() {
+        check_level(level::Portable::<16>);
+        check_level(level::Portable::<32>);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(neon) = level::Neon::detect() {
+            check_level(neon);
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if let Some(sse41) = level::Sse41::detect() {
+                check_level(sse41);
+            }
+            if let Some(avx2) = level::Avx2::detect() {
+                check_level(avx2);
             }
         }
     }
 
     #[test]
-    fn avx2_score_treats_seed_mask_as_lookup_only_metadata() {
-        if !crate::util::simd::avx2() {
-            return;
+    fn dispatch_matches_portable_and_reports_overflow_per_lane() {
+        // The local kernel is `SHRT_MIN`-biased: W/W scores of 11 accumulate
+        // through 65,535 before the lane saturates.
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
+        let query = vec![17; 7_000];
+        let long = vec![17; 7_000];
+        let short = vec![17; 20];
+        let mut targets = vec![
+            ScoreTarget {
+                subject: &long,
+                d_begin: 0,
+                d_end: 1,
+            },
+            ScoreTarget {
+                subject: &short,
+                d_begin: 0,
+                d_end: 1,
+            },
+        ];
+        targets.resize(lanes(), targets[1]);
+        targets[lanes() - 1] = targets[0];
+        let overflow = 1 | 1 << (lanes() - 1);
+        for semi_global in [false, true] {
+            let got = score_batch_i16(&query, &targets, &matrix, &[], semi_global, &mut ScoreScratch::default())
+                .unwrap();
+            assert_eq!(got.overflow_mask, overflow);
+            assert_eq!(got.scores[1], 220);
+            assert_eq!(
+                Some(got),
+                portable_reference(lanes(), &query, &targets, &matrix, &[], semi_global)
+            );
         }
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        // Semi-global lanes saturate at `i16::MAX`.
+        let medium = vec![17; 3_000];
+        let got = score_batch_i16(
+            &query,
+            &[ScoreTarget {
+                subject: &medium,
+                d_begin: 0,
+                d_end: 1,
+            }],
+            &matrix,
+            &[],
+            true,
+            &mut ScoreScratch::default(),
+        )
+        .unwrap();
+        assert_eq!((got.scores[0], got.overflow_mask), (i16::MAX as i32, 1));
+        let got = score_batch_i16(
+            &query,
+            &[ScoreTarget {
+                subject: &medium,
+                d_begin: 0,
+                d_end: 1,
+            }],
+            &matrix,
+            &[],
+            false,
+            &mut ScoreScratch::default(),
+        )
+        .unwrap();
+        assert_eq!((got.scores[0], got.overflow_mask), (33_000, 0));
+    }
+
+    #[test]
+    fn seed_mask_is_lookup_only_metadata() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
         let query = vec![17; 12];
         let plain = vec![17; 12];
         let marked: Vec<_> = plain.iter().map(|&letter| letter | SEED_MASK).collect();
+        let marked_query: Vec<_> = query.iter().map(|&letter| letter | SEED_MASK).collect();
         let targets = [
             ScoreTarget {
                 subject: &plain,
@@ -759,63 +729,16 @@ mod tests {
                 d_end: 1,
             },
         ];
-        let mut scratch = SimdScoreScratch::default();
-        let banded = score_batch_avx2(&query, &targets, &matrix, &[], false, &mut scratch).unwrap();
-        assert_eq!(banded.scores[0], banded.scores[1]);
-        let full = score_full_batch_avx2(
-            &query,
-            &[plain.as_slice(), marked.as_slice()],
-            &matrix,
-            &[],
-            false,
-            &mut scratch,
-        )
-        .unwrap();
-        assert_eq!(full.scores[0], full.scores[1]);
-    }
-
-    #[test]
-    fn reports_i16_score_overflow_per_lane() {
-        if !crate::util::simd::avx2() {
-            return;
-        }
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
-        // The banded kernel uses DIAMOND's SHRT_MIN-biased representation,
-        // so W/W scores of 11 can accumulate through 65,535 before overflow.
-        let query = vec![17; 7_000];
-        let long = vec![17; 7_000];
-        let short = vec![17; 20];
-        let targets = [
-            ScoreTarget {
-                subject: &long,
-                d_begin: 0,
-                d_end: 1,
-            },
-            ScoreTarget {
-                subject: &short,
-                d_begin: 0,
-                d_end: 1,
-            },
-        ];
-        let got = score_batch_avx2(
-            &query,
-            &targets,
-            &matrix,
-            &[],
-            false,
-            &mut SimdScoreScratch::default(),
-        )
-        .unwrap();
-        assert_eq!(got.overflow_mask, 1);
-        assert_eq!(got.scores[1], 220);
+        let mut scratch = ScoreScratch::default();
+        let got = score_batch_i16(&query, &targets, &matrix, &[], false, &mut scratch).unwrap();
+        assert_eq!(got.scores[..2], [132, 132]);
+        let got = score_batch_i16(&marked_query, &targets, &matrix, &[], false, &mut scratch).unwrap();
+        assert_eq!(got.scores[..2], [132, 132]);
     }
 
     #[test]
     fn semi_global_does_not_clamp_each_cell_to_zero() {
-        if !crate::util::simd::avx2() {
-            return;
-        }
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
         let query: Vec<Letter> = b"011000010110111010111100000101"
             .iter()
             .map(|&x| (x - b'0') as Letter)
@@ -829,76 +752,57 @@ mod tests {
             d_begin: -3,
             d_end: 13,
         }];
-        let got = score_batch_avx2(
-            &query,
-            &targets,
-            &matrix,
-            &[],
-            true,
-            &mut SimdScoreScratch::default(),
-        )
-        .unwrap();
-        assert_eq!(got.overflow_mask, 0);
-        assert_eq!(got.scores[0], 69);
+        let got = score_batch_i16(&query, &targets, &matrix, &[], true, &mut ScoreScratch::default())
+            .unwrap();
+        assert_eq!((got.scores[0], got.overflow_mask), (69, 0));
     }
 
     #[test]
-    fn rejects_query_codes_outside_the_amino_acid_profile() {
-        if !crate::util::simd::avx2() {
-            return;
-        }
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
-        let subject = [0];
-        let target = [ScoreTarget {
-            subject: &subject,
+    fn rejects_inputs_outside_the_kernel_contract() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
+        let query = [0, 1, 2];
+        let target = ScoreTarget {
+            subject: &query,
             d_begin: 0,
             d_end: 1,
-        }];
-        assert!(score_batch_avx2(
-            &[AMINO_ACID_COUNT as Letter],
-            &target,
-            &matrix,
-            &[],
-            false,
-            &mut SimdScoreScratch::default(),
-        )
-        .is_none());
+        };
+        let mut scratch = ScoreScratch::default();
+        let mut run = |query: &[Letter], targets: &[ScoreTarget<'_>], cbs: &[i8]| {
+            score_batch_i16(query, targets, &matrix, cbs, false, &mut scratch).is_some()
+        };
+        assert!(run(&query, &[target], &[]));
+        assert!(run(&query, &vec![target; lanes()], &[1, 2, 3]));
+        assert!(!run(&query, &[], &[]));
+        assert!(!run(&query, &vec![target; lanes() + 1], &[]));
+        assert!(!run(&query, &[target], &[1, 2]));
+        // Letter codes past the amino acids have no profile row.
+        assert!(!run(&[0, AMINO_ACID_COUNT as Letter], &[target], &[]));
+        assert!(run(&[0, SUPER_HARD_MASK | SEED_MASK], &[target], &[]));
+        // An empty band scores zero.
+        let empty = ScoreTarget {
+            subject: &query,
+            d_begin: 2,
+            d_end: 2,
+        };
+        let got = score_batch_i16(&query, &[empty], &matrix, &[], false, &mut ScoreScratch::default());
+        assert_eq!(got, Some(LaneScores::empty()));
     }
 
+    /// The kernel reads the `i8` table: equal to the 16-bit scores, and to
+    /// the biased split tables upstream's AVX2 `int16_t` profile reads, for
+    /// every letter pair of the alphabet.
     #[test]
-    fn randomized_full_matrix_avx2_matches_scalar() {
-        if !crate::util::simd::avx2() {
-            return;
-        }
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
-        let mut state = 0xd1a0_600du64;
-        let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (state >> 32) as u32
-        };
-        let mut scratch = SimdScoreScratch::default();
-        for _ in 0..48 {
-            let qlen = 1 + next() as usize % 65;
-            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 25) as Letter).collect();
-            let cbs: Vec<i8> = (0..qlen).map(|_| (next() % 5) as i8 - 2).collect();
-            let count = 1 + next() as usize % 16;
-            let subjects: Vec<Vec<Letter>> = (0..count)
-                .map(|_| {
-                    let len = 1 + next() as usize % 67;
-                    (0..len).map(|_| (next() % 25) as Letter).collect()
-                })
-                .collect();
-            let refs: Vec<&[Letter]> = subjects.iter().map(Vec::as_slice).collect();
-            let got =
-                score_full_batch_avx2(&query, &refs, &matrix, &cbs, false, &mut scratch).unwrap();
-            assert_eq!(got.overflow_mask, 0);
-            for lane in 0..count {
-                let target = ScoreTarget {
-                    subject: refs[lane],
-                    d_begin: -(refs[lane].len() as i32 - 1),
-                    d_end: qlen as i32,
-                };
-                assert_eq!(got.scores[lane], scalar(&query, target, &matrix, &cbs));
+    fn byte_table_holds_the_word_scores() {
+        for (name, go, ge, stop) in [("BLOSUM62", 11, 1, 1), ("BLOSUM45", 14, 2, 1), ("PAM30", 9, 1, 1), ("BLOSUM62", 11, 1, 10)] {
+            let matrix = ScoreMatrix::new(name, go, ge, 0, stop, 0).unwrap();
+            for i in 0..AMINO_ACID_COUNT {
+                for j in 0..AMINO_ACID_COUNT {
+                    let byte = i32::from(matrix.matrix8()[i * 32 + j]);
+                    assert_eq!(byte, i32::from(matrix.matrix16()[i * 32 + j]), "{name} {i} {j}");
+                    let split = if j < 16 { matrix.matrix8u_low() } else { matrix.matrix8u_high() };
+                    let biased = i32::from(split[i * 32 + j % 16] as u8) - i32::from(matrix.bias());
+                    assert_eq!(byte, biased, "{name} {i} {j}");
+                }
             }
         }
     }

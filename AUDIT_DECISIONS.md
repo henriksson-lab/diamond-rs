@@ -5082,3 +5082,170 @@ AVX512BW/NEON`) threaded through `parallel.rs`; the HitField stage-1 path
   `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
   and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
   with no warnings in the changed files.
+
+### SIMD migration round 4
+
+Family: SWIPE score-only kernels. Inventory: `dp/swipe/simd_score.rs`
+(AVX2 banded `i16` batch, the production 16-bit tier on AVX2 hosts, plus
+an AVX2 full-matrix batch), `simd_score_portable.rs` (SSE4.1/NEON banded and
+full-matrix `i16` with a per-lane profile gather), `simd_score8.rs` (AVX2
+banded `i8`) and `simd_score8_portable.rs` (SSSE3/SSE4.1/NEON banded and
+full-matrix `i8`); 44 `#[target_feature]` attributes (12 more as
+`cfg_attr`), 75 `unsafe`, 269 `std::arch` lines. Dispatch in
+`dp/swipe.rs`: byte tier for bins 0/3, word tier with promotion of
+saturated lanes to the 32-bit bin, scalar `i32` fallback.
+
+- **One kernel per tier, written over `SimdLevel`:** `simd_score::Banded16`
+  and `simd_score8::Banded8` are ports of the AVX2 kernels (upstream
+  `banded_swipe.h`, common moving band, STRICT_BAND row-segment masks,
+  semi-global `keep` mask from round 9), at the native width: 16/32 lanes
+  with AVX2, 8/16 with SSE4.1 or NEON. Both tiers return
+  `simd_score::LaneScores` (`[i32; 32]` scores, `u32` overflow mask); the
+  pair kernels' `banded_score_pair` returns it too. Byte-tier overflow is
+  `best == i8::MAX` (local score >= 255 or semi-global >= 127), word tier
+  `best == i16::MAX`, as before, so the same targets promote at every level.
+  The word profile is the byte table widened (`widen_low_i8(lookup32_i8)`);
+  `byte_table_holds_the_word_scores` checks that it equals the `i16` table
+  for every letter pair of BLOSUM62/45, PAM30 and a custom stop score.
+- **`level.rs` ops added:** `subs_i8` (saturating subtract;
+  `vqsubq_s8`/`_mm_subs_epi8`/`_mm256_subs_epi8`) and `widen_low_i8` (the
+  first `I16_LANES` bytes sign-extended; `vmovl_s8`, `_mm_cvtepi8_epi16`,
+  `_mm256_cvtepi8_epi16`), and `has_vector_level()`.
+- **Routing unchanged:** NEON and SSE4.1 (`banded_pair_native`) still try
+  the round-5 pair kernels first and use the score kernel only for the
+  batches the pair declines (lanes with empty bands, a word band wider
+  than its row counter, other limits in `banded_score_pair`).
+  AVX2 runs the score kernels, as before. Without a vector level (generic)
+  SWIPE keeps the scalar `i32` kernel with `fallback_saturates`: running
+  the `Portable<16>` kernels there made generic blastp 2-7% slower
+  (`--comp-based-stats 0` +5-8%, long `e1` proteins `--very-sensitive`
+  +7%), so the two call sites check `has_vector_level()`.
+- **Removed dead code:** the full-matrix kernels (`score_full_batch_avx2`,
+  `score_full_batch_portable_i16`, the `i8` full-matrix batches) and the
+  `FULL_MATRIX` branches of both blocks: both blocks require
+  `!FULL_MATRIX`, so none was reachable. `--swipe` and `--ext full` use the
+  traceback/endpoint families, unchanged.
+- **Byte-tier phantom cells (upstream behaviour, kept):** in local mode a
+  byte lane past the end of its subject scores the hard-mask letter
+  (upstream `TargetIterator`), plus the query position's composition bias.
+  These cells stay at zero while the bias is below the hard-mask penalty
+  (12 in BLOSUM62). The old SSE4.1/NEON byte kernel masked those lanes;
+  the AVX2 kernel and upstream do not. With CBS biases of +-15 or more the
+  two differed in a random test (old-vs-new comparison, below). The
+  composition corrections of the built-in matrices stay within +-4, so no
+  CLI output changed. The AVX2 semantics are kept, so AVX2 output and
+  promotion stay as they were.
+- Counts (`git show HEAD:...` vs now; non-test = lines before the last
+  `#[cfg(test)]` / `#[cfg(all(test, ...))]`):
+
+  | file | lines (non-test) before -> after | `unsafe` before -> after | `#[target_feature]` before -> after |
+  |---|---|---|---|
+  | `dp/swipe/simd_score.rs` | 905 (639) -> 809 (431) | 5 -> 0 | 3 -> 0 |
+  | `dp/swipe/simd_score_portable.rs` | 1114 (767) -> removed | 23 -> 0 | 13 -> 0 |
+  | `dp/swipe/simd_score8.rs` | 859 (569) -> 529 (311) | 10 -> 0 | 5 -> 0 |
+  | `dp/swipe/simd_score8_portable.rs` | 931 (613) -> removed | 37 -> 0 | 23 (+12 `cfg_attr`) -> 0 |
+  | `dp/swipe.rs` | 7133 (4492) -> 6991 (4358) | 1 -> 1 | 0 -> 0 |
+  | `util/simd/level.rs` | 1642 (1257) -> 1701 (1310) | 116 -> 122 | 4 -> 4 |
+
+  Kernel files: non-test 2588 -> 742 lines, `unsafe` 75 -> 0,
+  `#[target_feature]` 44 (+12) -> 0, `std::arch` lines 269 -> 0.
+- Micro-benchmark (`work/simd4/oldcmp`, a temporary test module holding the
+  old portable kernels; query of 400 letters, 48 homologous targets in
+  batches of the native width, local, user+sys seconds of the whole test
+  binary, min of 7 alternating runs, 5 under Rosetta; arm64 3000 batches,
+  Rosetta 1000). "old" is the old SSE4.1/NEON portable kernel, which ran
+  only for batches the pair kernels declined. AVX2 had its own kernels,
+  not measurable here:
+
+  | kernel | arm64 NEON old -> new | Rosetta SSE4.1 old -> new |
+  |---|---|---|
+  | `i16` | 0.47 -> 0.10 | 0.29 -> 0.05 |
+  | `i8` | 0.90 -> 0.09 | 0.40 -> 0.05 |
+  | `i16` at `Portable<16>` | 0.14 | 0.06 |
+  | `i8` at `Portable<16>` | 0.16 | 0.07 |
+
+- CLI (`-p 1`, user+sys min / median; arm64 7 alternating runs with
+  upstream 2.1.24 arm64, Rosetta 5, generic 7; `qdb.faa` vs `db.dmnd` as in
+  round 3, `fs` = `-f 6 qseqid sseqid evalue bitscore score`, `e1` = long
+  proteins at `--evalue 1000`; load 3-5):
+
+  | case | arm64 base | arm64 new | upstream | Rosetta base -> new | generic base -> new |
+  |---|---|---|---|---|---|
+  | blastp default | 0.22 / 0.23 | 0.22 / 0.23 | 0.29 / 0.30 | 0.34 -> 0.33 / 0.34 -> 0.34 | 0.27 -> 0.27 / 0.27 -> 0.27 |
+  | blastp default `fs` | 0.21 / 0.22 | 0.21 / 0.22 | 0.28 / 0.29 | 0.30 -> 0.30 / 0.30 -> 0.30 | 0.38 -> 0.37 / 0.38 -> 0.37 |
+  | blastp `--sensitive` `fs` | 0.87 / 0.90 | 0.87 / 0.91 | 1.27 / 1.31 | 1.14 -> 1.14 / 1.15 -> 1.15 | 0.92 -> 0.92 / 0.92 -> 0.92 |
+  | blastp `--ultra-sensitive` | 2.31 / 2.39 | 2.30 / 2.41 | 2.82 / 2.94 | 3.06 -> 3.08 / 3.10 -> 3.13 | 2.76 -> 2.76 / 2.76 -> 2.76 |
+  | blastp `--comp-based-stats 0` | 0.22 / 0.22 | 0.22 / 0.22 | 0.28 / 0.29 | 0.33 -> 0.33 / 0.33 -> 0.33 | 0.27 -> 0.26 / 0.27 -> 0.26 |
+  | `e1` default | 0.06 / 0.07 | 0.06 / 0.06 | 0.09 / 0.09 | 0.09 -> 0.09 / 0.09 -> 0.09 | 0.07 -> 0.07 / 0.07 -> 0.07 |
+  | `e1` `--very-sensitive` `fs` | 0.13 / 0.13 | 0.13 / 0.13 | 0.17 / 0.17 | 0.17 -> 0.17 / 0.17 -> 0.17 | 0.14 -> 0.14 / 0.14 -> 0.14 |
+  | `q.faa` `--swipe` | 1.30 / 1.37 | 1.31 / 1.39 | 2.45 / 2.47 | 1.77 -> 1.76 / 1.77 -> 1.77 | (not run) |
+
+  NEON and SSE4.1 take most batches through the unchanged pair kernels,
+  so the CLI is flat there. The SSE4.1 timings are under Rosetta; AVX2
+  timing is unmeasured.
+- Old-vs-new kernel comparison (`oldcmp`, temporary, not committed): the
+  old portable kernels and the new ones on random batches (homologous
+  subjects, mixed, empty, negative and overhanging bands, hard-mask, `X`,
+  `*` and seed-masked letters, CBS bias or none, local and semi-global), at
+  NEON, `Portable<16>`, `Portable<32>` and the dispatcher. `i16`: 12000
+  batches, 0 differences, including 88 with overflow. `i8`: 6000 batches
+  with |bias| <= 12, 0 differences. Differences appear only at |bias| >= 15
+  (phantom cells, above).
+- Output: the 249-case CLI set (`work/simd4/cases.py`: blastp at seven
+  sensitivities with full and score-only fields on `qdb.faa` and `q.faa`;
+  `--swipe`, `--ext full`, `--ext global`, `--max-hsps 0`, `-k 1`, `--top`,
+  BLOSUM45, PAM30, `--masking 0`; CBS 0-4 with banded, `--swipe` and
+  `--ext full`; blastx incl. `-F 15`; long `e1`/`e2` proteins with default,
+  `--ext full`, `--swipe`, `--very-sensitive` and `--ext global` at CBS 0/1/3
+  and score-only fields; all at `-p 1` and `-p 2`). Twenty cases exit with
+  an error in both builds (gap settings without statistics). The 68-case
+  set `cases2.py` adds gap penalties 10/2, 9/1, 13/1, 7/2 (`--swipe`),
+  BLOSUM45 15/2, and a +-127 custom matrix with `--gapopen 200 --gapextend
+  20`, whose penalties are outside the byte tier's range, so the byte
+  kernels decline those batches. Both sets are
+  byte-identical (outputs, stdout, return codes) between the pre-round
+  build and this round at NEON and under Rosetta at SSE4.1. At
+  `DIAMOND_SIMD=generic` (arm64 and Rosetta) the sets without the
+  full-matrix modes (`--swipe`, `--ext full`, `--ext global`; scalar DP
+  there takes minutes per case, and the family does not serve them) are
+  identical too: 149 + 40 cases.
+  Before the `has_vector_level` gate, two temporary builds were also
+  identical to the pre-round build on both sets: one forced the
+  `Portable<32>` kernels at AVX2 batch sizes (32/16 lanes, no pair
+  kernels), the other ran the NEON score kernels for every batch (pair
+  kernels off). A generic build that ran the `Portable<16>` kernels was
+  identical too.
+  NEON = SSE4.1 on both sets. Generic differs from NEON only in the
+  pre-existing ±127-matrix `--sensitive` cases, identically before and after
+  this round. There NEON matches upstream arm64 (no hits) and generic
+  reports hits; the cause is outside this family.
+- Tests: `simd_score::tests::every_level_matches_scalar` and
+  `simd_score8::tests::every_level_matches_scalar` (`Portable<16>`,
+  `Portable<32>` and every detected level, against a `Portable` reference of
+  the same width and exact `i32` local and semi-global scalar references,
+  each lane also scored alone; byte tier: overflow exactly where the scalar
+  score reaches the threshold), `dispatch_matches_portable*` (long queries
+  saturating both tiers: 32767 / 127 semi-global, scores above 32767 local),
+  `semi_global_does_not_clamp_each_cell_to_zero`,
+  `seed_mask_is_lookup_only_metadata`,
+  `profile_matches_the_matrix_for_every_letter`,
+  `rejects_inputs_outside_the_kernel_contract`,
+  `byte_table_holds_the_word_scores`; the `dp::swipe` family tests
+  (`banded_score_pair_matches_portable_score_kernels`,
+  `wide_band_score_pair_matches_portable_and_endpoint_kernels`, the
+  as-if-alone tests) now use the new kernels. `level::tests` cover the new
+  ops.
+- **Not verified locally (AVX2 CI only):** the AVX2 implementations of
+  `subs_i8` and `widen_low_i8`, and both kernels on real AVX2. They are
+  covered here by `Portable<32>` (same lane layout and batch sizes) and the
+  forced-`Portable<32>` CLI build above. The AVX2 trampolines compile, and
+  their disassembly (`work/simd4/avx2_b16.s`) shows an inner cell loop with
+  no bounds checks or spills, close to the old kernel. AVX2 timing is
+  unmeasured.
+- Verification: `cargo test --release -j 4 --no-fail-fast` 2199 passed, 0
+  failed, same with `DIAMOND_SIMD=generic`; Rosetta `cargo test --release
+  --target x86_64-apple-darwin --lib -j 2` 2045 passed (also with
+  `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
+  and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
+  with no new warnings (the two `unreachable statement` warnings in
+  `dp::swipe` tests are older).

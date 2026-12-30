@@ -80,6 +80,8 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     fn sum_u8(self, value: Self::I8) -> u32;
     /// Bit `k` set iff lane `k` is negative.
     fn negative_lanes_i8(self, value: Self::I8) -> u32;
+    /// Lane-wise `i8::saturating_sub`.
+    fn subs_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
 
     /// The level's native vector of `I32_LANES` signed 32-bit lanes.
     type I32: Copy;
@@ -129,6 +131,8 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     fn any_negative_i16(self, value: Self::I16) -> bool;
     /// Bit `k` set iff lane `k` is negative.
     fn negative_lanes_i16(self, value: Self::I16) -> u32;
+    /// The first `I16_LANES` byte lanes of `value`, sign-extended.
+    fn widen_low_i8(self, value: Self::I8) -> Self::I16;
 }
 
 /// Largest `I8_LANES` of any level (AVX2); kernels size stack buffers by it.
@@ -208,6 +212,11 @@ pub(crate) fn best_i16_lanes() -> usize {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Best::Avx2 => Avx2::I16_LANES,
     }
+}
+
+/// Whether [`dispatch`] runs a vector instruction set, not [`Portable`].
+pub(crate) fn has_vector_level() -> bool {
+    !matches!(best(), Best::Portable)
 }
 
 /// Run `kernel` at the best available level (detected once and cached).
@@ -323,6 +332,11 @@ impl<const N: usize> SimdLevel for Portable<N> {
             .iter()
             .enumerate()
             .fold(0, |bits, (k, &x)| bits | (u32::from(x < 0) << k))
+    }
+
+    #[inline(always)]
+    fn subs_i8(self, a: [i8; N], b: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| a[k].saturating_sub(b[k]))
     }
 
     // `I32` holds `MAX_I32_LANES` values (a length of `N / 4` would need
@@ -458,6 +472,15 @@ impl<const N: usize> SimdLevel for Portable<N> {
             bits |= u32::from(lane < 0) << k;
         }
         bits
+    }
+
+    #[inline(always)]
+    fn widen_low_i8(self, value: [i8; N]) -> [i16; MAX_I16_LANES] {
+        let mut wide = [0; MAX_I16_LANES];
+        for (wide, &byte) in wide[..Self::I16_LANES].iter_mut().zip(&value) {
+            *wide = i16::from(byte);
+        }
+        wide
     }
 }
 
@@ -620,6 +643,11 @@ mod neon {
             }
         }
 
+        #[inline(always)]
+        fn subs_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
+            unsafe { vqsubq_s8(a, b) }
+        }
+
         type I32 = int32x4_t;
         const I32_LANES: usize = 4;
 
@@ -732,6 +760,11 @@ mod neon {
                 let sign = vshrq_n_u16::<15>(vreinterpretq_u16_s16(value));
                 u32::from(vaddvq_u16(vshlq_u16(sign, vld1q_s16(SHIFT.as_ptr()))))
             }
+        }
+
+        #[inline(always)]
+        fn widen_low_i8(self, value: int8x16_t) -> int16x8_t {
+            unsafe { vmovl_s8(vget_low_s8(value)) }
         }
     }
 }
@@ -880,6 +913,11 @@ mod x86 {
             unsafe { _mm_movemask_epi8(value) as u32 }
         }
 
+        #[inline(always)]
+        fn subs_i8(self, a: __m128i, b: __m128i) -> __m128i {
+            unsafe { _mm_subs_epi8(a, b) }
+        }
+
         type I32 = __m128i;
         const I32_LANES: usize = 4;
 
@@ -990,6 +1028,11 @@ mod x86 {
         fn negative_lanes_i16(self, value: __m128i) -> u32 {
             // Saturating packing keeps each lane's sign.
             unsafe { _mm_movemask_epi8(_mm_packs_epi16(value, value)) as u32 & 0xff }
+        }
+
+        #[inline(always)]
+        fn widen_low_i8(self, value: __m128i) -> __m128i {
+            unsafe { _mm_cvtepi8_epi16(value) }
         }
     }
 
@@ -1136,6 +1179,11 @@ mod x86 {
             unsafe { _mm256_movemask_epi8(value) as u32 }
         }
 
+        #[inline(always)]
+        fn subs_i8(self, a: __m256i, b: __m256i) -> __m256i {
+            unsafe { _mm256_subs_epi8(a, b) }
+        }
+
         type I32 = __m256i;
         const I32_LANES: usize = 8;
 
@@ -1252,6 +1300,11 @@ mod x86 {
                 (bits & 0xff) | ((bits >> 8) & 0xff00)
             }
         }
+
+        #[inline(always)]
+        fn widen_low_i8(self, value: __m256i) -> __m256i {
+            unsafe { _mm256_cvtepi8_epi16(_mm256_castsi256_si128(value)) }
+        }
     }
 }
 
@@ -1285,6 +1338,7 @@ mod tests {
                 level.lookup32_i8(self.table, a),
                 equal,
                 level.sub_i8(a, b),
+                level.subs_i8(a, b),
             ];
             let vectors = results
                 .iter()
@@ -1316,7 +1370,8 @@ mod tests {
     }
 
     impl SimdKernel for Ops32<'_> {
-        type Output = (Vec<Vec<i32>>, Vec<i16>);
+        /// The `i32` results, the widening store, then `widen_low_i8`.
+        type Output = (Vec<Vec<i32>>, Vec<i16>, Vec<i16>);
 
         #[inline(always)]
         fn run<L: SimdLevel>(self, level: L) -> Self::Output {
@@ -1340,7 +1395,9 @@ mod tests {
                 .collect();
             let mut widened = vec![0; L::I8_LANES];
             level.store_i8_as_i16(&mut widened, level.load_i8(self.bytes));
-            (words, widened)
+            let mut low = vec![0; L::I16_LANES];
+            level.store_i16(&mut low, level.widen_low_i8(level.load_i8(self.bytes)));
+            (words, widened, low)
         }
     }
 
@@ -1539,6 +1596,7 @@ mod tests {
             assert_eq!(out[4][k], table[(a[k] & 31) as usize]);
             assert_eq!(out[5][k], if a[k] >= b[k] { -1 } else { 0 });
             assert_eq!(out[6][k], a[k].wrapping_sub(b[k]));
+            assert_eq!(out[7][k], a[k].saturating_sub(b[k]));
         }
         let sum = |v: &[i8]| v.iter().map(|&x| u32::from(x as u8)).sum::<u32>();
         let signs = |v: &[i8]| (0..16).fold(0u32, |bits, k| bits | (u32::from(v[k] < 0) << k));
@@ -1551,7 +1609,7 @@ mod tests {
             let (a, b, mask) = inputs32(width / 4, 3);
             let (bytes, _, _) = inputs(width, 3);
             let ops = Ops32 { a: &a, b: &b, mask: &mask, bytes: &bytes };
-            let (words, widened) = if width == 16 {
+            let (words, widened, low) = if width == 16 {
                 Portable::<16>.vectorize(ops)
             } else {
                 Portable::<32>.vectorize(ops)
@@ -1565,6 +1623,7 @@ mod tests {
                 assert_eq!(words[4][k], (mask[k] & a[k]) | (!mask[k] & b[k]));
             }
             assert!(widened.iter().zip(&bytes).all(|(&w, &b)| w == i16::from(b)));
+            assert_eq!(low, widened[..width / 2]);
         }
 
         for width in [16, 32] {

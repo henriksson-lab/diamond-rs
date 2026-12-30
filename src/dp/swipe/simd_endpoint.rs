@@ -89,10 +89,9 @@ pub struct EndpointScratch {
 
 /// Whether the banded endpoint dispatchers below run the 128-bit pair
 /// kernels (NEON, or SSE4.1 on an x86 host without AVX2). Score-only banded
-/// SWIPE uses them on those hosts in place of the per-lane-gather portable
-/// score kernels: both compute the same per-lane strict-band maxima, and the
-/// pair kernels use upstream's shared-row geometry with one profile load per
-/// cell.
+/// SWIPE uses them on those hosts before the score kernels (`simd_score`,
+/// `simd_score8`, which take the batches they decline): both compute the
+/// same per-lane strict-band maxima.
 pub fn banded_pair_native() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
