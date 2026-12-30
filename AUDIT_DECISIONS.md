@@ -5283,3 +5283,153 @@ none (identical before and after round 4).
   149 non-full-matrix cases of `cases.py` (blastp all sensitivities, CBS
   0-4, blastx, long proteins, custom matrices, clustering, `-p 1/2`) at
   generic are identical before and after and equal NEON.
+
+### SIMD migration round 5
+
+Family: SWIPE endpoint kernels. Inventory: `dp/swipe/simd_endpoint.rs`
+(AVX2 banded and full-matrix `i8`/`i16` endpoint batches with row
+tracking, the production endpoint path on AVX2 hosts), and
+`simd_endpoint_pair.rs` (the 32/16-lane register-pair kernels for NEON and
+SSE4.1: banded score-only and row-tracking, full matrix, the refilling
+`full_many` of `--swipe` and its shared-counter streams from round 17);
+16 `#[target_feature]` attributes, 118 `unsafe`, 300 `std::arch` lines.
+Dispatch in `dp/swipe.rs` unchanged.
+
+- **One kernel set, written over `SimdLevel`:** `pair::full_impl`,
+  `pair::banded_impl` (`TRACK` const for upstream's `VectorRowCounter` /
+  `DummyRowCounter`) and `pair::full_many_impl` are generic over the level,
+  the lane type (`trait Lane` for `i8`/`i16`) and the register count `R`.
+  `Vector<L, T, R>` holds `R` native registers; a batch is 32 byte / 16
+  word lanes at every level (two 128-bit registers on NEON/SSE4.1/
+  `Portable<16>`, one 256-bit on AVX2/`Portable<32>`), so the same lanes
+  promote to the next tier at every level (C-2). The round-27
+  single-register batching is kept: a `Batch` with no more targets than
+  one register's lanes runs at `R = 1` (`force_pair` keeps the pair for
+  tests). `Many` (refilling, shared-counter streams) always uses the full
+  batch. Row scratch is `Row8([i8; 32])` / `Row16([i16; 16])`, 32-byte
+  aligned, so the layout does not depend on the level.
+- **Profiles:** the standard-matrix byte profile is the 32-entry
+  `lookup32_i8` of upstream's split low/high tables; the word profile is
+  the unsigned biased byte table looked up, widened (`widen_low_i8` /
+  `widen_high_i8`), masked to the low byte and saturating-subtracted by the
+  bias, as the AVX2 kernel did. Adjusted (CBS matrix) lanes use the
+  gathered per-lane profile, as before.
+- **`level.rs` ops added:** `select_eq_i8/i16` (`if a == b { x } else
+  { y }`: `vbslq(vceqq)`, `blendv(cmpeq)`), `widen_high_i8`
+  (`vmovl_high_s8`, `_mm_cvtepi8_epi16(unpackhi_epi64)`,
+  `_mm256_cvtepi8_epi16(extracti128::<1>)`) and `profile_lookup32_i8`
+  (default `lookup32_i8`; NEON overrides it with one two-register
+  `vqtbl2q_s8`, which made the NEON `i16` banded batches 8-10% faster in
+  the micro-benchmark than two one-register lookups; the other users keep
+  `lookup32_i8`). `level::tests` cover all three.
+- **Routing unchanged:** AVX2 hosts run the batched kernels (now the
+  generic ones at `Avx2`; no refilling), NEON/SSE4.1 the pair kernels first
+  with refilling and shared-counter streams (`banded_pair_native` =
+  `has_vector_level() && !avx2()`), generic keeps the banded kernel at
+  `Portable<16>` and the scalar full-matrix path (`endpoint_full_batch`
+  returns `None` without a vector level; refilling off), as before.
+  `endpoint_batch_avx2_i8/i16` and `endpoint_full_batch_avx2_*` lost the
+  `avx2` in their names.
+- **Removed:** the AVX2 kernels (`standard_profile_i8/16`, `full_i8/16_impl`,
+  `endpoint_i8/16_impl`, `scores_decode_i8`), the per-arch `V8`/`V16`
+  vector types and their NEON/SSE4.1 impls, and the file-reading
+  `bench_full_many_files` test helper. `bench_full_many` and the new
+  `bench_banded` stay as ignored micro-benchmarks.
+- Counts (`git show 1a87ef3:...` vs now; non-test = lines before the test
+  module):
+
+  | file | lines (non-test) before -> after | `unsafe` before -> after | `target_feature` before -> after | `std::arch` lines before -> after |
+  |---|---|---|---|---|
+  | `dp/swipe/simd_endpoint.rs` | 3134 (1764) -> 1887 (570) | 26 -> 0 | 6 -> 0 | 151 -> 0 |
+  | `dp/swipe/simd_endpoint_pair.rs` | 2300 (1955) -> 1833 (1474) | 92 -> 0 | 10 -> 0 | 149 -> 0 |
+  | `dp/swipe.rs` | 6991 (4358) -> 6991 (4358) | 1 -> 1 | 0 -> 0 | 0 -> 0 |
+  | `util/simd/level.rs` | 1701 (1310) -> 1840 (1436) | 122 -> 132 | 4 -> 4 | 3 -> 3 |
+
+  Kernel files: non-test 3719 -> 2044 lines, `unsafe` 118 -> 0,
+  `target_feature` 16 -> 0, `std::arch` lines 300 -> 0.
+- Micro-benchmark (arm64 NEON, test binary of the pre-round tree with the
+  same benchmark added vs this round; min / median / max of 7 alternating
+  runs; `bench_banded`: query of 400 letters, 64 homologous targets, band
+  48, 3000 batches, seconds; `bench_full_many`: Gcells/s, higher is
+  better):
+
+  | kernel | base | new |
+  |---|---|---|
+  | banded `i8` score-only, 32 lanes | 0.090 / 0.094 / 0.096 | 0.093 / 0.096 / 0.099 |
+  | banded `i8` score-only, 12 lanes (one register) | 0.065 / 0.065 / 0.068 | 0.065 / 0.066 / 0.068 |
+  | banded `i16` score-only, 16 lanes | 0.092 / 0.094 / 0.096 | 0.083 / 0.084 / 0.086 |
+  | banded `i16` score-only, 6 lanes (one register) | 0.061 / 0.062 / 0.064 | 0.061 / 0.063 / 0.064 |
+  | banded `i8` row-tracking, 32 lanes | 0.102 / 0.105 / 0.107 | 0.100 / 0.105 / 0.106 |
+  | banded `i16` row-tracking, 16 lanes | 0.099 / 0.101 / 0.104 | 0.090 / 0.090 / 0.095 |
+  | `full_many` `i8` | 14.1 / 17.2 / 17.2 | 15.5 / 17.1 / 17.1 |
+  | `full_many` `i8` row-tracking | 15.3 / 16.9 / 16.9 | 14.3 / 16.6 / 16.7 |
+  | `full_many` `i16` | 8.0 / 8.6 / 8.7 | 8.6 / 8.9 / 9.0 |
+  | `full_many` `i16` row-tracking | 7.8 / 7.9 / 8.5 | 8.1 / 8.5 / 8.6 |
+
+  Two changes came from profiling `--swipe`: the refill resets the lane in
+  the score and gap rows with two loops (a chained iterator was slower),
+  and `full_many` slices `cbs` to the query length (no bounds check in the
+  row loop).
+- CLI (user+sys min / median; arm64 7 alternating runs with upstream 2.1.24
+  arm64, Rosetta SSE4.1 5, `DIAMOND_SIMD=generic` arm64 7; cases as in
+  round 4, `e1_hi` = long proteins with the +-127 matrix, gaps 200/20;
+  base = the gapped-filter fix commit):
+
+  | case | arm64 base | arm64 new | upstream | Rosetta base -> new | generic base -> new |
+  |---|---|---|---|---|---|
+  | blastp default | 0.22 / 0.22 | 0.22 / 0.22 | 0.28 / 0.29 | 0.35 / 0.37 -> 0.34 / 0.36 | 0.27 / 0.27 -> 0.26 / 0.28 |
+  | blastp default `fs` | 0.21 / 0.21 | 0.21 / 0.21 | 0.27 / 0.27 | (not run) | (not run) |
+  | blastp `--sensitive` `fs` | 0.86 / 0.87 | 0.86 / 0.87 | 1.26 / 1.27 | 1.14 / 1.24 -> 1.16 / 1.24 | 0.90 / 0.91 -> 0.90 / 0.91 |
+  | blastp `--ultra-sensitive` | 2.29 / 2.29 | 2.29 / 2.29 | 2.81 / 2.82 | (not run) | (not run) |
+  | blastp `--comp-based-stats 0` | 0.22 / 0.22 | 0.22 / 0.22 | 0.28 / 0.28 | 0.33 / 0.36 -> 0.33 / 0.36 | 0.27 / 0.28 -> 0.26 / 0.26 |
+  | `e1` default | 0.06 / 0.06 | 0.06 / 0.06 | 0.08 / 0.09 | 0.09 / 0.10 -> 0.09 / 0.10 | 0.07 / 0.07 -> 0.07 / 0.07 |
+  | `e1` `--very-sensitive` `fs` | 0.13 / 0.13 | 0.13 / 0.13 | 0.17 / 0.18 | 0.17 / 0.18 -> 0.17 / 0.18 | 0.14 / 0.14 -> 0.14 / 0.14 |
+  | `e1` `--sensitive` | 0.18 / 0.18 | 0.18 / 0.18 | 0.32 / 0.33 | (not run) | (not run) |
+  | `e1_hi` | 0.18 / 0.18 | 0.18 / 0.18 | 0.12 / 0.13 | 0.31 / 0.31 -> 0.30 / 0.32 | 0.18 / 0.19 -> 0.18 / 0.19 |
+  | `q.faa` `--swipe` | 1.31 / 1.31 | 1.31 / 1.31 | 2.45 / 2.46 | 1.79 / 1.95 -> 1.79 / 1.96 | (not run) |
+  | `q.faa` `--swipe -p 2 --comp-based-stats 0` | 1.32 / 1.33 | 1.33 / 1.35 | 2.47 / 2.48 | (not run) | (not run) |
+
+  The `-p 2 --comp-based-stats 0` `--swipe` case is the only one above
+  noise: +0.8% min, +1.5% median (15-round run: 1.34 / 1.36 -> 1.36 /
+  1.38); `-p 1 --comp-based-stats 0` is +0.8%, `-p 2` with CBS 1 flat. Its
+  inner cell loop disassembles to the same instructions as before (no
+  spills); the rest is per-column overhead. Within the 2% budget. Upstream
+  is faster only on `e1_hi`, as before this round (gap penalties outside
+  the byte tier's range).
+- Output (`work/simd5`): `cases.py` (249: blastp at seven sensitivities,
+  `--swipe`, `--ext full/global`, CBS 0-4, blastx, long proteins, custom
+  matrices, `-p 1/2`), `cases2.py` (68: gap penalties, BLOSUM45, the +-127
+  matrix) and the new `cases3.py` (142, endpoint-focused: long `e1`/`e2`
+  proteins with `--sensitive`, `--more-sensitive`, `--ultra-sensitive`,
+  `-k 1`, `--max-hsps 0` with full, score-only and CBS fields; `--swipe`
+  and `--sensitive` at CBS 2/4; +-127 (gaps 200/20) and +-50 (gaps 50/20)
+  custom matrices with default, `--sensitive`, `--swipe`, `-k 1`; `q.faa`
+  `--swipe` at CBS 0-4, `--sensitive`, `--ultra-sensitive`, `--ext
+  global`; `-p 1` and `-p 2`) are byte-identical (outputs, stdout, return
+  codes) to the pre-round build at NEON and under Rosetta at SSE4.1. At
+  `DIAMOND_SIMD=generic` (arm64 and Rosetta) the cases without full-matrix
+  modes (137 + 40 + 100 outputs) are identical to the pre-round build and
+  to NEON; NEON = SSE4.1 on all three sets. The cases that exit with an
+  error do so in both builds (gap settings without statistics; the +-50
+  matrix with gaps 50/20 fails ALP).
+- Tests: `pair::tests::every_level_matches_portable` (160 cases: BLOSUM62,
+  BLOSUM62 with stop score 10, PAM30 and a +-127 custom matrix; standard,
+  adjusted and +-127 adjusted `TargetMatrix` lanes; CBS none, +-4, +-30;
+  banded and full; tracking on and off; pair forced or not; `full_many`;
+  at `Portable<16>`, `Portable<32>` and every detected level, against
+  `Portable<16>`), `shared_counter_streams_match_single_refilling_call`
+  (per level), `batches_have_the_avx2_lane_counts_at_every_level`; the
+  `simd_endpoint` tests run the dispatched kernels and every test level
+  against the scalar oracle (`banded_kernels`,
+  `pair_kernels_match_scalar_model_directly`, gap 300/2 promotion).
+- **Not verified locally (AVX2 CI only):** the AVX2 implementations of
+  `select_eq_i8/i16` and `widen_high_i8`, and the generic kernels running
+  at `Avx2` (they replace the old AVX2 kernels on AVX2 hosts). Covered here
+  by `Portable<32>` (same lane layout and batch sizes) in the unit tests;
+  the AVX2 trampolines compile. AVX2 timing is unmeasured.
+- Verification: `cargo test --release -j 4 --no-fail-fast` 2200 passed, 0
+  failed, same with `DIAMOND_SIMD=generic`; Rosetta `cargo test --release
+  --target x86_64-apple-darwin --lib -j 2` 2046 passed (also with
+  `DIAMOND_SIMD=generic`); `cargo build --all-targets --all-features -j 4`
+  and `cargo check --target x86_64-apple-darwin --all-targets -j 2` succeed
+  with no warnings in the changed files.

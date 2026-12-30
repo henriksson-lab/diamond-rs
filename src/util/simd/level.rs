@@ -62,6 +62,15 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     fn max_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
     /// Lane-wise `table[index & 31]` (a 32-entry byte table lookup).
     fn lookup32_i8(self, table: &[i8; 32], index: Self::I8) -> Self::I8;
+    /// The lanes of [`lookup32_i8`](Self::lookup32_i8), for profile
+    /// construction (one index vector looked up in many tables). NEON uses
+    /// one two-register `tbl` here, which measured faster for this pattern
+    /// (round 5 endpoint profiles); `lookup32_i8` keeps two one-register
+    /// lookups, faster where the index changes with the table.
+    #[inline(always)]
+    fn profile_lookup32_i8(self, table: &[i8; 32], index: Self::I8) -> Self::I8 {
+        self.lookup32_i8(table, index)
+    }
     /// Byte transpose of `rows.len() <= I8_LANES` rows, each read from
     /// `offset`: `out[c * I8_LANES + I8_LANES - rows.len() + r] =
     /// rows[r][offset + c]` for every column `c < I8_LANES`; the leading
@@ -82,6 +91,8 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     fn negative_lanes_i8(self, value: Self::I8) -> u32;
     /// Lane-wise `i8::saturating_sub`.
     fn subs_i8(self, a: Self::I8, b: Self::I8) -> Self::I8;
+    /// Lane-wise `if a == b { if_equal } else { otherwise }`.
+    fn select_eq_i8(self, a: Self::I8, b: Self::I8, if_equal: Self::I8, otherwise: Self::I8) -> Self::I8;
 
     /// The level's native vector of `I32_LANES` signed 32-bit lanes.
     type I32: Copy;
@@ -133,6 +144,16 @@ pub(crate) trait SimdLevel: Copy + Send + Sync + 'static {
     fn negative_lanes_i16(self, value: Self::I16) -> u32;
     /// The first `I16_LANES` byte lanes of `value`, sign-extended.
     fn widen_low_i8(self, value: Self::I8) -> Self::I16;
+    /// Byte lanes `I16_LANES..2 * I16_LANES` of `value`, sign-extended.
+    fn widen_high_i8(self, value: Self::I8) -> Self::I16;
+    /// Lane-wise `if a == b { if_equal } else { otherwise }`.
+    fn select_eq_i16(
+        self,
+        a: Self::I16,
+        b: Self::I16,
+        if_equal: Self::I16,
+        otherwise: Self::I16,
+    ) -> Self::I16;
 }
 
 /// Largest `I8_LANES` of any level (AVX2); kernels size stack buffers by it.
@@ -339,6 +360,11 @@ impl<const N: usize> SimdLevel for Portable<N> {
         std::array::from_fn(|k| a[k].saturating_sub(b[k]))
     }
 
+    #[inline(always)]
+    fn select_eq_i8(self, a: [i8; N], b: [i8; N], if_equal: [i8; N], otherwise: [i8; N]) -> [i8; N] {
+        std::array::from_fn(|k| if a[k] == b[k] { if_equal[k] } else { otherwise[k] })
+    }
+
     // `I32` holds `MAX_I32_LANES` values (a length of `N / 4` would need
     // generic const expressions); only the first `I32_LANES` are loaded and
     // stored, the others stay inert.
@@ -482,6 +508,26 @@ impl<const N: usize> SimdLevel for Portable<N> {
         }
         wide
     }
+
+    #[inline(always)]
+    fn widen_high_i8(self, value: [i8; N]) -> [i16; MAX_I16_LANES] {
+        let mut wide = [0; MAX_I16_LANES];
+        for (wide, &byte) in wide[..Self::I16_LANES].iter_mut().zip(&value[Self::I16_LANES..]) {
+            *wide = i16::from(byte);
+        }
+        wide
+    }
+
+    #[inline(always)]
+    fn select_eq_i16(
+        self,
+        a: [i16; MAX_I16_LANES],
+        b: [i16; MAX_I16_LANES],
+        if_equal: [i16; MAX_I16_LANES],
+        otherwise: [i16; MAX_I16_LANES],
+    ) -> [i16; MAX_I16_LANES] {
+        std::array::from_fn(|k| if a[k] == b[k] { if_equal[k] } else { otherwise[k] })
+    }
 }
 
 fn transpose_scalar(width: usize, rows: &[&[i8]], offset: usize, out: &mut [i8]) -> bool {
@@ -596,6 +642,15 @@ mod neon {
         }
 
         #[inline(always)]
+        fn profile_lookup32_i8(self, table: &[i8; 32], index: int8x16_t) -> int8x16_t {
+            unsafe {
+                let index = vreinterpretq_u8_s8(vandq_s8(index, vdupq_n_s8(31)));
+                let table = int8x16x2_t(vld1q_s8(table.as_ptr()), vld1q_s8(table.as_ptr().add(16)));
+                vqtbl2q_s8(table, index)
+            }
+        }
+
+        #[inline(always)]
         fn transpose_i8(self, rows: &[&[i8]], offset: usize, out: &mut [i8]) -> bool {
             assert!(out.len() >= 16 * 16);
             if !super::rows_fit(rows, offset, 16) {
@@ -646,6 +701,17 @@ mod neon {
         #[inline(always)]
         fn subs_i8(self, a: int8x16_t, b: int8x16_t) -> int8x16_t {
             unsafe { vqsubq_s8(a, b) }
+        }
+
+        #[inline(always)]
+        fn select_eq_i8(
+            self,
+            a: int8x16_t,
+            b: int8x16_t,
+            if_equal: int8x16_t,
+            otherwise: int8x16_t,
+        ) -> int8x16_t {
+            unsafe { vbslq_s8(vceqq_s8(a, b), if_equal, otherwise) }
         }
 
         type I32 = int32x4_t;
@@ -765,6 +831,22 @@ mod neon {
         #[inline(always)]
         fn widen_low_i8(self, value: int8x16_t) -> int16x8_t {
             unsafe { vmovl_s8(vget_low_s8(value)) }
+        }
+
+        #[inline(always)]
+        fn widen_high_i8(self, value: int8x16_t) -> int16x8_t {
+            unsafe { vmovl_high_s8(value) }
+        }
+
+        #[inline(always)]
+        fn select_eq_i16(
+            self,
+            a: int16x8_t,
+            b: int16x8_t,
+            if_equal: int16x8_t,
+            otherwise: int16x8_t,
+        ) -> int16x8_t {
+            unsafe { vbslq_s16(vceqq_s16(a, b), if_equal, otherwise) }
         }
     }
 }
@@ -918,6 +1000,12 @@ mod x86 {
             unsafe { _mm_subs_epi8(a, b) }
         }
 
+        #[inline(always)]
+        fn select_eq_i8(self, a: __m128i, b: __m128i, if_equal: __m128i, otherwise: __m128i) -> __m128i {
+            // The compare gives whole-lane masks, so the byte blend is exact.
+            unsafe { _mm_blendv_epi8(otherwise, if_equal, _mm_cmpeq_epi8(a, b)) }
+        }
+
         type I32 = __m128i;
         const I32_LANES: usize = 4;
 
@@ -1033,6 +1121,22 @@ mod x86 {
         #[inline(always)]
         fn widen_low_i8(self, value: __m128i) -> __m128i {
             unsafe { _mm_cvtepi8_epi16(value) }
+        }
+
+        #[inline(always)]
+        fn widen_high_i8(self, value: __m128i) -> __m128i {
+            unsafe { _mm_cvtepi8_epi16(_mm_unpackhi_epi64(value, value)) }
+        }
+
+        #[inline(always)]
+        fn select_eq_i16(
+            self,
+            a: __m128i,
+            b: __m128i,
+            if_equal: __m128i,
+            otherwise: __m128i,
+        ) -> __m128i {
+            unsafe { _mm_blendv_epi8(otherwise, if_equal, _mm_cmpeq_epi16(a, b)) }
         }
     }
 
@@ -1184,6 +1288,12 @@ mod x86 {
             unsafe { _mm256_subs_epi8(a, b) }
         }
 
+        #[inline(always)]
+        fn select_eq_i8(self, a: __m256i, b: __m256i, if_equal: __m256i, otherwise: __m256i) -> __m256i {
+            // The compare gives whole-lane masks, so the byte blend is exact.
+            unsafe { _mm256_blendv_epi8(otherwise, if_equal, _mm256_cmpeq_epi8(a, b)) }
+        }
+
         type I32 = __m256i;
         const I32_LANES: usize = 8;
 
@@ -1305,6 +1415,22 @@ mod x86 {
         fn widen_low_i8(self, value: __m256i) -> __m256i {
             unsafe { _mm256_cvtepi8_epi16(_mm256_castsi256_si128(value)) }
         }
+
+        #[inline(always)]
+        fn widen_high_i8(self, value: __m256i) -> __m256i {
+            unsafe { _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(value)) }
+        }
+
+        #[inline(always)]
+        fn select_eq_i16(
+            self,
+            a: __m256i,
+            b: __m256i,
+            if_equal: __m256i,
+            otherwise: __m256i,
+        ) -> __m256i {
+            unsafe { _mm256_blendv_epi8(otherwise, if_equal, _mm256_cmpeq_epi16(a, b)) }
+        }
     }
 }
 
@@ -1339,6 +1465,9 @@ mod tests {
                 equal,
                 level.sub_i8(a, b),
                 level.subs_i8(a, b),
+                // `b` where `a >= b`, else `a`.
+                level.select_eq_i8(a, level.max_i8(a, b), b, a),
+                level.profile_lookup32_i8(self.table, a),
             ];
             let vectors = results
                 .iter()
@@ -1370,8 +1499,9 @@ mod tests {
     }
 
     impl SimdKernel for Ops32<'_> {
-        /// The `i32` results, the widening store, then `widen_low_i8`.
-        type Output = (Vec<Vec<i32>>, Vec<i16>, Vec<i16>);
+        /// The `i32` results, the widening store, then `widen_low_i8` and
+        /// `widen_high_i8`.
+        type Output = (Vec<Vec<i32>>, Vec<i16>, Vec<i16>, Vec<i16>);
 
         #[inline(always)]
         fn run<L: SimdLevel>(self, level: L) -> Self::Output {
@@ -1397,7 +1527,9 @@ mod tests {
             level.store_i8_as_i16(&mut widened, level.load_i8(self.bytes));
             let mut low = vec![0; L::I16_LANES];
             level.store_i16(&mut low, level.widen_low_i8(level.load_i8(self.bytes)));
-            (words, widened, low)
+            let mut high = vec![0; L::I16_LANES];
+            level.store_i16(&mut high, level.widen_high_i8(level.load_i8(self.bytes)));
+            (words, widened, low, high)
         }
     }
 
@@ -1465,6 +1597,8 @@ mod tests {
                 level.select_i16(mask, a, b),
                 level.gt_i16(a, b),
                 level.eq_i16(a, mask),
+                level.select_eq_i16(a, mask, b, a),
+                level.select_eq_i16(a, b, mask, b),
             ];
             let words = results
                 .iter()
@@ -1597,6 +1731,8 @@ mod tests {
             assert_eq!(out[5][k], if a[k] >= b[k] { -1 } else { 0 });
             assert_eq!(out[6][k], a[k].wrapping_sub(b[k]));
             assert_eq!(out[7][k], a[k].saturating_sub(b[k]));
+            assert_eq!(out[8][k], a[k].min(b[k]));
+            assert_eq!(out[9][k], out[4][k]);
         }
         let sum = |v: &[i8]| v.iter().map(|&x| u32::from(x as u8)).sum::<u32>();
         let signs = |v: &[i8]| (0..16).fold(0u32, |bits, k| bits | (u32::from(v[k] < 0) << k));
@@ -1609,7 +1745,7 @@ mod tests {
             let (a, b, mask) = inputs32(width / 4, 3);
             let (bytes, _, _) = inputs(width, 3);
             let ops = Ops32 { a: &a, b: &b, mask: &mask, bytes: &bytes };
-            let (words, widened, low) = if width == 16 {
+            let (words, widened, low, high) = if width == 16 {
                 Portable::<16>.vectorize(ops)
             } else {
                 Portable::<32>.vectorize(ops)
@@ -1624,6 +1760,7 @@ mod tests {
             }
             assert!(widened.iter().zip(&bytes).all(|(&w, &b)| w == i16::from(b)));
             assert_eq!(low, widened[..width / 2]);
+            assert_eq!(high, widened[width / 2..]);
         }
 
         for width in [16, 32] {
@@ -1636,7 +1773,7 @@ mod tests {
                 } else {
                     Portable::<32>.vectorize(ops)
                 };
-                assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [lanes; 9]);
+                assert_eq!(words.iter().map(Vec::len).collect::<Vec<_>>(), [lanes; 11]);
                 for k in 0..lanes {
                     assert_eq!(words[0][k], -12_345);
                     assert_eq!(words[1][k], a[k].saturating_add(b[k]));
@@ -1647,6 +1784,8 @@ mod tests {
                     assert_eq!(words[6][k], (mask[k] & a[k]) | (!mask[k] & b[k]));
                     assert_eq!(words[7][k], if a[k] > b[k] { -1 } else { 0 });
                     assert_eq!(words[8][k], if a[k] == mask[k] { -1 } else { 0 });
+                    assert_eq!(words[9][k], if a[k] == mask[k] { b[k] } else { a[k] });
+                    assert_eq!(words[10][k], if a[k] == b[k] { mask[k] } else { b[k] });
                 }
                 assert_eq!(words[1][0], i16::MAX);
                 assert_eq!(words[2][1], i16::MIN);

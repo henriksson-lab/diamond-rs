@@ -1,49 +1,105 @@
-//! 128-bit (AArch64 NEON / x86 SSE4.1) versions of the trace-free SWIPE
-//! endpoint kernels.
+//! Trace-free SWIPE endpoint kernels, written once over
+//! [`SimdLevel`](crate::util::simd::level::SimdLevel).
 //!
-//! These mirror the AVX2 kernels in the parent module operation for
-//! operation: the same 32 byte / 16 word lane counts, the same saturating
-//! recurrence, the same row-counter wrap and tie rules, and the same
-//! overflow mask (a lane whose best score reached the lane maximum).  A
-//! "vector" here is a pair of 128-bit registers so that one call processes
-//! exactly the lane set the AVX2 kernel would, and promotion of saturated
-//! lanes to the next tier happens for the same targets in the same order
-//! (AUDIT_DECISIONS C-2).
-//!
-//! The kernels are generic over [`Vector`]; only the two vector types are
-//! architecture specific.  On x86 the entry points carry
-//! `#[target_feature(enable = "sse4.1")]` (they are `unsafe` and require
-//! [`available`]), so the `#[inline(always)]` kernels and vector methods are
-//! compiled with SSE4.1 inside them.
+//! A batch has the AVX2 lane count at every level: 32 byte lanes or 16 word
+//! lanes ([`Lane::BATCH`]). A [`Vector`] is `R` native registers of one
+//! level; with 128-bit registers (NEON, SSE4.1, `Portable<16>`) a full batch
+//! is a register pair (`R = 2`), with 256-bit registers (AVX2,
+//! `Portable<32>`) one register. Every level therefore runs the same batches
+//! with the same saturating recurrence, row-counter wrap, tie rules and
+//! overflow mask (a lane whose best score reached the lane maximum), so
+//! promotion of saturated lanes to the next tier happens for the same targets
+//! in the same order (AUDIT_DECISIONS C-2). A batch of at most one
+//! register's lanes runs on one register (`R = 1`, round 27 PF-2): the same
+//! per-lane results at half the vector work.
 
-use super::{geometry, EndpointBatch, EndpointScratch, Endpoint, TraceTarget};
+use super::{geometry, Endpoint, EndpointBatch, EndpointScratch, TraceTarget};
 use crate::basic::value::{Letter, AMINO_ACID_COUNT, LETTER_MASK, SUPER_HARD_MASK};
 use crate::stats::cbs::TargetMatrix;
 use crate::stats::score_matrix::ScoreMatrix;
+use crate::util::simd::level::{self, SimdKernel, SimdLevel};
 
 /// A target of the refilling kernels: its subject and optional
 /// target-specific (CBS) matrix.
 pub(super) type StreamTarget<'t> = (&'t [Letter], Option<&'t TargetMatrix>);
-#[cfg(target_arch = "aarch64")]
-use std::arch::aarch64 as arch;
-#[cfg(target_arch = "x86")]
-use std::arch::x86 as arch;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64 as arch;
 
-pub(super) trait Lane: Copy + PartialOrd + PartialEq {
+/// One DP row of a whole byte batch, aligned for register loads.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+pub(super) struct Row8([i8; 32]);
+
+/// One DP row of a whole word batch.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+pub(super) struct Row16([i16; 16]);
+
+/// A score lane type (byte or word tier) and its operations at every level.
+pub(super) trait Lane: Copy + PartialOrd + 'static {
     const MIN: Self;
     const MAX: Self;
     const ZERO: Self;
+    /// Lanes of a batch (the AVX2 register width).
+    const BATCH: usize;
+    /// A native register of level `L`.
+    type Reg<L: SimdLevel>: Copy;
+    /// A DP row of `BATCH` lanes.
+    type Row: Copy;
     /// C++ narrowing conversion (wraps).
     fn wrap(value: i32) -> Self;
     fn widen(self) -> i32;
+    fn from_i8(value: i8) -> Self;
+    fn row(value: Self) -> Self::Row;
+    fn row_lanes(row: &Self::Row) -> &[Self];
+    fn row_lanes_mut(row: &mut Self::Row) -> &mut [Self];
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self::Row>, &mut Vec<Self::Row>);
+    fn reg_lanes<L: SimdLevel>() -> usize;
+    fn splat<L: SimdLevel>(level: L, value: Self) -> Self::Reg<L>;
+    fn load<L: SimdLevel>(level: L, src: &[Self]) -> Self::Reg<L>;
+    fn store<L: SimdLevel>(level: L, dst: &mut [Self], value: Self::Reg<L>);
+    fn adds<L: SimdLevel>(level: L, a: Self::Reg<L>, b: Self::Reg<L>) -> Self::Reg<L>;
+    fn subs<L: SimdLevel>(level: L, a: Self::Reg<L>, b: Self::Reg<L>) -> Self::Reg<L>;
+    fn max<L: SimdLevel>(level: L, a: Self::Reg<L>, b: Self::Reg<L>) -> Self::Reg<L>;
+    fn and<L: SimdLevel>(level: L, a: Self::Reg<L>, b: Self::Reg<L>) -> Self::Reg<L>;
+    fn select_eq<L: SimdLevel>(
+        level: L,
+        a: Self::Reg<L>,
+        b: Self::Reg<L>,
+        if_equal: Self::Reg<L>,
+        otherwise: Self::Reg<L>,
+    ) -> Self::Reg<L>;
+    /// The 32-letter byte table of query letter `ql` the standard profile
+    /// looks up (the two 16-column `pshufb` tables of the AVX2 kernels).
+    fn standard_table(matrix: &ScoreMatrix, ql: usize) -> [i8; 32];
+    /// The standard profile registers of one table for the subject letters.
+    fn standard_profile<L: SimdLevel, const R: usize>(
+        level: L,
+        table: &[i8; 32],
+        subject: &[i8; 32],
+        bias: Self::Reg<L>,
+    ) -> [Self::Reg<L>; R];
+    /// The bias the standard profile removes (the word tier's unsigned table).
+    fn standard_bias(matrix: &ScoreMatrix) -> Self;
+    /// Standard-matrix entry used by the gathered (mixed adjusted) profile.
+    fn standard_entry(matrix: &ScoreMatrix, query_letter: usize, subject_letter: usize) -> Self;
+}
+
+/// Splits the 32-entry table `low[0..16] ++ high[0..16]` of row `ql` of the
+/// 16-column split tables.
+#[inline(always)]
+fn split_table(low: &[i8; 1024], high: &[i8; 1024], ql: usize) -> [i8; 32] {
+    let mut table = [0; 32];
+    table[..16].copy_from_slice(&low[ql * 32..ql * 32 + 16]);
+    table[16..].copy_from_slice(&high[ql * 32..ql * 32 + 16]);
+    table
 }
 
 impl Lane for i8 {
     const MIN: Self = i8::MIN;
     const MAX: Self = i8::MAX;
     const ZERO: Self = 0;
+    const BATCH: usize = 32;
+    type Reg<L: SimdLevel> = L::I8;
+    type Row = Row8;
     #[inline(always)]
     fn wrap(value: i32) -> Self {
         value as i8
@@ -52,12 +108,94 @@ impl Lane for i8 {
     fn widen(self) -> i32 {
         self as i32
     }
+    #[inline(always)]
+    fn from_i8(value: i8) -> Self {
+        value
+    }
+    #[inline(always)]
+    fn row(value: Self) -> Row8 {
+        Row8([value; 32])
+    }
+    #[inline(always)]
+    fn row_lanes(row: &Row8) -> &[i8] {
+        &row.0
+    }
+    #[inline(always)]
+    fn row_lanes_mut(row: &mut Row8) -> &mut [i8] {
+        &mut row.0
+    }
+    #[inline(always)]
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Row8>, &mut Vec<Row8>) {
+        (&mut scratch.score8, &mut scratch.hgap8)
+    }
+    #[inline(always)]
+    fn reg_lanes<L: SimdLevel>() -> usize {
+        L::I8_LANES
+    }
+    #[inline(always)]
+    fn splat<L: SimdLevel>(level: L, value: i8) -> L::I8 {
+        level.splat_i8(value)
+    }
+    #[inline(always)]
+    fn load<L: SimdLevel>(level: L, src: &[i8]) -> L::I8 {
+        level.load_i8(src)
+    }
+    #[inline(always)]
+    fn store<L: SimdLevel>(level: L, dst: &mut [i8], value: L::I8) {
+        level.store_i8(dst, value)
+    }
+    #[inline(always)]
+    fn adds<L: SimdLevel>(level: L, a: L::I8, b: L::I8) -> L::I8 {
+        level.adds_i8(a, b)
+    }
+    #[inline(always)]
+    fn subs<L: SimdLevel>(level: L, a: L::I8, b: L::I8) -> L::I8 {
+        level.subs_i8(a, b)
+    }
+    #[inline(always)]
+    fn max<L: SimdLevel>(level: L, a: L::I8, b: L::I8) -> L::I8 {
+        level.max_i8(a, b)
+    }
+    #[inline(always)]
+    fn and<L: SimdLevel>(level: L, a: L::I8, b: L::I8) -> L::I8 {
+        level.and_i8(a, b)
+    }
+    #[inline(always)]
+    fn select_eq<L: SimdLevel>(level: L, a: L::I8, b: L::I8, x: L::I8, y: L::I8) -> L::I8 {
+        level.select_eq_i8(a, b, x, y)
+    }
+    #[inline(always)]
+    fn standard_table(matrix: &ScoreMatrix, ql: usize) -> [i8; 32] {
+        split_table(matrix.matrix8_low(), matrix.matrix8_high(), ql)
+    }
+    #[inline(always)]
+    fn standard_profile<L: SimdLevel, const R: usize>(
+        level: L,
+        table: &[i8; 32],
+        subject: &[i8; 32],
+        _bias: L::I8,
+    ) -> [L::I8; R] {
+        std::array::from_fn(|r| {
+            level.profile_lookup32_i8(table, level.load_i8(&subject[r * L::I8_LANES..]))
+        })
+    }
+    #[inline(always)]
+    fn standard_bias(_matrix: &ScoreMatrix) -> i8 {
+        0
+    }
+    #[inline(always)]
+    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
+        matrix.matrix8()[ql * 32 + sl]
+    }
 }
 
 impl Lane for i16 {
     const MIN: Self = i16::MIN;
     const MAX: Self = i16::MAX;
     const ZERO: Self = 0;
+    const BATCH: usize = 16;
+    type Reg<L: SimdLevel> = L::I16;
+    type Row = Row16;
     #[inline(always)]
     fn wrap(value: i32) -> Self {
         value as i16
@@ -66,938 +204,252 @@ impl Lane for i16 {
     fn widen(self) -> i32 {
         self as i32
     }
-}
-
-/// Two NEON registers holding 32 signed byte lanes.
-#[cfg(target_arch = "aarch64")]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct V8(arch::int8x16_t, arch::int8x16_t);
-
-/// Two NEON registers holding 16 signed word lanes.
-#[cfg(target_arch = "aarch64")]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct V16(arch::int16x8_t, arch::int16x8_t);
-
-/// Two SSE registers holding 32 signed byte lanes.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct V8(arch::__m128i, arch::__m128i);
-
-/// Two SSE registers holding 16 signed word lanes.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct V16(arch::__m128i, arch::__m128i);
-
-pub(super) trait Vector: Copy {
-    type L: Lane;
-    const LANES: usize;
-    fn splat(value: Self::L) -> Self;
-    /// Loads the first `LANES` entries.
-    fn load(values: &[Self::L; 32]) -> Self;
-    fn store(self, out: &mut [Self::L; 32]);
-    fn adds(self, other: Self) -> Self;
-    fn subs(self, other: Self) -> Self;
-    fn max(self, other: Self) -> Self;
-    fn and(self, other: Self) -> Self;
-    /// `blendv(current, value, cmpeq(a, b))`.
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self;
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>);
-    /// Overwrites one lane in place.
     #[inline(always)]
-    fn set_lane(&mut self, lane: usize, value: Self::L) {
-        // Once per refilled lane, not per cell.
-        assert!(lane < Self::LANES);
-        // SAFETY: every implementor is a `repr(C)` type holding exactly
-        // `LANES` contiguous `L` values (a pair of 128-bit registers, one
-        // register, or an array), and `lane < LANES`.
-        unsafe { *(self as *mut Self as *mut Self::L).add(lane) = value }
-    }
-    /// Standard-matrix profile, built exactly as the AVX2 pshufb profile.
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32];
-    /// Standard-matrix entry used by the gathered (mixed adjusted) profile.
-    fn standard_entry(matrix: &ScoreMatrix, query_letter: usize, subject_letter: usize) -> Self::L;
-    fn from_i8(value: i8) -> Self::L;
-}
-
-// SAFETY (all intrinsic calls below): NEON is a mandatory AArch64 feature;
-// pointer loads/stores stay inside the fixed-size arrays they are taken from.
-#[cfg(target_arch = "aarch64")]
-#[allow(unused_unsafe)]
-impl Vector for V8 {
-    type L = i8;
-    const LANES: usize = 32;
-    #[inline(always)]
-    fn splat(value: i8) -> Self {
-        unsafe {
-            let v = arch::vdupq_n_s8(value);
-            V8(v, v)
-        }
+    fn from_i8(value: i8) -> Self {
+        value as i16
     }
     #[inline(always)]
-    fn load(values: &[i8; 32]) -> Self {
-        unsafe {
-            V8(
-                arch::vld1q_s8(values.as_ptr()),
-                arch::vld1q_s8(values.as_ptr().add(16)),
-            )
-        }
+    fn row(value: Self) -> Row16 {
+        Row16([value; 16])
     }
     #[inline(always)]
-    fn store(self, out: &mut [i8; 32]) {
-        unsafe {
-            arch::vst1q_s8(out.as_mut_ptr(), self.0);
-            arch::vst1q_s8(out.as_mut_ptr().add(16), self.1);
-        }
+    fn row_lanes(row: &Row16) -> &[i16] {
+        &row.0
     }
     #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { V8(arch::vqaddq_s8(self.0, o.0), arch::vqaddq_s8(self.1, o.1)) }
+    fn row_lanes_mut(row: &mut Row16) -> &mut [i16] {
+        &mut row.0
     }
     #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { V8(arch::vqsubq_s8(self.0, o.0), arch::vqsubq_s8(self.1, o.1)) }
+    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Row16>, &mut Vec<Row16>) {
+        (&mut scratch.score16, &mut scratch.hgap16)
     }
     #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { V8(arch::vmaxq_s8(self.0, o.0), arch::vmaxq_s8(self.1, o.1)) }
+    fn reg_lanes<L: SimdLevel>() -> usize {
+        L::I16_LANES
     }
     #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { V8(arch::vandq_s8(self.0, o.0), arch::vandq_s8(self.1, o.1)) }
+    fn splat<L: SimdLevel>(level: L, value: i16) -> L::I16 {
+        level.splat_i16(value)
     }
     #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        unsafe {
-            V8(
-                arch::vbslq_s8(arch::vceqq_s8(a.0, b.0), value.0, current.0),
-                arch::vbslq_s8(arch::vceqq_s8(a.1, b.1), value.1, current.1),
-            )
-        }
+    fn load<L: SimdLevel>(level: L, src: &[i16]) -> L::I16 {
+        level.load_i16(src)
     }
     #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.pair_score8, &mut scratch.pair_hgap8)
+    fn store<L: SimdLevel>(level: L, dst: &mut [i16], value: L::I16) {
+        level.store_i16(dst, value)
     }
     #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        // `_mm256_shuffle_epi8(low|high)` selects low[ql][s & 15] when bit 4
-        // of the subject letter is clear and high[ql][s & 15] otherwise; a
-        // two-register table lookup over (low row, high row) is the same.
-        let low = matrix.matrix8_low();
-        let high = matrix.matrix8_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let idx0 = arch::vld1q_u8(subject.as_ptr());
-            let idx1 = arch::vld1q_u8(subject.as_ptr().add(16));
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let table = arch::int8x16x2_t(
-                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
-                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
-                );
-                *slot = V8(
-                    arch::vqtbl2q_s8(table, idx0),
-                    arch::vqtbl2q_s8(table, idx1),
-                );
-            }
-        }
-        profile
+    fn adds<L: SimdLevel>(level: L, a: L::I16, b: L::I16) -> L::I16 {
+        level.adds_i16(a, b)
     }
     #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
-        matrix.matrix8()[ql * 32 + sl]
+    fn subs<L: SimdLevel>(level: L, a: L::I16, b: L::I16) -> L::I16 {
+        level.subs_i16(a, b)
     }
     #[inline(always)]
-    fn from_i8(value: i8) -> i8 {
-        value
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[allow(unused_unsafe)]
-impl Vector for V16 {
-    type L = i16;
-    const LANES: usize = 16;
-    #[inline(always)]
-    fn splat(value: i16) -> Self {
-        unsafe {
-            let v = arch::vdupq_n_s16(value);
-            V16(v, v)
-        }
+    fn max<L: SimdLevel>(level: L, a: L::I16, b: L::I16) -> L::I16 {
+        level.max_i16(a, b)
     }
     #[inline(always)]
-    fn load(values: &[i16; 32]) -> Self {
-        unsafe {
-            V16(
-                arch::vld1q_s16(values.as_ptr()),
-                arch::vld1q_s16(values.as_ptr().add(8)),
-            )
-        }
+    fn and<L: SimdLevel>(level: L, a: L::I16, b: L::I16) -> L::I16 {
+        level.and_i16(a, b)
     }
     #[inline(always)]
-    fn store(self, out: &mut [i16; 32]) {
-        unsafe {
-            arch::vst1q_s16(out.as_mut_ptr(), self.0);
-            arch::vst1q_s16(out.as_mut_ptr().add(8), self.1);
-        }
+    fn select_eq<L: SimdLevel>(level: L, a: L::I16, b: L::I16, x: L::I16, y: L::I16) -> L::I16 {
+        level.select_eq_i16(a, b, x, y)
     }
     #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { V16(arch::vqaddq_s16(self.0, o.0), arch::vqaddq_s16(self.1, o.1)) }
+    fn standard_table(matrix: &ScoreMatrix, ql: usize) -> [i8; 32] {
+        split_table(matrix.matrix8u_low(), matrix.matrix8u_high(), ql)
+    }
+    /// As the AVX2 word profile: the biased unsigned byte lookup, widened
+    /// (high byte cleared), minus the bias with saturation. The 16 word
+    /// lanes are the low and high halves of one byte lookup.
+    #[inline(always)]
+    fn standard_profile<L: SimdLevel, const R: usize>(
+        level: L,
+        table: &[i8; 32],
+        subject: &[i8; 32],
+        bias: L::I16,
+    ) -> [L::I16; R] {
+        assert!(R * L::I16_LANES <= L::I8_LANES && R <= 2);
+        let unsigned = level.profile_lookup32_i8(table, level.load_i8(subject));
+        let byte = level.splat_i16(0xff);
+        std::array::from_fn(|r| {
+            let wide = if r == 0 {
+                level.widen_low_i8(unsigned)
+            } else {
+                level.widen_high_i8(unsigned)
+            };
+            level.subs_i16(level.and_i16(wide, byte), bias)
+        })
     }
     #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { V16(arch::vqsubq_s16(self.0, o.0), arch::vqsubq_s16(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { V16(arch::vmaxq_s16(self.0, o.0), arch::vmaxq_s16(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { V16(arch::vandq_s16(self.0, o.0), arch::vandq_s16(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        unsafe {
-            V16(
-                arch::vbslq_s16(arch::vceqq_s16(a.0, b.0), value.0, current.0),
-                arch::vbslq_s16(arch::vceqq_s16(a.1, b.1), value.1, current.1),
-            )
-        }
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.pair_score16, &mut scratch.pair_hgap16)
-    }
-    #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        // AVX2: pshufb over the biased unsigned tables, keep the low byte of
-        // each word, then `subs_epi16(unsigned, bias)`.
-        let low = matrix.matrix8u_low();
-        let high = matrix.matrix8u_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let bias = arch::vdupq_n_s16(matrix.bias() as i16);
-            let idx = arch::vld1q_u8(subject.as_ptr());
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let table = arch::int8x16x2_t(
-                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
-                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
-                );
-                let unsigned = arch::vreinterpretq_u8_s8(arch::vqtbl2q_s8(table, idx));
-                let lo = arch::vreinterpretq_s16_u16(arch::vmovl_u8(arch::vget_low_u8(unsigned)));
-                let hi = arch::vreinterpretq_s16_u16(arch::vmovl_high_u8(unsigned));
-                *slot = V16(arch::vqsubq_s16(lo, bias), arch::vqsubq_s16(hi, bias));
-            }
-        }
-        profile
+    fn standard_bias(matrix: &ScoreMatrix) -> i16 {
+        matrix.bias() as i16
     }
     #[inline(always)]
     fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
         matrix.matrix16()[ql * 32 + sl]
     }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i16 {
-        value as i16
-    }
 }
 
-/// SSE `pshufb` profile indices for subject letters `s` (< 32): the low-table
-/// index selects `low[s & 15]` when bit 4 is clear and the high-table index
-/// `high[s & 15]` when it is set (bit 7 zeroes the other lookup), exactly as
-/// the AVX2 `standard_profile_i8` builds them.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn sse_profile_indices(subject: arch::__m128i) -> (arch::__m128i, arch::__m128i) {
-    let high_mask = arch::_mm_slli_epi16(arch::_mm_and_si128(subject, arch::_mm_set1_epi8(16)), 3);
-    let low_index = arch::_mm_or_si128(subject, high_mask);
-    let high_index = arch::_mm_or_si128(
-        subject,
-        arch::_mm_xor_si128(high_mask, arch::_mm_set1_epi8(i8::MIN)),
-    );
-    (low_index, high_index)
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn sse_lookup(
-    low: arch::__m128i,
-    high: arch::__m128i,
-    (low_index, high_index): (arch::__m128i, arch::__m128i),
-) -> arch::__m128i {
-    arch::_mm_or_si128(
-        arch::_mm_shuffle_epi8(low, low_index),
-        arch::_mm_shuffle_epi8(high, high_index),
-    )
-}
-
-// SAFETY (all intrinsic calls below): the methods are only reached from the
-// `#[target_feature(enable = "sse4.1")]` entry points, which require
-// `available()`; pointer loads/stores stay inside the fixed-size arrays they
-// are taken from.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-impl Vector for V8 {
-    type L = i8;
-    const LANES: usize = 32;
-    #[inline(always)]
-    fn splat(value: i8) -> Self {
-        unsafe {
-            let v = arch::_mm_set1_epi8(value);
-            V8(v, v)
-        }
-    }
-    #[inline(always)]
-    fn load(values: &[i8; 32]) -> Self {
-        unsafe {
-            V8(
-                arch::_mm_loadu_si128(values.as_ptr().cast()),
-                arch::_mm_loadu_si128(values.as_ptr().add(16).cast()),
-            )
-        }
-    }
-    #[inline(always)]
-    fn store(self, out: &mut [i8; 32]) {
-        unsafe {
-            arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0);
-            arch::_mm_storeu_si128(out.as_mut_ptr().add(16).cast(), self.1);
-        }
-    }
-    #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { V8(arch::_mm_adds_epi8(self.0, o.0), arch::_mm_adds_epi8(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { V8(arch::_mm_subs_epi8(self.0, o.0), arch::_mm_subs_epi8(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { V8(arch::_mm_max_epi8(self.0, o.0), arch::_mm_max_epi8(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { V8(arch::_mm_and_si128(self.0, o.0), arch::_mm_and_si128(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        unsafe {
-            V8(
-                arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi8(a.0, b.0)),
-                arch::_mm_blendv_epi8(current.1, value.1, arch::_mm_cmpeq_epi8(a.1, b.1)),
-            )
-        }
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.pair_score8, &mut scratch.pair_hgap8)
-    }
-    #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        let low = matrix.matrix8_low();
-        let high = matrix.matrix8_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let idx0 = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
-            let idx1 = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().add(16).cast()));
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
-                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
-                *slot = V8(sse_lookup(lo, hi, idx0), sse_lookup(lo, hi, idx1));
-            }
-        }
-        profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
-        matrix.matrix8()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i8 {
-        value
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-impl Vector for V16 {
-    type L = i16;
-    const LANES: usize = 16;
-    #[inline(always)]
-    fn splat(value: i16) -> Self {
-        unsafe {
-            let v = arch::_mm_set1_epi16(value);
-            V16(v, v)
-        }
-    }
-    #[inline(always)]
-    fn load(values: &[i16; 32]) -> Self {
-        unsafe {
-            V16(
-                arch::_mm_loadu_si128(values.as_ptr().cast()),
-                arch::_mm_loadu_si128(values.as_ptr().add(8).cast()),
-            )
-        }
-    }
-    #[inline(always)]
-    fn store(self, out: &mut [i16; 32]) {
-        unsafe {
-            arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0);
-            arch::_mm_storeu_si128(out.as_mut_ptr().add(8).cast(), self.1);
-        }
-    }
-    #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { V16(arch::_mm_adds_epi16(self.0, o.0), arch::_mm_adds_epi16(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { V16(arch::_mm_subs_epi16(self.0, o.0), arch::_mm_subs_epi16(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { V16(arch::_mm_max_epi16(self.0, o.0), arch::_mm_max_epi16(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { V16(arch::_mm_and_si128(self.0, o.0), arch::_mm_and_si128(self.1, o.1)) }
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        // Word compares give whole-word masks, so the byte blend selects
-        // whole words.
-        unsafe {
-            V16(
-                arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi16(a.0, b.0)),
-                arch::_mm_blendv_epi8(current.1, value.1, arch::_mm_cmpeq_epi16(a.1, b.1)),
-            )
-        }
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.pair_score16, &mut scratch.pair_hgap16)
-    }
-    #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        // AVX2: pshufb over the biased unsigned tables, keep the low byte of
-        // each word, then `subs_epi16(unsigned, bias)`.
-        let low = matrix.matrix8u_low();
-        let high = matrix.matrix8u_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let bias = arch::_mm_set1_epi16(matrix.bias() as i16);
-            let idx = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
-                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
-                let unsigned = sse_lookup(lo, hi, idx);
-                let words_lo = arch::_mm_cvtepu8_epi16(unsigned);
-                let words_hi = arch::_mm_cvtepu8_epi16(arch::_mm_srli_si128(unsigned, 8));
-                *slot = V16(
-                    arch::_mm_subs_epi16(words_lo, bias),
-                    arch::_mm_subs_epi16(words_hi, bias),
-                );
-            }
-        }
-        profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
-        matrix.matrix16()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i16 {
-        value as i16
-    }
-}
-
-/// One 128-bit register holding 16 signed byte lanes: [`V8`] for batches of
-/// at most 16 targets. Lanes are independent, so a batch gives the same
-/// per-target results in either width; only the batch composition (chosen by
-/// the caller in AVX2-sized chunks, C-2) matters.
-#[cfg(target_arch = "aarch64")]
+/// `R` registers of level `L` holding `R * T::reg_lanes::<L>()` lanes; lane
+/// `k` of a load or store is element `k` of the array.
 #[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct H8(arch::int8x16_t);
+struct Vector<L: SimdLevel, T: Lane, const R: usize> {
+    level: L,
+    regs: [T::Reg<L>; R],
+}
 
-/// One 128-bit register holding 8 signed word lanes: [`V16`] for batches of
-/// at most 8 targets.
-#[cfg(target_arch = "aarch64")]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct H16(arch::int16x8_t);
-
-/// One SSE register holding 16 signed byte lanes (see the NEON `H8`).
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct H8(arch::__m128i);
-
-/// One SSE register holding 8 signed word lanes (see the NEON `H16`).
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct H16(arch::__m128i);
-
-// SAFETY (all intrinsic calls below): NEON is a mandatory AArch64 feature;
-// pointer loads/stores stay inside the fixed-size arrays they are taken from
-// (16 bytes from offset 0 of a 32-entry array).
-#[cfg(target_arch = "aarch64")]
-#[allow(unused_unsafe)]
-impl Vector for H8 {
-    type L = i8;
-    const LANES: usize = 16;
+impl<L: SimdLevel, T: Lane, const R: usize> Vector<L, T, R> {
     #[inline(always)]
-    fn splat(value: i8) -> Self {
-        unsafe { H8(arch::vdupq_n_s8(value)) }
+    fn lanes() -> usize {
+        R * T::reg_lanes::<L>()
     }
     #[inline(always)]
-    fn load(values: &[i8; 32]) -> Self {
-        unsafe { H8(arch::vld1q_s8(values.as_ptr())) }
+    fn splat(level: L, value: T) -> Self {
+        Self {
+            level,
+            regs: [T::splat(level, value); R],
+        }
+    }
+    /// The first [`Self::lanes`] values of `values`.
+    #[inline(always)]
+    fn load(level: L, values: &[T; 32]) -> Self {
+        let lanes = T::reg_lanes::<L>();
+        Self {
+            level,
+            regs: std::array::from_fn(|r| T::load(level, &values[r * lanes..])),
+        }
     }
     #[inline(always)]
-    fn store(self, out: &mut [i8; 32]) {
-        unsafe { arch::vst1q_s8(out.as_mut_ptr(), self.0) }
+    fn store(self, out: &mut [T; 32]) {
+        let lanes = T::reg_lanes::<L>();
+        for r in 0..R {
+            T::store(self.level, &mut out[r * lanes..], self.regs[r]);
+        }
     }
     #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { H8(arch::vqaddq_s8(self.0, o.0)) }
+    fn load_row(level: L, row: &T::Row) -> Self {
+        let lanes = T::reg_lanes::<L>();
+        let row = T::row_lanes(row);
+        Self {
+            level,
+            regs: std::array::from_fn(|r| T::load(level, &row[r * lanes..])),
+        }
     }
     #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { H8(arch::vqsubq_s8(self.0, o.0)) }
+    fn store_row(self, row: &mut T::Row) {
+        let lanes = T::reg_lanes::<L>();
+        let row = T::row_lanes_mut(row);
+        for r in 0..R {
+            T::store(self.level, &mut row[r * lanes..], self.regs[r]);
+        }
     }
     #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { H8(arch::vmaxq_s8(self.0, o.0)) }
+    fn zip(self, other: Self, op: impl Fn(L, T::Reg<L>, T::Reg<L>) -> T::Reg<L>) -> Self {
+        Self {
+            level: self.level,
+            regs: std::array::from_fn(|r| op(self.level, self.regs[r], other.regs[r])),
+        }
     }
     #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { H8(arch::vandq_s8(self.0, o.0)) }
+    fn adds(self, other: Self) -> Self {
+        self.zip(other, T::adds)
     }
+    #[inline(always)]
+    fn subs(self, other: Self) -> Self {
+        self.zip(other, T::subs)
+    }
+    #[inline(always)]
+    fn max(self, other: Self) -> Self {
+        self.zip(other, T::max)
+    }
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        self.zip(other, T::and)
+    }
+    /// `if a == b { value } else { current }` lane by lane.
     #[inline(always)]
     fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        unsafe { H8(arch::vbslq_s8(arch::vceqq_s8(a.0, b.0), value.0, current.0)) }
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.half_score8, &mut scratch.half_hgap8)
-    }
-    #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        // The first register of the `V8` profile.
-        let low = matrix.matrix8_low();
-        let high = matrix.matrix8_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let idx = arch::vld1q_u8(subject.as_ptr());
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let table = arch::int8x16x2_t(
-                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
-                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
-                );
-                *slot = H8(arch::vqtbl2q_s8(table, idx));
-            }
+        let level = current.level;
+        Self {
+            level,
+            regs: std::array::from_fn(|r| {
+                T::select_eq(level, a.regs[r], b.regs[r], value.regs[r], current.regs[r])
+            }),
         }
-        profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
-        matrix.matrix8()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i8 {
-        value
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[allow(unused_unsafe)]
-impl Vector for H16 {
-    type L = i16;
-    const LANES: usize = 8;
-    #[inline(always)]
-    fn splat(value: i16) -> Self {
-        unsafe { H16(arch::vdupq_n_s16(value)) }
-    }
-    #[inline(always)]
-    fn load(values: &[i16; 32]) -> Self {
-        unsafe { H16(arch::vld1q_s16(values.as_ptr())) }
-    }
-    #[inline(always)]
-    fn store(self, out: &mut [i16; 32]) {
-        unsafe { arch::vst1q_s16(out.as_mut_ptr(), self.0) }
-    }
-    #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { H16(arch::vqaddq_s16(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { H16(arch::vqsubq_s16(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { H16(arch::vmaxq_s16(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { H16(arch::vandq_s16(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        unsafe { H16(arch::vbslq_s16(arch::vceqq_s16(a.0, b.0), value.0, current.0)) }
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.half_score16, &mut scratch.half_hgap16)
-    }
-    #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        // The first register of the `V16` profile.
-        let low = matrix.matrix8u_low();
-        let high = matrix.matrix8u_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let bias = arch::vdupq_n_s16(matrix.bias() as i16);
-            let idx = arch::vld1q_u8(subject.as_ptr());
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let table = arch::int8x16x2_t(
-                    arch::vld1q_s8(low.as_ptr().add(ql * 32)),
-                    arch::vld1q_s8(high.as_ptr().add(ql * 32)),
-                );
-                let unsigned = arch::vreinterpretq_u8_s8(arch::vqtbl2q_s8(table, idx));
-                let lo = arch::vreinterpretq_s16_u16(arch::vmovl_u8(arch::vget_low_u8(unsigned)));
-                *slot = H16(arch::vqsubq_s16(lo, bias));
-            }
-        }
-        profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
-        matrix.matrix16()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i16 {
-        value as i16
-    }
+/// Standard-matrix profile tables of one call.
+struct StandardTables<L: SimdLevel, T: Lane> {
+    tables: [[i8; 32]; AMINO_ACID_COUNT],
+    bias: T::Reg<L>,
 }
 
-// SAFETY (all intrinsic calls below): as for `V8`/`V16` on x86, only reached
-// from the `sse4.1` entry points; loads/stores take 16 bytes from offset 0
-// of 32-entry arrays.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-impl Vector for H8 {
-    type L = i8;
-    const LANES: usize = 16;
+impl<L: SimdLevel, T: Lane> StandardTables<L, T> {
     #[inline(always)]
-    fn splat(value: i8) -> Self {
-        unsafe { H8(arch::_mm_set1_epi8(value)) }
+    fn new(level: L, matrix: &ScoreMatrix) -> Self {
+        Self {
+            tables: std::array::from_fn(|ql| T::standard_table(matrix, ql)),
+            bias: T::splat(level, T::standard_bias(matrix)),
+        }
     }
+    /// Upstream's AVX2 `ScoreVector(letter, subject)` for every query letter.
     #[inline(always)]
-    fn load(values: &[i8; 32]) -> Self {
-        unsafe { H8(arch::_mm_loadu_si128(values.as_ptr().cast())) }
-    }
-    #[inline(always)]
-    fn store(self, out: &mut [i8; 32]) {
-        unsafe { arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0) }
-    }
-    #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { H8(arch::_mm_adds_epi8(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { H8(arch::_mm_subs_epi8(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { H8(arch::_mm_max_epi8(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { H8(arch::_mm_and_si128(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        unsafe { H8(arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi8(a.0, b.0))) }
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.half_score8, &mut scratch.half_hgap8)
-    }
-    #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        let low = matrix.matrix8_low();
-        let high = matrix.matrix8_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let idx = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
-                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
-                *slot = H8(sse_lookup(lo, hi, idx));
-            }
+    fn profile<const R: usize>(&self, level: L, subject: &[i8; 32]) -> [Vector<L, T, R>; 32] {
+        let mut profile = [Vector::splat(level, T::ZERO); 32];
+        for (slot, table) in profile.iter_mut().zip(&self.tables) {
+            slot.regs = T::standard_profile::<L, R>(level, table, subject, self.bias);
         }
         profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
-        matrix.matrix8()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i8 {
-        value
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-impl Vector for H16 {
-    type L = i16;
-    const LANES: usize = 8;
-    #[inline(always)]
-    fn splat(value: i16) -> Self {
-        unsafe { H16(arch::_mm_set1_epi16(value)) }
-    }
-    #[inline(always)]
-    fn load(values: &[i16; 32]) -> Self {
-        unsafe { H16(arch::_mm_loadu_si128(values.as_ptr().cast())) }
-    }
-    #[inline(always)]
-    fn store(self, out: &mut [i16; 32]) {
-        unsafe { arch::_mm_storeu_si128(out.as_mut_ptr().cast(), self.0) }
-    }
-    #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        unsafe { H16(arch::_mm_adds_epi16(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        unsafe { H16(arch::_mm_subs_epi16(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        unsafe { H16(arch::_mm_max_epi16(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        unsafe { H16(arch::_mm_and_si128(self.0, o.0)) }
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        unsafe { H16(arch::_mm_blendv_epi8(current.0, value.0, arch::_mm_cmpeq_epi16(a.0, b.0))) }
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.half_score16, &mut scratch.half_hgap16)
-    }
-    #[inline(always)]
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        let low = matrix.matrix8u_low();
-        let high = matrix.matrix8u_high();
-        let mut profile = [Self::splat(0); 32];
-        unsafe {
-            let bias = arch::_mm_set1_epi16(matrix.bias() as i16);
-            let idx = sse_profile_indices(arch::_mm_loadu_si128(subject.as_ptr().cast()));
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let lo = arch::_mm_loadu_si128(low.as_ptr().add(ql * 32).cast());
-                let hi = arch::_mm_loadu_si128(high.as_ptr().add(ql * 32).cast());
-                let words = arch::_mm_cvtepu8_epi16(sse_lookup(lo, hi, idx));
-                *slot = H16(arch::_mm_subs_epi16(words, bias));
-            }
-        }
-        profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
-        matrix.matrix16()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i16 {
-        value as i16
-    }
-}
-
-/// Portable (scalar) 32 signed byte lanes: the banded score-only kernel on
-/// hosts without NEON/SSE4.1, so that they run the same saturating
-/// recurrence (and the same semi-global lane handling) as the vector
-/// kernels instead of a separate scalar model.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct P8([i8; 32]);
-
-/// Portable (scalar) 16 signed word lanes.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct P16([i16; 16]);
-
-/// Two-table byte lookup as `vqtbl2q`/`pshufb` over (low row, high row):
-/// `low[s]` for `s < 16`, `high[s - 16]` for `s < 32`, otherwise 0.
-#[inline(always)]
-fn portable_lookup(low: &[i8], high: &[i8], s: u8) -> i8 {
-    match s {
-        0..=15 => low[s as usize],
-        16..=31 => high[s as usize - 16],
-        _ => 0,
-    }
-}
-
-impl Vector for P8 {
-    type L = i8;
-    const LANES: usize = 32;
-    #[inline(always)]
-    fn splat(value: i8) -> Self {
-        P8([value; 32])
-    }
-    #[inline(always)]
-    fn load(values: &[i8; 32]) -> Self {
-        P8(*values)
-    }
-    #[inline(always)]
-    fn store(self, out: &mut [i8; 32]) {
-        *out = self.0;
-    }
-    #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        P8(std::array::from_fn(|i| self.0[i].saturating_add(o.0[i])))
-    }
-    #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        P8(std::array::from_fn(|i| self.0[i].saturating_sub(o.0[i])))
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        P8(std::array::from_fn(|i| self.0[i].max(o.0[i])))
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        P8(std::array::from_fn(|i| self.0[i] & o.0[i]))
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        P8(std::array::from_fn(|i| if a.0[i] == b.0[i] { value.0[i] } else { current.0[i] }))
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.portable_score8, &mut scratch.portable_hgap8)
-    }
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        let low = matrix.matrix8_low();
-        let high = matrix.matrix8_high();
-        let mut profile = [Self::splat(0); 32];
-        for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-            let (lo, hi) = (&low[ql * 32..ql * 32 + 16], &high[ql * 32..ql * 32 + 16]);
-            *slot = P8(std::array::from_fn(|lane| portable_lookup(lo, hi, subject[lane])));
-        }
-        profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i8 {
-        matrix.matrix8()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i8 {
-        value
-    }
-}
-
-impl Vector for P16 {
-    type L = i16;
-    const LANES: usize = 16;
-    #[inline(always)]
-    fn splat(value: i16) -> Self {
-        P16([value; 16])
-    }
-    #[inline(always)]
-    fn load(values: &[i16; 32]) -> Self {
-        P16(std::array::from_fn(|i| values[i]))
-    }
-    #[inline(always)]
-    fn store(self, out: &mut [i16; 32]) {
-        out[..16].copy_from_slice(&self.0);
-    }
-    #[inline(always)]
-    fn adds(self, o: Self) -> Self {
-        P16(std::array::from_fn(|i| self.0[i].saturating_add(o.0[i])))
-    }
-    #[inline(always)]
-    fn subs(self, o: Self) -> Self {
-        P16(std::array::from_fn(|i| self.0[i].saturating_sub(o.0[i])))
-    }
-    #[inline(always)]
-    fn max(self, o: Self) -> Self {
-        P16(std::array::from_fn(|i| self.0[i].max(o.0[i])))
-    }
-    #[inline(always)]
-    fn and(self, o: Self) -> Self {
-        P16(std::array::from_fn(|i| self.0[i] & o.0[i]))
-    }
-    #[inline(always)]
-    fn select_eq(current: Self, value: Self, a: Self, b: Self) -> Self {
-        P16(std::array::from_fn(|i| if a.0[i] == b.0[i] { value.0[i] } else { current.0[i] }))
-    }
-    #[inline(always)]
-    fn rows(scratch: &mut EndpointScratch) -> (&mut Vec<Self>, &mut Vec<Self>) {
-        (&mut scratch.portable_score16, &mut scratch.portable_hgap16)
-    }
-    fn standard_profile(matrix: &ScoreMatrix, subject: &[u8; 32]) -> [Self; 32] {
-        // As the vector kernels: biased unsigned byte lookup, widened, then
-        // a saturating subtraction of the bias.
-        let low = matrix.matrix8u_low();
-        let high = matrix.matrix8u_high();
-        let bias = matrix.bias() as i16;
-        let mut profile = [Self::splat(0); 32];
-        for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-            let (lo, hi) = (&low[ql * 32..ql * 32 + 16], &high[ql * 32..ql * 32 + 16]);
-            *slot = P16(std::array::from_fn(|lane| {
-                let unsigned = portable_lookup(lo, hi, subject[lane]) as u8 as i16;
-                unsigned.saturating_sub(bias)
-            }));
-        }
-        profile
-    }
-    #[inline(always)]
-    fn standard_entry(matrix: &ScoreMatrix, ql: usize, sl: usize) -> i16 {
-        matrix.matrix16()[ql * 32 + sl]
-    }
-    #[inline(always)]
-    fn from_i8(value: i8) -> i16 {
-        value as i16
     }
 }
 
 #[inline(always)]
-fn gathered_profile<V: Vector>(
+fn gathered_profile<'m, L: SimdLevel, T: Lane, const R: usize>(
+    level: L,
     matrix: &ScoreMatrix,
-    targets: &[TraceTarget<'_>],
-    subject: &[u8; 32],
+    lanes: usize,
+    lane_matrix: impl Fn(usize) -> Option<&'m TargetMatrix>,
+    subject: &[i8; 32],
     live: &[bool; 32],
-    zero: V,
-) -> [V; 32] {
-    let mut profile = [zero; 32];
+) -> [Vector<L, T, R>; 32] {
+    let mut profile = [Vector::splat(level, T::ZERO); 32];
     for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-        let mut scores = [V::L::ZERO; 32];
-        for lane in 0..targets.len() {
+        let mut scores = [T::ZERO; 32];
+        for lane in 0..lanes {
             if !live[lane] {
                 continue;
             }
             let sl = subject[lane] as usize;
-            scores[lane] = if let Some(adjusted) = targets[lane].matrix {
-                V::from_i8(adjusted.scores[sl * 32 + ql])
+            scores[lane] = if let Some(adjusted) = lane_matrix(lane) {
+                T::from_i8(adjusted.scores[sl * 32 + ql])
             } else {
-                V::standard_entry(matrix, ql, sl)
+                T::standard_entry(matrix, ql, sl)
             };
         }
-        *slot = V::load(&scores);
+        *slot = Vector::load(level, &scores);
     }
     profile
 }
 
-/// Mirror of `full_i8_impl` / `full_i16_impl` (upstream `full_swipe.h`).
+/// Upstream `full_swipe.h` no-trace kernel: exactly `query.len()` rows,
+/// every subject lane starting at column 0.
 #[inline(always)]
-fn full_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STANDARD_ONLY: bool>(
+fn full_impl<
+    L: SimdLevel,
+    T: Lane,
+    const R: usize,
+    const SEMI_GLOBAL: bool,
+    const HAS_CBS: bool,
+    const STANDARD_ONLY: bool,
+>(
+    level: L,
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -1005,16 +457,18 @@ fn full_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STAN
     track_query: bool,
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
-    let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
-    let zero = V::splat(delta);
-    let (score_row, hgap_row) = V::rows(scratch);
+    assert!(targets.len() <= Vector::<L, T, R>::lanes() && Vector::<L, T, R>::lanes() <= 32);
+    let delta = if SEMI_GLOBAL { T::ZERO } else { T::MIN };
+    let zero = Vector::<L, T, R>::splat(level, delta);
+    let (score_row, hgap_row) = T::rows(scratch);
     score_row.clear();
     hgap_row.clear();
-    score_row.resize(query.len() + 1, zero);
-    hgap_row.resize(query.len() + 1, zero);
-    let go = V::splat(V::L::wrap(matrix.gap_open() + matrix.gap_extend()));
-    let ge = V::splat(V::L::wrap(matrix.gap_extend()));
-    let one = V::splat(V::L::wrap(1));
+    score_row.resize(query.len() + 1, T::row(delta));
+    hgap_row.resize(query.len() + 1, T::row(delta));
+    let go = Vector::splat(level, T::wrap(matrix.gap_open() + matrix.gap_extend()));
+    let ge = Vector::splat(level, T::wrap(matrix.gap_extend()));
+    let one = Vector::splat(level, T::wrap(1));
+    let tables = STANDARD_ONLY.then(|| StandardTables::<L, T>::new(level, matrix));
     let mut best = [delta; 32];
     let mut best_query_end = [0i32; 32];
     let mut best_subject_end = [0i32; 32];
@@ -1027,45 +481,51 @@ fn full_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STAN
     let score_row = &mut score_row[..query.len() + 1];
     let hgap_row = &mut hgap_row[..query.len() + 1];
     for column in 0..columns {
-        let mut subject = [0u8; 32];
-        let mut live_add = [V::L::MIN; 32];
+        let mut subject = [0i8; 32];
+        let mut live_add = [T::MIN; 32];
         let mut live = [false; 32];
         for lane in 0..targets.len() {
             if let Some(&letter) = targets[lane].subject.get(column) {
-                subject[lane] = (letter & LETTER_MASK) as u8;
-                live_add[lane] = V::L::ZERO;
+                subject[lane] = (letter & LETTER_MASK) as i8;
+                live_add[lane] = T::ZERO;
                 live[lane] = true;
             }
         }
-        let live_mask = V::load(&live_add);
-        let profile = if STANDARD_ONLY {
-            V::standard_profile(matrix, &subject)
-        } else {
-            gathered_profile::<V>(matrix, targets, &subject, &live, zero)
+        let live_mask = Vector::load(level, &live_add);
+        let profile = match &tables {
+            Some(tables) => tables.profile::<R>(level, &subject),
+            None => gathered_profile::<L, T, R>(
+                level,
+                matrix,
+                targets.len(),
+                |lane| targets[lane].matrix,
+                &subject,
+                &live,
+            ),
         };
-        let mut diagonal = score_row[0];
-        score_row[0] = zero;
-        hgap_row[0] = zero;
+        let mut diagonal = Vector::load_row(level, &score_row[0]);
+        zero.store_row(&mut score_row[0]);
+        zero.store_row(&mut hgap_row[0]);
         let mut vertical = zero.adds(live_mask);
         let mut col_best = zero;
-        let mut row_counter = V::splat(delta);
+        let mut row_counter = Vector::splat(level, delta);
         let mut row_max = zero;
         for (qpos, &ql) in query.iter().enumerate() {
-            let next_diagonal = score_row[qpos + 1];
+            let next_diagonal = Vector::load_row(level, &score_row[qpos + 1]);
             let mut substitution = profile[(ql & LETTER_MASK) as usize].adds(live_mask);
             if HAS_CBS {
-                substitution = substitution.adds(V::splat(V::from_i8(cbs[qpos])));
+                substitution = substitution.adds(Vector::splat(level, T::from_i8(cbs[qpos])));
             }
             let diagonal_score = diagonal.adds(substitution);
-            let horizontal = hgap_row[qpos + 1].adds(live_mask);
+            let horizontal = Vector::load_row(level, &hgap_row[qpos + 1]).adds(live_mask);
             let score = diagonal_score.max(horizontal).max(vertical);
             col_best = col_best.max(score);
-            row_max = V::select_eq(row_max, row_counter, col_best, score);
+            row_max = Vector::select_eq(row_max, row_counter, col_best, score);
             row_counter = row_counter.adds(one);
             let opened = score.subs(go);
-            hgap_row[qpos + 1] = horizontal.subs(ge).max(opened);
+            horizontal.subs(ge).max(opened).store_row(&mut hgap_row[qpos + 1]);
             vertical = vertical.subs(ge).max(opened);
-            score_row[qpos + 1] = score;
+            score.store_row(&mut score_row[qpos + 1]);
             diagonal = next_diagonal;
         }
         let mut scores = [delta; 32];
@@ -1087,7 +547,7 @@ fn full_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STAN
             query_end: if track_query { best_query_end[lane] } else { 1 },
             subject_end: best_subject_end[lane],
         };
-        if best[lane] == V::L::MAX {
+        if best[lane] == T::MAX {
             overflow |= 1 << lane;
         }
     }
@@ -1098,36 +558,40 @@ fn full_impl<V: Vector, const SEMI_GLOBAL: bool, const HAS_CBS: bool, const STAN
 /// No target (refilling kernels).
 const IDLE: usize = usize::MAX;
 
-/// Mirror of `endpoint_i8_impl` / `endpoint_i16_impl` (upstream
-/// `banded_swipe.h`, no-trace VectorRowCounter configuration).
+/// Upstream `banded_swipe.h` no-trace kernel (`VectorRowCounter` with
+/// `TRACK`, else `DummyRowCounter`).
 #[inline(always)]
 fn banded_impl<
-    V: Vector,
+    L: SimdLevel,
+    T: Lane,
+    const R: usize,
     const SEMI_GLOBAL: bool,
     const HAS_CBS: bool,
     const STANDARD_ONLY: bool,
     const TRACK: bool,
 >(
+    level: L,
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
     cbs: &[i8],
     scratch: &mut EndpointScratch,
 ) -> EndpointBatch {
+    assert!(targets.len() <= Vector::<L, T, R>::lanes() && Vector::<L, T, R>::lanes() <= 32);
     let g = geometry::<32>(query.len(), targets);
-    let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
-    let zero = V::splat(delta);
-    let (score_row, hgap_row) = V::rows(scratch);
+    let delta = if SEMI_GLOBAL { T::ZERO } else { T::MIN };
+    let zero = Vector::<L, T, R>::splat(level, delta);
+    let (score_row, hgap_row) = T::rows(scratch);
     score_row.clear();
     hgap_row.clear();
-    score_row.resize(g.band, zero);
-    hgap_row.resize(g.band + 1, zero);
-    let max = V::L::MAX.widen();
+    score_row.resize(g.band, T::row(delta));
+    hgap_row.resize(g.band + 1, T::row(delta));
+    let max = T::MAX.widen();
 
-    let mut gap_open = [V::L::ZERO; 32];
-    let mut gap_extend = [V::L::ZERO; 32];
+    let mut gap_open = [T::ZERO; 32];
+    let mut gap_extend = [T::ZERO; 32];
     let mut overflow = 0u32;
-    let mut standard_lanes = [V::L::ZERO; 32];
+    let mut standard_lanes = [T::ZERO; 32];
     for lane in 0..targets.len() {
         let scale = if targets[lane].matrix.is_some() {
             targets[lane].matrix_scale.max(1)
@@ -1139,16 +603,17 @@ fn banded_impl<
         if !(0..=max).contains(&go) || !(0..=max).contains(&ge) {
             overflow |= 1 << lane;
         }
-        gap_open[lane] = V::L::wrap(go.clamp(0, max));
-        gap_extend[lane] = V::L::wrap(ge.clamp(0, max));
+        gap_open[lane] = T::wrap(go.clamp(0, max));
+        gap_extend[lane] = T::wrap(ge.clamp(0, max));
         if targets[lane].matrix.is_none() {
-            standard_lanes[lane] = V::L::wrap(-1);
+            standard_lanes[lane] = T::wrap(-1);
         }
     }
-    let go = V::load(&gap_open);
-    let ge = V::load(&gap_extend);
-    let standard_mask = V::load(&standard_lanes);
-    let one = V::splat(V::L::wrap(1));
+    let go = Vector::load(level, &gap_open);
+    let ge = Vector::load(level, &gap_extend);
+    let standard_mask = Vector::load(level, &standard_lanes);
+    let one = Vector::splat(level, T::wrap(1));
+    let tables = STANDARD_ONLY.then(|| StandardTables::<L, T>::new(level, matrix));
 
     let mut sorted_offsets = g.band_offset;
     sorted_offsets[..targets.len()].sort_unstable();
@@ -1157,13 +622,13 @@ fn banded_impl<
     let mut part_count = 0;
     let mut part_begin = 0;
     let lane_mask = |part_begin: usize| {
-        let mut lanes = [V::L::MIN; 32];
+        let mut lanes = [T::MIN; 32];
         for lane in 0..targets.len() {
             if part_begin >= g.band_offset[lane] {
-                lanes[lane] = V::L::ZERO;
+                lanes[lane] = T::ZERO;
             }
         }
-        V::load(&lanes)
+        Vector::load(level, &lanes)
     };
     for &offset in &sorted_offsets[..targets.len()] {
         let offset = offset.min(g.band);
@@ -1184,13 +649,13 @@ fn banded_impl<
     let mut part_in_band = [zero; 33];
     if SEMI_GLOBAL {
         for part in 0..part_count {
-            let mut lanes = [V::L::ZERO; 32];
+            let mut lanes = [T::ZERO; 32];
             for lane in 0..targets.len() {
                 if part_bounds[part] >= g.band_offset[lane] {
-                    lanes[lane] = V::L::wrap(-1);
+                    lanes[lane] = T::wrap(-1);
                 }
             }
-            part_in_band[part] = V::load(&lanes);
+            part_in_band[part] = Vector::load(level, &lanes);
         }
     }
 
@@ -1214,15 +679,15 @@ fn banded_impl<
         // Here every cell of a lane outside its subject or its own band is
         // held at zero (score, horizontal and vertical gap), which is exactly
         // the boundary a target alone in the batch sees (round 9 decision).
-        let mut subject = [SUPER_HARD_MASK as u8; 32];
+        let mut subject = [SUPER_HARD_MASK as i8; 32];
         let mut live = [false; 32];
-        let mut started = [V::L::ZERO; 32];
+        let mut started = [T::ZERO; 32];
         for lane in 0..targets.len() {
             let pos = g.subject_start[lane] + column as i32;
             if pos < targets[lane].subject.len() as i32 {
                 if pos >= 0 {
-                    subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as u8;
-                    started[lane] = V::L::wrap(-1);
+                    subject[lane] = (targets[lane].subject[pos as usize] & LETTER_MASK) as i8;
+                    started[lane] = T::wrap(-1);
                 }
                 live[lane] = !SEMI_GLOBAL || pos >= 0;
             }
@@ -1233,10 +698,16 @@ fn banded_impl<
         if query_begin >= query_end {
             continue;
         }
-        let profile = if STANDARD_ONLY {
-            V::standard_profile(matrix, &subject)
-        } else {
-            gathered_profile::<V>(matrix, targets, &subject, &live, zero)
+        let profile = match &tables {
+            Some(tables) => tables.profile::<R>(level, &subject),
+            None => gathered_profile::<L, T, R>(
+                level,
+                matrix,
+                targets.len(),
+                |lane| targets[lane].matrix,
+                &subject,
+                &live,
+            ),
         };
         let active_begin = (query_begin - moving_i0) as usize;
         let active_end = (query_end - moving_i0) as usize;
@@ -1244,10 +715,10 @@ fn banded_impl<
         let mut col_best = zero;
         // C++ integer-promotes `zero_score() + Score(i)` and narrows into
         // the lane (wraps); VectorRowCounter::inc then saturates.
-        let initial_row = V::L::wrap(delta.widen() + active_begin as i32);
-        let mut row_counter = V::splat(initial_row);
+        let initial_row = T::wrap(delta.widen() + active_begin as i32);
+        let mut row_counter = Vector::splat(level, initial_row);
         let mut row_max = zero;
-        let started = V::load(&started);
+        let started = Vector::load(level, &started);
         for part in 0..part_count {
             let row_begin = part_bounds[part].max(active_begin);
             let row_end = part_bounds[part + 1].min(active_end);
@@ -1275,18 +746,18 @@ fn banded_impl<
             for k in 0..q.len() {
                 let mut substitution = profile[(q[k] & LETTER_MASK) as usize].adds(cell_add);
                 if HAS_CBS {
-                    let bias = V::splat(V::from_i8(c[k])).and(standard_mask);
+                    let bias = Vector::splat(level, T::from_i8(c[k])).and(standard_mask);
                     substitution = substitution.adds(bias);
                 }
-                let diagonal = scores[k].adds(substitution);
-                let horizontal = hgaps[k + 1].adds(cell_add);
+                let diagonal = Vector::load_row(level, &scores[k]).adds(substitution);
+                let horizontal = Vector::load_row(level, &hgaps[k + 1]).adds(cell_add);
                 let mut score = diagonal.max(horizontal).max(vertical);
                 if SEMI_GLOBAL {
                     score = score.and(keep);
                 }
                 col_best = col_best.max(score);
                 if TRACK {
-                    row_max = V::select_eq(row_max, row_counter, col_best, score);
+                    row_max = Vector::select_eq(row_max, row_counter, col_best, score);
                     row_counter = row_counter.adds(one);
                 }
                 let opened = score.subs(go);
@@ -1296,8 +767,8 @@ fn banded_impl<
                     next_horizontal = next_horizontal.and(keep);
                     vertical = vertical.and(keep);
                 }
-                scores[k] = score;
-                hgaps[k] = next_horizontal;
+                score.store_row(&mut scores[k]);
+                next_horizontal.store_row(&mut hgaps[k]);
             }
         }
         let mut scores = [delta; 32];
@@ -1321,7 +792,7 @@ fn banded_impl<
             query_end: g.i0 + best_col[lane] as i32 + best_row[lane] + 1,
             subject_end: g.subject_start[lane] + best_col[lane] as i32 + 1,
         };
-        if best[lane] == V::L::MAX {
+        if best[lane] == T::MAX {
             overflow |= 1 << lane;
         }
     }
@@ -1338,12 +809,15 @@ fn banded_impl<
 #[inline(always)]
 fn full_many_impl<
     't,
-    V: Vector,
+    L: SimdLevel,
+    T: Lane,
+    const R: usize,
     const SEMI_GLOBAL: bool,
     const HAS_CBS: bool,
     const STANDARD_ONLY: bool,
     const TRACK: bool,
 >(
+    level: L,
     query: &[Letter],
     target: &dyn Fn(usize) -> StreamTarget<'t>,
     matrix: &ScoreMatrix,
@@ -1352,20 +826,25 @@ fn full_many_impl<
     fetch: &mut dyn FnMut() -> usize,
     emit: &mut dyn FnMut(usize, (Endpoint, bool)),
 ) {
-    let lanes = V::LANES;
-    let delta = if SEMI_GLOBAL { V::L::ZERO } else { V::L::MIN };
-    let zero = V::splat(delta);
+    let lanes = Vector::<L, T, R>::lanes();
+    assert!(lanes <= 32);
+    let delta = if SEMI_GLOBAL { T::ZERO } else { T::MIN };
+    let zero = Vector::<L, T, R>::splat(level, delta);
     let rows_len = query.len() + 1;
-    let (score_row, hgap_row) = V::rows(scratch);
+    let (score_row, hgap_row) = T::rows(scratch);
     score_row.clear();
     hgap_row.clear();
-    score_row.resize(rows_len, zero);
-    hgap_row.resize(rows_len, zero);
+    score_row.resize(rows_len, T::row(delta));
+    hgap_row.resize(rows_len, T::row(delta));
     let score_row = &mut score_row[..rows_len];
     let hgap_row = &mut hgap_row[..rows_len];
-    let go = V::splat(V::L::wrap(matrix.gap_open() + matrix.gap_extend()));
-    let ge = V::splat(V::L::wrap(matrix.gap_extend()));
-    let one = V::splat(V::L::wrap(1));
+    let go = Vector::splat(level, T::wrap(matrix.gap_open() + matrix.gap_extend()));
+    let ge = Vector::splat(level, T::wrap(matrix.gap_extend()));
+    let one = Vector::splat(level, T::wrap(1));
+    let tables = STANDARD_ONLY.then(|| StandardTables::<L, T>::new(level, matrix));
+    // One bias per query row; the exact length lets the row loop index it
+    // without a bounds check.
+    let cbs = if HAS_CBS { &cbs[..query.len()] } else { cbs };
 
     let mut lane_target = [IDLE; 32];
     let mut lane_subject: [&'t [Letter]; 32] = [&[]; 32];
@@ -1378,7 +857,7 @@ fn full_many_impl<
     // Returns the next target with a non-empty subject; empty ones finish
     // immediately with score zero.
     let take = |fetch: &mut dyn FnMut() -> usize,
-                    emit: &mut dyn FnMut(usize, (Endpoint, bool))|
+                emit: &mut dyn FnMut(usize, (Endpoint, bool))|
      -> (usize, StreamTarget<'t>) {
         loop {
             let index = fetch();
@@ -1413,61 +892,51 @@ fn full_many_impl<
         }
     }
     while active > 0 {
-        let mut subject = [0u8; 32];
+        let mut subject = [0i8; 32];
         let mut live = [false; 32];
         for lane in 0..lanes {
             let index = lane_target[lane];
             if index != IDLE {
-                subject[lane] = (lane_subject[lane][pos[lane]] & LETTER_MASK) as u8;
+                subject[lane] = (lane_subject[lane][pos[lane]] & LETTER_MASK) as i8;
                 live[lane] = true;
             }
         }
-        let profile = if STANDARD_ONLY {
-            V::standard_profile(matrix, &subject)
-        } else {
-            let mut profile = [zero; 32];
-            for (ql, slot) in profile[..AMINO_ACID_COUNT].iter_mut().enumerate() {
-                let mut scores = [V::L::ZERO; 32];
-                for lane in 0..lanes {
-                    if !live[lane] {
-                        continue;
-                    }
-                    let sl = subject[lane] as usize;
-                    scores[lane] = if let Some(adjusted) = lane_matrix[lane] {
-                        V::from_i8(adjusted.scores[sl * 32 + ql])
-                    } else {
-                        V::standard_entry(matrix, ql, sl)
-                    };
-                }
-                *slot = V::load(&scores);
-            }
-            profile
+        let profile = match &tables {
+            Some(tables) => tables.profile::<R>(level, &subject),
+            None => gathered_profile::<L, T, R>(
+                level,
+                matrix,
+                lanes,
+                |lane| lane_matrix[lane],
+                &subject,
+                &live,
+            ),
         };
-        let mut diagonal = score_row[0];
-        score_row[0] = zero;
-        hgap_row[0] = zero;
+        let mut diagonal = Vector::load_row(level, &score_row[0]);
+        zero.store_row(&mut score_row[0]);
+        zero.store_row(&mut hgap_row[0]);
         let mut vertical = zero;
         let mut col_best = zero;
-        let mut row_counter = V::splat(delta);
+        let mut row_counter = Vector::splat(level, delta);
         let mut row_max = zero;
         for (qpos, &ql) in query.iter().enumerate() {
-            let next_diagonal = score_row[qpos + 1];
+            let next_diagonal = Vector::load_row(level, &score_row[qpos + 1]);
             let mut substitution = profile[(ql & LETTER_MASK) as usize];
             if HAS_CBS {
-                substitution = substitution.adds(V::splat(V::from_i8(cbs[qpos])));
+                substitution = substitution.adds(Vector::splat(level, T::from_i8(cbs[qpos])));
             }
             let diagonal_score = diagonal.adds(substitution);
-            let horizontal = hgap_row[qpos + 1];
+            let horizontal = Vector::load_row(level, &hgap_row[qpos + 1]);
             let score = diagonal_score.max(horizontal).max(vertical);
             col_best = col_best.max(score);
             if TRACK {
-                row_max = V::select_eq(row_max, row_counter, col_best, score);
+                row_max = Vector::select_eq(row_max, row_counter, col_best, score);
                 row_counter = row_counter.adds(one);
             }
             let opened = score.subs(go);
-            hgap_row[qpos + 1] = horizontal.subs(ge).max(opened);
+            horizontal.subs(ge).max(opened).store_row(&mut hgap_row[qpos + 1]);
             vertical = vertical.subs(ge).max(opened);
-            score_row[qpos + 1] = score;
+            score.store_row(&mut score_row[qpos + 1]);
             diagonal = next_diagonal;
         }
         let mut scores = [delta; 32];
@@ -1487,7 +956,7 @@ fn full_many_impl<
                 best_subject_end[lane] = pos[lane] as i32 + 1;
             }
             pos[lane] += 1;
-            let saturated = best[lane] == V::L::MAX;
+            let saturated = best[lane] == T::MAX;
             if !saturated && pos[lane] < lane_subject[lane].len() {
                 continue;
             }
@@ -1515,45 +984,348 @@ fn full_many_impl<
             best_query_end[lane] = 0;
             best_subject_end[lane] = 0;
             for row in score_row.iter_mut() {
-                row.set_lane(lane, delta);
+                T::row_lanes_mut(row)[lane] = delta;
             }
             for row in hgap_row.iter_mut() {
-                row.set_lane(lane, delta);
+                T::row_lanes_mut(row)[lane] = delta;
             }
         }
     }
 }
 
-macro_rules! dispatch16 {
-    ($v:ty, $semi:expr, $cbs:expr, $std:expr, $track:expr, ($($arg:expr),*)) => {
+/// Registers of a full batch at level `L`: a pair with 128-bit registers,
+/// one with 256-bit registers.
+#[inline(always)]
+fn batch_registers<L: SimdLevel, T: Lane>() -> usize {
+    let registers = T::BATCH / T::reg_lanes::<L>();
+    assert!(registers == 1 || registers == 2);
+    registers
+}
+
+/// Calls `$f::<L, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY, ...>` for the
+/// runtime flags (and `$track` when given).
+macro_rules! with_flags {
+    ($f:ident::<$l:ty, $t:ty, $r:literal>, $semi:expr, $cbs:expr, $std:expr, ($($arg:expr),*)) => {
+        match ($semi, $cbs, $std) {
+            (true, true, true) => $f::<$l, $t, $r, true, true, true>($($arg),*),
+            (true, true, false) => $f::<$l, $t, $r, true, true, false>($($arg),*),
+            (true, false, true) => $f::<$l, $t, $r, true, false, true>($($arg),*),
+            (true, false, false) => $f::<$l, $t, $r, true, false, false>($($arg),*),
+            (false, true, true) => $f::<$l, $t, $r, false, true, true>($($arg),*),
+            (false, true, false) => $f::<$l, $t, $r, false, true, false>($($arg),*),
+            (false, false, true) => $f::<$l, $t, $r, false, false, true>($($arg),*),
+            (false, false, false) => $f::<$l, $t, $r, false, false, false>($($arg),*),
+        }
+    };
+    ($f:ident::<$l:ty, $t:ty, $r:literal>, $semi:expr, $cbs:expr, $std:expr, $track:expr, ($($arg:expr),*)) => {
         match ($semi, $cbs, $std, $track) {
-            (true, true, true, true) => full_many_impl::<$v, true, true, true, true>($($arg),*),
-            (true, true, false, true) => full_many_impl::<$v, true, true, false, true>($($arg),*),
-            (true, false, true, true) => full_many_impl::<$v, true, false, true, true>($($arg),*),
-            (true, false, false, true) => full_many_impl::<$v, true, false, false, true>($($arg),*),
-            (false, true, true, true) => full_many_impl::<$v, false, true, true, true>($($arg),*),
-            (false, true, false, true) => full_many_impl::<$v, false, true, false, true>($($arg),*),
-            (false, false, true, true) => full_many_impl::<$v, false, false, true, true>($($arg),*),
-            (false, false, false, true) => full_many_impl::<$v, false, false, false, true>($($arg),*),
-            (true, true, true, false) => full_many_impl::<$v, true, true, true, false>($($arg),*),
-            (true, true, false, false) => full_many_impl::<$v, true, true, false, false>($($arg),*),
-            (true, false, true, false) => full_many_impl::<$v, true, false, true, false>($($arg),*),
-            (true, false, false, false) => full_many_impl::<$v, true, false, false, false>($($arg),*),
-            (false, true, true, false) => full_many_impl::<$v, false, true, true, false>($($arg),*),
-            (false, true, false, false) => full_many_impl::<$v, false, true, false, false>($($arg),*),
-            (false, false, true, false) => full_many_impl::<$v, false, false, true, false>($($arg),*),
-            (false, false, false, false) => full_many_impl::<$v, false, false, false, false>($($arg),*),
+            (true, true, true, true) => $f::<$l, $t, $r, true, true, true, true>($($arg),*),
+            (true, true, false, true) => $f::<$l, $t, $r, true, true, false, true>($($arg),*),
+            (true, false, true, true) => $f::<$l, $t, $r, true, false, true, true>($($arg),*),
+            (true, false, false, true) => $f::<$l, $t, $r, true, false, false, true>($($arg),*),
+            (false, true, true, true) => $f::<$l, $t, $r, false, true, true, true>($($arg),*),
+            (false, true, false, true) => $f::<$l, $t, $r, false, true, false, true>($($arg),*),
+            (false, false, true, true) => $f::<$l, $t, $r, false, false, true, true>($($arg),*),
+            (false, false, false, true) => $f::<$l, $t, $r, false, false, false, true>($($arg),*),
+            (true, true, true, false) => $f::<$l, $t, $r, true, true, true, false>($($arg),*),
+            (true, true, false, false) => $f::<$l, $t, $r, true, true, false, false>($($arg),*),
+            (true, false, true, false) => $f::<$l, $t, $r, true, false, true, false>($($arg),*),
+            (true, false, false, false) => $f::<$l, $t, $r, true, false, false, false>($($arg),*),
+            (false, true, true, false) => $f::<$l, $t, $r, false, true, true, false>($($arg),*),
+            (false, true, false, false) => $f::<$l, $t, $r, false, true, false, false>($($arg),*),
+            (false, false, true, false) => $f::<$l, $t, $r, false, false, true, false>($($arg),*),
+            (false, false, false, false) => $f::<$l, $t, $r, false, false, false, false>($($arg),*),
         }
     };
 }
 
+/// One batch of at most [`Lane::BATCH`] targets through [`banded_impl`]
+/// (`track`: row-tracking endpoints) or [`full_impl`] (`full`).
+struct Batch<'a, 't, T> {
+    query: &'a [Letter],
+    targets: &'a [TraceTarget<'t>],
+    matrix: &'a ScoreMatrix,
+    cbs: &'a [i8],
+    semi_global: bool,
+    /// Banded: track the end row; full matrix: report the query end.
+    track: bool,
+    full: bool,
+    /// Run a batch that fits one register on a register pair (tests).
+    force_pair: bool,
+    scratch: &'a mut EndpointScratch,
+    lane: std::marker::PhantomData<T>,
+}
+
+impl<T: Lane> Batch<'_, '_, T> {
+    #[inline(always)]
+    fn run_registers<L: SimdLevel, const R: usize>(self, level: L) -> EndpointBatch {
+        let standard = self.targets.iter().all(|target| target.matrix.is_none());
+        let has_cbs = !self.cbs.is_empty();
+        let Self {
+            query,
+            targets,
+            matrix,
+            cbs,
+            semi_global,
+            track,
+            scratch,
+            ..
+        } = self;
+        if self.full {
+            match R {
+                1 => with_flags!(
+                    full_impl::<L, T, 1>,
+                    semi_global,
+                    has_cbs,
+                    standard,
+                    (level, query, targets, matrix, cbs, track, scratch)
+                ),
+                _ => with_flags!(
+                    full_impl::<L, T, 2>,
+                    semi_global,
+                    has_cbs,
+                    standard,
+                    (level, query, targets, matrix, cbs, track, scratch)
+                ),
+            }
+        } else {
+            match R {
+                1 => with_flags!(
+                    banded_impl::<L, T, 1>,
+                    semi_global,
+                    has_cbs,
+                    standard,
+                    track,
+                    (level, query, targets, matrix, cbs, scratch)
+                ),
+                _ => with_flags!(
+                    banded_impl::<L, T, 2>,
+                    semi_global,
+                    has_cbs,
+                    standard,
+                    track,
+                    (level, query, targets, matrix, cbs, scratch)
+                ),
+            }
+        }
+    }
+}
+
+impl<T: Lane> SimdKernel for Batch<'_, '_, T> {
+    type Output = EndpointBatch;
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) -> EndpointBatch {
+        assert!(self.targets.len() <= T::BATCH);
+        // `batch_registers` is a constant of the level, so a 256-bit level
+        // compiles only the one-register kernels.
+        if batch_registers::<L, T>() == 2
+            && (self.force_pair || self.targets.len() > T::reg_lanes::<L>())
+        {
+            self.run_registers::<L, 2>(level)
+        } else {
+            self.run_registers::<L, 1>(level)
+        }
+    }
+}
+
+/// [`full_many_impl`] over the targets `fetch` hands out, in full batches.
+struct Many<'a, 't, T> {
+    query: &'a [Letter],
+    target: &'a dyn Fn(usize) -> StreamTarget<'t>,
+    standard: bool,
+    matrix: &'a ScoreMatrix,
+    cbs: &'a [i8],
+    semi_global: bool,
+    track_query: bool,
+    scratch: &'a mut EndpointScratch,
+    fetch: &'a mut dyn FnMut() -> usize,
+    emit: &'a mut dyn FnMut(usize, (Endpoint, bool)),
+    lane: std::marker::PhantomData<T>,
+}
+
+impl<T: Lane> SimdKernel for Many<'_, '_, T> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) {
+        let Self {
+            query,
+            target,
+            standard,
+            matrix,
+            cbs,
+            semi_global,
+            track_query,
+            scratch,
+            fetch,
+            emit,
+            ..
+        } = self;
+        let has_cbs = !cbs.is_empty();
+        if batch_registers::<L, T>() == 2 {
+            with_flags!(
+                full_many_impl::<L, T, 2>,
+                semi_global,
+                has_cbs,
+                standard,
+                track_query,
+                (level, query, target, matrix, cbs, scratch, fetch, emit)
+            )
+        } else {
+            with_flags!(
+                full_many_impl::<L, T, 1>,
+                semi_global,
+                has_cbs,
+                standard,
+                track_query,
+                (level, query, target, matrix, cbs, scratch, fetch, emit)
+            )
+        }
+    }
+}
+
+/// Where a kernel runs: the dispatched level, or (tests) a chosen one.
+pub(super) trait Runner: Copy {
+    fn run<K: SimdKernel>(self, kernel: K) -> K::Output;
+}
+
+/// The level [`level::dispatch`] picks.
+#[derive(Clone, Copy)]
+pub(super) struct Dispatched;
+
+impl Runner for Dispatched {
+    #[inline]
+    fn run<K: SimdKernel>(self, kernel: K) -> K::Output {
+        level::dispatch(kernel)
+    }
+}
+
+/// A batch of at most [`Lane::BATCH`] targets (`wide`: the word tier).
+/// Banded (`full` false): `track` follows the end row, else score only (any
+/// band width). Full matrix: `track` reports the query end.
+pub(super) fn batch_at(
+    runner: impl Runner,
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    wide: bool,
+    track: bool,
+    full: bool,
+    force_pair: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    macro_rules! go {
+        ($t:ty) => {
+            runner.run(Batch::<$t> {
+                query,
+                targets,
+                matrix,
+                cbs,
+                semi_global,
+                track,
+                full,
+                force_pair,
+                scratch,
+                lane: std::marker::PhantomData,
+            })
+        };
+    }
+    if wide {
+        go!(i16)
+    } else {
+        go!(i8)
+    }
+}
+
+/// Banded batch at the dispatched level (see [`batch_at`]).
+pub(super) fn banded(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    wide: bool,
+    track: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    batch_at(Dispatched, query, targets, matrix, cbs, semi_global, wide, track, false, false, scratch)
+}
+
+/// Full-matrix batch at the dispatched level (see [`batch_at`]).
+pub(super) fn full(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    track_query: bool,
+    wide: bool,
+    scratch: &mut EndpointScratch,
+) -> EndpointBatch {
+    batch_at(Dispatched, query, targets, matrix, cbs, semi_global, wide, track_query, true, false, scratch)
+}
+
+/// The refilling kernel over the targets `fetch` hands out.
+fn many_at<'t>(
+    runner: impl Runner,
+    query: &[Letter],
+    target: &dyn Fn(usize) -> StreamTarget<'t>,
+    standard: bool,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    track_query: bool,
+    wide: bool,
+    scratch: &mut EndpointScratch,
+    fetch: &mut dyn FnMut() -> usize,
+    emit: &mut dyn FnMut(usize, (Endpoint, bool)),
+) {
+    macro_rules! go {
+        ($t:ty) => {
+            runner.run(Many::<$t> {
+                query,
+                target,
+                standard,
+                matrix,
+                cbs,
+                semi_global,
+                track_query,
+                scratch,
+                fetch,
+                emit,
+                lane: std::marker::PhantomData,
+            })
+        };
+    }
+    if wide {
+        go!(i16)
+    } else {
+        go!(i8)
+    }
+}
+
 /// Refilling full-matrix kernel over any number of targets (see
 /// [`full_many_impl`]); `wide` selects the 16-bit tier.
-/// # Safety
-/// [`available`] must have returned `true`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn full_many(
+pub(super) fn full_many(
+    query: &[Letter],
+    targets: &[TraceTarget<'_>],
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    track_query: bool,
+    wide: bool,
+    scratch: &mut EndpointScratch,
+    out: &mut Vec<(Endpoint, bool)>,
+) {
+    full_many_at(Dispatched, query, targets, matrix, cbs, semi_global, track_query, wide, scratch, out)
+}
+
+/// [`full_many`] at `runner`'s level.
+pub(super) fn full_many_at(
+    runner: impl Runner,
     query: &[Letter],
     targets: &[TraceTarget<'_>],
     matrix: &ScoreMatrix,
@@ -1579,7 +1351,8 @@ pub(super) unsafe fn full_many(
     let standard = targets.iter().all(|target| target.matrix.is_none());
     let target = |index: usize| (targets[index].subject, targets[index].matrix);
     let out = out.as_mut_slice();
-    full_many_with(
+    many_at(
+        runner,
         query,
         &target,
         standard,
@@ -1601,11 +1374,26 @@ pub(super) unsafe fn full_many(
 /// claimed target's subject and matrix (`standard`: no target has one), and
 /// each claimed target's result is passed to `emit` exactly once, so the
 /// stream itself keeps O(lanes) state (round 18, R18-RV-1).
-/// # Safety
-/// [`available`] must have returned `true`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn full_many_stream<'t>(
+pub(super) fn full_many_stream<'t>(
+    query: &[Letter],
+    len: usize,
+    target: &dyn Fn(usize) -> StreamTarget<'t>,
+    standard: bool,
+    matrix: &ScoreMatrix,
+    cbs: &[i8],
+    semi_global: bool,
+    wide: bool,
+    next: &std::sync::atomic::AtomicUsize,
+    scratch: &mut EndpointScratch,
+    emit: &mut dyn FnMut(usize, (Endpoint, bool)),
+) {
+    full_many_stream_at(
+        Dispatched, query, len, target, standard, matrix, cbs, semi_global, wide, next, scratch, emit,
+    )
+}
+
+fn full_many_stream_at<'t>(
+    runner: impl Runner,
     query: &[Letter],
     len: usize,
     target: &dyn Fn(usize) -> StreamTarget<'t>,
@@ -1626,352 +1414,241 @@ pub(super) unsafe fn full_many_stream<'t>(
             IDLE
         }
     };
-    full_many_with(
-        query, target, standard, matrix, cbs, semi_global, false, wide, scratch, &mut fetch, emit,
+    many_at(
+        runner, query, target, standard, matrix, cbs, semi_global, false, wide, scratch, &mut fetch,
+        emit,
     )
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-unsafe fn full_many_with<'t>(
-    query: &[Letter],
-    target: &dyn Fn(usize) -> StreamTarget<'t>,
-    standard: bool,
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    track_query: bool,
-    wide: bool,
-    scratch: &mut EndpointScratch,
-    fetch: &mut dyn FnMut() -> usize,
-    emit: &mut dyn FnMut(usize, (Endpoint, bool)),
-) {
-    let has_cbs = !cbs.is_empty();
-    if wide {
-        dispatch16!(
-            V16,
-            semi_global,
-            has_cbs,
-            standard,
-            track_query,
-            (query, target, matrix, cbs, scratch, fetch, emit)
-        )
-    } else {
-        dispatch16!(
-            V8,
-            semi_global,
-            has_cbs,
-            standard,
-            track_query,
-            (query, target, matrix, cbs, scratch, fetch, emit)
-        )
+/// A level the tests run the kernels at.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TestLevel {
+    Portable16,
+    /// The AVX2 lane layout (one register per batch).
+    Portable32,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Sse41,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx2,
+}
+
+#[cfg(test)]
+impl Runner for TestLevel {
+    fn run<K: SimdKernel>(self, kernel: K) -> K::Output {
+        match self {
+            TestLevel::Portable16 => level::Portable::<16>.vectorize(kernel),
+            TestLevel::Portable32 => level::Portable::<32>.vectorize(kernel),
+            #[cfg(target_arch = "aarch64")]
+            TestLevel::Neon => level::Neon::detect().unwrap().vectorize(kernel),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            TestLevel::Sse41 => level::Sse41::detect().unwrap().vectorize(kernel),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            TestLevel::Avx2 => level::Avx2::detect().unwrap().vectorize(kernel),
+        }
     }
 }
 
-macro_rules! dispatch8 {
-    ($f:ident, $v:ty, $semi:expr, $cbs:expr, $std:expr, ($($arg:expr),*)) => {
-        match ($semi, $cbs, $std) {
-            (true, true, true) => $f::<$v, true, true, true>($($arg),*),
-            (true, true, false) => $f::<$v, true, true, false>($($arg),*),
-            (true, false, true) => $f::<$v, true, false, true>($($arg),*),
-            (true, false, false) => $f::<$v, true, false, false>($($arg),*),
-            (false, true, true) => $f::<$v, false, true, true>($($arg),*),
-            (false, true, false) => $f::<$v, false, true, false>($($arg),*),
-            (false, false, true) => $f::<$v, false, false, true>($($arg),*),
-            (false, false, false) => $f::<$v, false, false, false>($($arg),*),
-        }
-    };
-}
-
-/// [`dispatch8`] for [`banded_impl`] with its row-tracking switch.
-macro_rules! dispatch_banded {
-    ($v:ty, $semi:expr, $cbs:expr, $std:expr, $track:literal, ($($arg:expr),*)) => {
-        match ($semi, $cbs, $std) {
-            (true, true, true) => banded_impl::<$v, true, true, true, $track>($($arg),*),
-            (true, true, false) => banded_impl::<$v, true, true, false, $track>($($arg),*),
-            (true, false, true) => banded_impl::<$v, true, false, true, $track>($($arg),*),
-            (true, false, false) => banded_impl::<$v, true, false, false, $track>($($arg),*),
-            (false, true, true) => banded_impl::<$v, false, true, true, $track>($($arg),*),
-            (false, true, false) => banded_impl::<$v, false, true, false, $track>($($arg),*),
-            (false, false, true) => banded_impl::<$v, false, false, true, $track>($($arg),*),
-            (false, false, false) => banded_impl::<$v, false, false, false, $track>($($arg),*),
-        }
-    };
-}
-
-/// Whether the 128-bit kernels can run (NEON on AArch64; SSE4.1, which
-/// includes SSSE3 `pshufb`, on x86).
-pub(super) fn available() -> bool {
+/// `Portable<16>`, `Portable<32>` and every detected vector level.
+#[cfg(test)]
+pub(super) fn test_levels() -> Vec<TestLevel> {
+    #[allow(unused_mut)]
+    let mut levels = vec![TestLevel::Portable16, TestLevel::Portable32];
     #[cfg(target_arch = "aarch64")]
-    {
-        crate::util::simd::neon()
+    if level::Neon::detect().is_some() {
+        levels.push(TestLevel::Neon);
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        crate::util::simd::sse41()
-            && crate::util::simd::ssse3()
+        if level::Sse41::detect().is_some() {
+            levels.push(TestLevel::Sse41);
+        }
+        if level::Avx2::detect().is_some() {
+            levels.push(TestLevel::Avx2);
+        }
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        false
-    }
+    levels
 }
 
-/// Banded byte tier on portable lanes ([`P8`]), for hosts where
-/// [`available`] is false.
-pub(super) fn banded_portable_i8(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    scratch: &mut EndpointScratch,
-) -> EndpointBatch {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
-    dispatch_banded!(
-        P8,
-        semi_global,
-        !cbs.is_empty(),
-        standard,
-        true,
-        (query, targets, matrix, cbs, scratch)
-    )
-}
-
-/// Banded word tier on portable lanes ([`P16`]).
-pub(super) fn banded_portable_i16(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    scratch: &mut EndpointScratch,
-) -> EndpointBatch {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
-    dispatch_banded!(
-        P16,
-        semi_global,
-        !cbs.is_empty(),
-        standard,
-        true,
-        (query, targets, matrix, cbs, scratch)
-    )
-}
-
-/// # Safety
-/// [`available`] must have returned `true`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn banded_i8(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    scratch: &mut EndpointScratch,
-) -> EndpointBatch {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
-    if targets.len() <= H8::LANES {
-        return dispatch_banded!(
-            H8,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            true,
-            (query, targets, matrix, cbs, scratch)
-        );
-    }
-    dispatch_banded!(
-        V8,
-        semi_global,
-        !cbs.is_empty(),
-        standard,
-        true,
-        (query, targets, matrix, cbs, scratch)
-    )
-}
-
-/// # Safety
-/// [`available`] must have returned `true`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn banded_i16(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    scratch: &mut EndpointScratch,
-) -> EndpointBatch {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
-    if targets.len() <= H16::LANES {
-        return dispatch_banded!(
-            H16,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            true,
-            (query, targets, matrix, cbs, scratch)
-        );
-    }
-    dispatch_banded!(
-        V16,
-        semi_global,
-        !cbs.is_empty(),
-        standard,
-        true,
-        (query, targets, matrix, cbs, scratch)
-    )
-}
-
-/// Score-only [`banded_i8`] / [`banded_i16`] (`wide`): the same recurrence,
-/// scores and overflow lanes, without the row counter (upstream
-/// `DummyRowCounter`), so the endpoint `query_end` is not meaningful and the
-/// band is not limited by a row counter.
-/// # Safety
-/// [`available`] must have returned `true`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn banded_score(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    wide: bool,
-    scratch: &mut EndpointScratch,
-) -> EndpointBatch {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
-    // Batches that fit one register run on it (`H8`/`H16`): the same lanes
-    // and per-lane results at half the work.
-    if wide && targets.len() <= H16::LANES {
-        return dispatch_banded!(
-            H16,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            false,
-            (query, targets, matrix, cbs, scratch)
-        );
-    }
-    if !wide && targets.len() <= H8::LANES {
-        return dispatch_banded!(
-            H8,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            false,
-            (query, targets, matrix, cbs, scratch)
-        );
-    }
-    if wide {
-        dispatch_banded!(
-            V16,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            false,
-            (query, targets, matrix, cbs, scratch)
-        )
-    } else {
-        dispatch_banded!(
-            V8,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            false,
-            (query, targets, matrix, cbs, scratch)
-        )
-    }
-}
-
-/// # Safety
-/// [`available`] must have returned `true`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn full_i8(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    track_query: bool,
-    scratch: &mut EndpointScratch,
-) -> EndpointBatch {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
-    if targets.len() <= H8::LANES {
-        return dispatch8!(
-            full_impl,
-            H8,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            (query, targets, matrix, cbs, track_query, scratch)
-        );
-    }
-    dispatch8!(
-        full_impl,
-        V8,
-        semi_global,
-        !cbs.is_empty(),
-        standard,
-        (query, targets, matrix, cbs, track_query, scratch)
-    )
-}
-
-/// # Safety
-/// [`available`] must have returned `true`.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), target_feature(enable = "sse4.1"))]
-pub(super) unsafe fn full_i16(
-    query: &[Letter],
-    targets: &[TraceTarget<'_>],
-    matrix: &ScoreMatrix,
-    cbs: &[i8],
-    semi_global: bool,
-    track_query: bool,
-    scratch: &mut EndpointScratch,
-) -> EndpointBatch {
-    let standard = targets.iter().all(|target| target.matrix.is_none());
-    if targets.len() <= H16::LANES {
-        return dispatch8!(
-            full_impl,
-            H16,
-            semi_global,
-            !cbs.is_empty(),
-            standard,
-            (query, targets, matrix, cbs, track_query, scratch)
-        );
-    }
-    dispatch8!(
-        full_impl,
-        V16,
-        semi_global,
-        !cbs.is_empty(),
-        standard,
-        (query, targets, matrix, cbs, track_query, scratch)
-    )
-}
-
-#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-mod stream_tests {
+#[cfg(test)]
+mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    fn rng(seed: u64) -> impl FnMut() -> u32 {
+        let mut state = seed;
+        move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        }
+    }
+
+    /// A custom matrix with scores at the ends of the accepted range (+127 on
+    /// the diagonal, -127 elsewhere), so the word tier's biased unsigned
+    /// table uses the largest bias.
+    fn extreme_matrix(gap_open: i32, gap_extend: i32) -> ScoreMatrix {
+        let letters = b"ARNDCQEGHILKMFPSTWYVBZX*";
+        let mut text = String::from("  ");
+        for &c in letters {
+            text.push_str(&format!(" {}", c as char));
+        }
+        text.push('\n');
+        for (i, &a) in letters.iter().enumerate() {
+            text.push(a as char);
+            for j in 0..letters.len() {
+                let score = if i == j { 127 } else { -127 };
+                text.push_str(&format!(" {score}"));
+            }
+            text.push('\n');
+        }
+        ScoreMatrix::from_custom_str(&text, gap_open, gap_extend, 1, 10_000).unwrap()
+    }
+
+    fn key(batch: &EndpointBatch, track: bool) -> (Vec<(i32, i32, i32)>, u32) {
+        (
+            batch.endpoints[..batch.len]
+                .iter()
+                .map(|e| (e.score, if track { e.query_end } else { 0 }, e.subject_end))
+                .collect(),
+            batch.overflow_mask,
+        )
+    }
+
+    /// Every kernel (banded with and without row tracking, full-matrix
+    /// batches, the refilling kernel) gives the same endpoints and overflow
+    /// lanes at every level as at `Portable<16>`: register pairs and single
+    /// registers, local and semi-global, query bias, adjusted matrices,
+    /// saturating targets and matrices at the ends of the byte range.
+    #[test]
+    fn every_level_matches_portable() {
+        let matrices = [
+            ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap(),
+            ScoreMatrix::new("BLOSUM62", 11, 1, 0, 10, 10_000).unwrap(),
+            ScoreMatrix::new("PAM30", 9, 1, 0, 1, 10_000).unwrap(),
+            extreme_matrix(200, 20),
+        ];
+        let adjusted = TargetMatrix::new(
+            (0..32 * 32).map(|k| ((k * 7 + 3) % 23) as i8 - 11).collect(),
+            -11,
+            11,
+        );
+        // Byte-range extremes in adjusted lanes (no penalty limit there).
+        let extreme = TargetMatrix::new(
+            (0..32 * 32).map(|k| if k / 32 == k % 32 { 127 } else { -127 }).collect(),
+            -127,
+            127,
+        );
+        let mut next = rng(0x5ead_1e7e);
+        let levels = test_levels();
+        let mut a = EndpointScratch::default();
+        let mut b = EndpointScratch::default();
+        let (mut saturated, mut compared) = (0usize, 0usize);
+        for case in 0..160 {
+            let matrix = &matrices[case % matrices.len()];
+            let qlen = 1 + next() as usize % 260;
+            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 25) as Letter).collect();
+            let cbs: Vec<i8> = match case % 3 {
+                0 => Vec::new(),
+                1 => (0..qlen).map(|_| (next() % 9) as i8 - 4).collect(),
+                _ => (0..qlen).map(|_| (next() % 61) as i8 - 30).collect(),
+            };
+            let count = 1 + next() as usize % 32;
+            let subjects: Vec<Vec<Letter>> = (0..count)
+                .map(|i| match i % 6 {
+                    0 => query.repeat(1 + next() as usize % 3),
+                    1 => (0..1 + next() as usize % 4).map(|_| (next() % 25) as Letter).collect(),
+                    _ => (0..1 + next() as usize % 400).map(|_| (next() % 25) as Letter).collect(),
+                })
+                .collect();
+            let banded: Vec<TraceTarget<'_>> = subjects
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let d_begin = -(next() as i32 % (s.len() as i32 + 8)) + 4;
+                    let width = 1 + next() as i32 % 100;
+                    TraceTarget {
+                        subject: s,
+                        d_begin,
+                        d_end: d_begin + width,
+                        matrix: match (case % 4, i % 3) {
+                            (1, 0) => Some(&adjusted),
+                            (1, 1) | (2, 0) => Some(&extreme),
+                            _ => None,
+                        },
+                        matrix_scale: 1,
+                    }
+                })
+                .collect();
+            let full: Vec<TraceTarget<'_>> = subjects
+                .iter()
+                .enumerate()
+                .map(|(i, s)| TraceTarget {
+                    subject: s,
+                    d_begin: -(s.len() as i32 - 1),
+                    d_end: qlen as i32,
+                    matrix: (case % 4 == 3 && i % 3 == 0).then_some(&adjusted),
+                    matrix_scale: 1,
+                })
+                .collect();
+            for semi in [false, true] {
+                for wide in [false, true] {
+                    let lanes = if wide { 16 } else { 32 };
+                    let band = &banded[..count.min(lanes)];
+                    let all = &full[..count.min(lanes)];
+                    for (is_full, targets) in [(false, band), (true, all)] {
+                        for track in [false, true] {
+                            let want = batch_at(
+                                TestLevel::Portable16, &query, targets, matrix, &cbs, semi, wide,
+                                track, is_full, false, &mut a,
+                            );
+                            saturated += want.overflow_mask.count_ones() as usize;
+                            for &level in &levels {
+                                for force_pair in [false, true] {
+                                    let got = batch_at(
+                                        level, &query, targets, matrix, &cbs, semi, wide, track,
+                                        is_full, force_pair, &mut b,
+                                    );
+                                    compared += 1;
+                                    assert_eq!(
+                                        key(&got, track || is_full),
+                                        key(&want, track || is_full),
+                                        "{level:?} pair {force_pair} case {case} semi {semi} \
+                                         wide {wide} full {is_full} track {track}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for track in [false, true] {
+                        let mut want = Vec::new();
+                        let mut got = Vec::new();
+                        full_many_at(
+                            TestLevel::Portable16, &query, &full, matrix, &cbs, semi, track, wide,
+                            &mut a, &mut want,
+                        );
+                        for &level in &levels {
+                            full_many_at(
+                                level, &query, &full, matrix, &cbs, semi, track, wide, &mut b,
+                                &mut got,
+                            );
+                            assert_eq!(got, want, "{level:?} many case {case} semi {semi} wide {wide}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saturated > 100 && compared > 1000, "{saturated} {compared}");
+    }
+
     /// Round 17 (BP-3): streams sharing one target counter give every target
     /// exactly the result (endpoint and saturation) of the single refilling
-    /// call, whatever lanes and streams the targets land in.
+    /// call, whatever lanes and streams the targets land in, at every level.
     #[test]
     fn shared_counter_streams_match_single_refilling_call() {
-        if !available() {
-            return;
-        }
         let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
-        let mut state = 0x0517_ea11_u64;
-        let mut next = move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (state >> 33) as u32
-        };
+        let mut next = rng(0x0517_ea11);
         for case in 0..40 {
             let qlen = 1 + next() as usize % 400;
             let query: Vec<Letter> = (0..qlen).map(|_| (next() % 25) as Letter).collect();
@@ -2000,17 +1677,16 @@ mod stream_tests {
                     matrix_scale: 1,
                 })
                 .collect();
+            let levels = test_levels();
+            let level = levels[case % levels.len()];
             for semi_global in [false, true] {
                 for wide in [false, true] {
                     let mut scratch = EndpointScratch::default();
                     let mut single = Vec::new();
-                    // SAFETY: `available()` was checked above.
-                    unsafe {
-                        full_many(
-                            &query, &targets, &matrix, &cbs, semi_global, false, wide,
-                            &mut scratch, &mut single,
-                        )
-                    };
+                    full_many(
+                        &query, &targets, &matrix, &cbs, semi_global, false, wide, &mut scratch,
+                        &mut single,
+                    );
                     let counter = AtomicUsize::new(0);
                     let streams = 1 + case % 4;
                     let target = |index: usize| (targets[index].subject, targets[index].matrix);
@@ -2020,22 +1696,20 @@ mod stream_tests {
                                 s.spawn(|| {
                                     let mut scratch = EndpointScratch::default();
                                     let mut done = Vec::new();
-                                    // SAFETY: `available()` was checked above.
-                                    unsafe {
-                                        full_many_stream(
-                                            &query,
-                                            targets.len(),
-                                            &target,
-                                            true,
-                                            &matrix,
-                                            &cbs,
-                                            semi_global,
-                                            wide,
-                                            &counter,
-                                            &mut scratch,
-                                            &mut |index, result| done.push((index, result)),
-                                        )
-                                    };
+                                    full_many_stream_at(
+                                        level,
+                                        &query,
+                                        targets.len(),
+                                        &target,
+                                        true,
+                                        &matrix,
+                                        &cbs,
+                                        semi_global,
+                                        wide,
+                                        &counter,
+                                        &mut scratch,
+                                        &mut |index, result| done.push((index, result)),
+                                    );
                                     done
                                 })
                             })
@@ -2051,7 +1725,7 @@ mod stream_tests {
                             assert_eq!(
                                 (a.0.score, a.0.subject_end, a.1),
                                 (b.0.score, b.0.subject_end, b.1),
-                                "case {case} semi {semi_global} wide {wide} target {index}"
+                                "{level:?} case {case} semi {semi_global} wide {wide} target {index}"
                             );
                         }
                     }
@@ -2060,137 +1734,67 @@ mod stream_tests {
             }
         }
     }
+
+    /// A full batch's register count does not depend on the level: two
+    /// registers at 128 bits, one at 256 bits.
+    #[test]
+    fn batches_have_the_avx2_lane_counts_at_every_level() {
+        assert_eq!(batch_registers::<level::Portable<16>, i8>(), 2);
+        assert_eq!(batch_registers::<level::Portable<16>, i16>(), 2);
+        assert_eq!(batch_registers::<level::Portable<32>, i8>(), 1);
+        assert_eq!(batch_registers::<level::Portable<32>, i16>(), 1);
+        assert_eq!(Vector::<level::Portable<16>, i8, 2>::lanes(), 32);
+        assert_eq!(Vector::<level::Portable<16>, i16, 2>::lanes(), 16);
+        assert_eq!(Vector::<level::Portable<32>, i8, 1>::lanes(), 32);
+        assert_eq!(Vector::<level::Portable<32>, i16, 1>::lanes(), 16);
+    }
 }
 
-#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-mod half_tests {
+#[cfg(test)]
+mod bench {
     use super::*;
 
-    fn key(batch: &EndpointBatch) -> (Vec<(i32, i32, i32)>, u32) {
-        (
-            batch.endpoints[..batch.len]
-                .iter()
-                .map(|e| (e.score, e.query_end, e.subject_end))
-                .collect(),
-            batch.overflow_mask,
-        )
-    }
-
-    /// Round 27: a batch that fits one register (`H8`: 16 byte lanes,
-    /// `H16`: 8 word lanes) gives every lane exactly the endpoint and
-    /// saturation of the two-register kernel (`V8`/`V16`), for the banded
-    /// (row-tracking and score-only) and full-matrix kernels, local and
-    /// semi-global, with and without a query bias, adjusted matrices and
-    /// saturating targets.
+    /// `cargo test --release bench_banded -- --ignored --nocapture`: banded
+    /// batches (score only and row-tracking) of homologous targets.
     #[test]
-    fn single_register_kernels_match_register_pairs() {
-        if !available() {
-            return;
-        }
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 0).unwrap();
-        let mut state = 0x27_ba1f_u64;
-        let mut next = move || {
+    #[ignore]
+    fn bench_banded() {
+        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
+        let mut state = 0x0bad_5eed_u64;
+        let mut next = || {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 33) as u32
         };
-        let adjusted = TargetMatrix::new(
-            (0..32 * 32).map(|k| ((k * 7 + 3) % 23) as i8 - 11).collect(),
-            -11,
-            11,
-        );
-        for case in 0..120 {
-            let qlen = 1 + next() as usize % 300;
-            let query: Vec<Letter> = (0..qlen).map(|_| (next() % 25) as Letter).collect();
-            let cbs: Vec<i8> = if case % 3 == 0 {
-                Vec::new()
-            } else {
-                (0..qlen).map(|_| (next() % 9) as i8 - 4).collect()
-            };
-            let count = 1 + next() as usize % 16;
-            let subjects: Vec<Vec<Letter>> = (0..count)
-                .map(|i| match i % 5 {
-                    // Query copies saturate the byte (and long ones the
-                    // word) tier.
-                    0 => query.repeat(1 + next() as usize % 3),
-                    _ => (0..1 + next() as usize % 400).map(|_| (next() % 25) as Letter).collect(),
-                })
-                .collect();
-            let targets: Vec<TraceTarget<'_>> = subjects
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let d_begin = -(next() as i32 % (s.len() as i32 + 8)) + 4;
-                    let width = 1 + next() as i32 % 64;
-                    TraceTarget {
-                        subject: s,
-                        d_begin,
-                        d_end: d_begin + width,
-                        matrix: (case % 4 == 1 && i % 2 == 0).then_some(&adjusted),
-                        matrix_scale: 1,
-                    }
-                })
-                .collect();
-            let full: Vec<TraceTarget<'_>> = subjects
-                .iter()
-                .map(|s| TraceTarget {
-                    subject: s,
-                    d_begin: -(s.len() as i32 - 1),
-                    d_end: qlen as i32,
-                    matrix: None,
-                    matrix_scale: 1,
-                })
-                .collect();
-            let standard = targets.iter().all(|t| t.matrix.is_none());
-            let has_cbs = !cbs.is_empty();
-            for semi in [false, true] {
-                let mut a = EndpointScratch::default();
-                let mut b = EndpointScratch::default();
-                let byte = &targets[..count.min(H8::LANES)];
-                let word = &targets[..count.min(H16::LANES)];
-                macro_rules! same_banded {
-                    ($half:ty, $pair:ty, $t:expr, $track:literal) => {{
-                        let x = dispatch_banded!($half, semi, has_cbs, standard, $track,
-                            (&query, $t, &matrix, &cbs, &mut a));
-                        let y = dispatch_banded!($pair, semi, has_cbs, standard, $track,
-                            (&query, $t, &matrix, &cbs, &mut b));
-                        let (x, y) = (key(&x), key(&y));
-                        if $track {
-                            assert_eq!(x, y, "case {case} semi {semi}");
-                        } else {
-                            // Score-only: end rows are not tracked.
-                            let s = |k: &(Vec<(i32, i32, i32)>, u32)| {
-                                (k.0.iter().map(|e| (e.0, e.2)).collect::<Vec<_>>(), k.1)
-                            };
-                            assert_eq!(s(&x), s(&y), "case {case} semi {semi}");
-                        }
-                    }};
-                }
-                same_banded!(H8, V8, byte, true);
-                same_banded!(H8, V8, byte, false);
-                same_banded!(H16, V16, word, true);
-                same_banded!(H16, V16, word, false);
-                let full_byte = &full[..count.min(H8::LANES)];
-                let full_word = &full[..count.min(H16::LANES)];
-                for track in [false, true] {
-                    let x = dispatch8!(full_impl, H8, semi, has_cbs, true,
-                        (&query, full_byte, &matrix, &cbs, track, &mut a));
-                    let y = dispatch8!(full_impl, V8, semi, has_cbs, true,
-                        (&query, full_byte, &matrix, &cbs, track, &mut b));
-                    assert_eq!(key(&x), key(&y), "full byte case {case} semi {semi}");
-                    let x = dispatch8!(full_impl, H16, semi, has_cbs, true,
-                        (&query, full_word, &matrix, &cbs, track, &mut a));
-                    let y = dispatch8!(full_impl, V16, semi, has_cbs, true,
-                        (&query, full_word, &matrix, &cbs, track, &mut b));
-                    assert_eq!(key(&x), key(&y), "full word case {case} semi {semi}");
-                }
+        let query: Vec<Letter> = (0..400).map(|_| (next() % 20) as Letter).collect();
+        let cbs: Vec<i8> = (0..400).map(|_| (next() % 5) as i8 - 2).collect();
+        let subjects: Vec<Vec<Letter>> = (0..64)
+            .map(|_| {
+                let start = next() as usize % 200;
+                query[start..start + 150 + next() as usize % 50]
+                    .iter()
+                    .map(|&l| if next() % 4 == 0 { (next() % 20) as Letter } else { l })
+                    .collect()
+            })
+            .collect();
+        let targets: Vec<TraceTarget<'_>> = subjects
+            .iter()
+            .map(|s| {
+                let d_begin = -(next() as i32 % 40) + 100;
+                TraceTarget { subject: s, d_begin, d_end: d_begin + 48, matrix: None, matrix_scale: 1 }
+            })
+            .collect();
+        let mut scratch = EndpointScratch::default();
+        for (wide, track, count) in [(false, false, 32), (false, false, 12), (true, false, 16), (true, false, 6), (false, true, 32), (true, true, 16)] {
+            let t = std::time::Instant::now();
+            let mut sum = 0i64;
+            for i in 0..3000 {
+                let batch = &targets[i % 32..i % 32 + count];
+                let out = banded(&query, batch, &matrix, &cbs, false, wide, track, &mut scratch);
+                sum += out.endpoints[0].score as i64;
             }
+            eprintln!("wide={wide} track={track} lanes={count} {:.3} s ({sum})", t.elapsed().as_secs_f64());
         }
     }
-}
-
-#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-mod bench {
-    use super::*;
 
     #[test]
     #[ignore]
@@ -2221,80 +1825,9 @@ mod bench {
         let mut out = Vec::new();
         for (track, wide) in [(false, false), (true, false), (false, true), (false, false), (true, false), (false, true), (true, true)] {
             let t = std::time::Instant::now();
-            assert!(available());
-            // SAFETY: checked above.
-            unsafe {
-                full_many(&query, &targets, &matrix, &cbs, false, track, wide, &mut scratch, &mut out)
-            };
+            full_many(&query, &targets, &matrix, &cbs, false, track, wide, &mut scratch, &mut out);
             let s = t.elapsed().as_secs_f64();
             eprintln!("track={track} wide={wide} {:.2} Gcells/s", cells as f64 / s / 1e9);
-        }
-    }
-
-    fn read_fasta(path: &str) -> Vec<Vec<Letter>> {
-        let text = std::fs::read_to_string(path).unwrap();
-        let alphabet = crate::basic::value::AMINO_ACID_ALPHABET;
-        let mut out: Vec<Vec<Letter>> = Vec::new();
-        for line in text.lines() {
-            if line.starts_with('>') {
-                out.push(Vec::new());
-            } else if let Some(seq) = out.last_mut() {
-                seq.extend(line.bytes().map(|c| {
-                    alphabet
-                        .iter()
-                        .position(|&a| a == c.to_ascii_uppercase())
-                        .unwrap_or(23) as Letter
-                }));
-            }
-        }
-        out
-    }
-
-    /// `DIAMOND_BENCH_Q=q.faa DIAMOND_BENCH_DB=db.faa cargo test --release
-    /// bench_full_many_files -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_full_many_files() {
-        let (Ok(q), Ok(db)) = (std::env::var("DIAMOND_BENCH_Q"), std::env::var("DIAMOND_BENCH_DB"))
-        else {
-            return;
-        };
-        let matrix = ScoreMatrix::new("BLOSUM62", 11, 1, 0, 1, 10_000).unwrap();
-        let queries = read_fasta(&q);
-        let subjects = read_fasta(&db);
-        let targets: Vec<TraceTarget<'_>> = subjects
-            .iter()
-            .map(|s| TraceTarget {
-                subject: s,
-                d_begin: -(s.len() as i32 - 1),
-                d_end: 1,
-                matrix: None,
-                matrix_scale: 1,
-            })
-            .collect();
-        let db_letters: usize = subjects.iter().map(|s| s.len()).sum();
-        let mut scratch = EndpointScratch::default();
-        let mut out = Vec::new();
-        assert!(available());
-        for wide in [false, true] {
-            let t = std::time::Instant::now();
-            let mut cells = 0usize;
-            let mut saturated = 0usize;
-            for query in &queries {
-                let cbs: Vec<i8> = query.iter().map(|&l| (l % 5) as i8 - 2).collect();
-                // SAFETY: checked above.
-                unsafe {
-                    full_many(query, &targets, &matrix, &cbs, false, false, wide, &mut scratch, &mut out)
-                };
-                saturated += out.iter().filter(|o| o.1).count();
-                cells += query.len() * db_letters;
-            }
-            let s = t.elapsed().as_secs_f64();
-            eprintln!(
-                "wide={wide} {:.2} s {:.2} Gcells/s saturated {saturated}",
-                s,
-                cells as f64 / s / 1e9
-            );
         }
     }
 }

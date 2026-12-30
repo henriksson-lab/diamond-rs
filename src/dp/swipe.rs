@@ -2253,7 +2253,7 @@ fn dispatch_swipe_with_scratch(
             }
 
             let batch = match (score_bin, p.flags.any(Flags::FULL_MATRIX)) {
-                (0, true) => simd_endpoint::endpoint_full_batch_avx2_i8_with_row_counter(
+                (0, true) => simd_endpoint::endpoint_full_batch_i8_with_row_counter(
                     p.query,
                     &score_targets[..lane_count],
                     p.score_matrix,
@@ -2263,7 +2263,7 @@ fn dispatch_swipe_with_scratch(
                     !full_dummy_rows,
                     &mut scratch.endpoint,
                 ),
-                (1, true) => simd_endpoint::endpoint_full_batch_avx2_i16_with_row_counter(
+                (1, true) => simd_endpoint::endpoint_full_batch_i16_with_row_counter(
                     p.query,
                     &score_targets[..lane_count],
                     p.score_matrix,
@@ -2273,7 +2273,7 @@ fn dispatch_swipe_with_scratch(
                     !full_dummy_rows,
                     &mut scratch.endpoint,
                 ),
-                (0, false) => simd_endpoint::endpoint_batch_avx2_i8(
+                (0, false) => simd_endpoint::endpoint_batch_i8(
                     p.query,
                     &score_targets[..lane_count],
                     p.score_matrix,
@@ -2281,7 +2281,7 @@ fn dispatch_swipe_with_scratch(
                     p.flags.any(Flags::SEMI_GLOBAL),
                     &mut scratch.endpoint,
                 ),
-                (1, false) => simd_endpoint::endpoint_batch_avx2_i16(
+                (1, false) => simd_endpoint::endpoint_batch_i16(
                     p.query,
                     &score_targets[..lane_count],
                     p.score_matrix,
@@ -4637,7 +4637,7 @@ mod tests {
                     t.d_begin = lane.d_begin;
                     t.d_end = lane.d_end;
                 }
-                let endpoint = simd_endpoint::endpoint_batch_avx2_i8(
+                let endpoint = simd_endpoint::endpoint_batch_i8(
                     &query,
                     &trace_targets[..lanes],
                     &matrix,
@@ -4975,7 +4975,7 @@ mod tests {
             ));
             out.push((
                 "endpoint16",
-                simd_endpoint::endpoint_batch_avx2_i16(query, targets, matrix, cbs, semi_global, &mut ep)
+                simd_endpoint::endpoint_batch_i16(query, targets, matrix, cbs, semi_global, &mut ep)
                     .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
             ));
             out.push((
@@ -5013,7 +5013,7 @@ mod tests {
             ));
             out.push((
                 "endpoint8",
-                simd_endpoint::endpoint_batch_avx2_i8(query, targets, matrix, cbs, semi_global, &mut ep)
+                simd_endpoint::endpoint_batch_i8(query, targets, matrix, cbs, semi_global, &mut ep)
                     .map(|b| (0..n).map(|l| (b.endpoints[l].score, b.overflow_mask & (1 << l) != 0)).collect()),
             ));
             out.push((
