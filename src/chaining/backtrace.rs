@@ -88,7 +88,9 @@ struct BacktraceNode {
 }
 
 impl Aligner<'_> {
-    /// Recursive C++ `Aligner::backtrace_old`, including optional transcript output.
+    /// C++ `Aligner::backtrace_old`, including optional transcript output. The
+    /// source calls itself once per diagonal of the chain; here the chain is a
+    /// vector, so that long alignments do not run out of stack.
     #[allow(clippy::too_many_arguments)]
     pub fn backtrace_old_with_hsp(
         &self,
@@ -101,136 +103,153 @@ impl Aligner<'_> {
         max_shift: i32,
         next: &mut u32,
     ) -> bool {
-        let diagonal = &self.diags.nodes[node];
-        let edge_idx = self.diags.get_edge(node, subject_end);
-        let mut at_end = edge_idx.is_none();
-        let prefix_score = edge_idx
-            .map(|idx| self.diags.edges[idx].prefix_score)
-            .unwrap_or(diagonal.score);
-        if prefix_score > score_max {
-            return false;
-        }
-
-        score_min = score_min.min(
-            edge_idx
-                .map(|idx| self.diags.edges[idx].prefix_score_begin)
-                .unwrap_or(0),
-        );
-
-        let mut subject_pos = edge_idx
-            .map(|idx| self.diags.edges[idx].j)
-            .unwrap_or(diagonal.j);
-        if let Some(idx) = edge_idx {
-            let edge = &self.diags.edges[idx];
+        // The source's code before the recursive call: follow the edges.
+        let mut chain = Vec::new();
+        let (mut node, mut subject_end) = (node, subject_end);
+        let mut traced = loop {
+            let diagonal = &self.diags.nodes[node];
+            let edge_idx = self.diags.get_edge(node, subject_end);
+            let edge = edge_idx.map(|idx| &self.diags.edges[idx]);
+            let prefix_score = edge.map_or(diagonal.score, |edge| edge.prefix_score);
+            if prefix_score > score_max {
+                break false;
+            }
+            score_min = score_min.min(edge.map_or(0, |edge| edge.prefix_score_begin));
+            chain.push((
+                edge_idx,
+                BacktraceNode {
+                    node,
+                    score_min,
+                    subject_end,
+                },
+            ));
+            let Some(edge) = edge else {
+                break true;
+            };
             let predecessor = &self.diags.nodes[edge.node_out as usize];
             let shift = diagonal.diag() - predecessor.diag();
+            if shift.abs() > max_shift {
+                break true;
+            }
+            node = edge.node_out as usize;
+            subject_end = if shift > 0 { edge.j } else { edge.j + shift };
+        };
 
-            if shift.abs() <= max_shift {
-                let traced = self.backtrace_old_with_hsp(
-                    edge.node_out as usize,
-                    if shift > 0 {
-                        subject_pos
-                    } else {
-                        subject_pos + shift
-                    },
-                    out.as_deref_mut(),
-                    traits,
-                    score_max,
-                    score_min,
-                    max_shift,
-                    next,
-                );
-                if !traced {
+        // The code after it, from the start of the alignment. `traced` is the
+        // result of the recursive call.
+        while let Some((
+            edge_idx,
+            BacktraceNode {
+                node,
+                score_min,
+                subject_end,
+            },
+        )) = chain.pop()
+        {
+            let diagonal = &self.diags.nodes[node];
+            let mut at_end = edge_idx.is_none();
+            let prefix_score = edge_idx
+                .map(|idx| self.diags.edges[idx].prefix_score)
+                .unwrap_or(diagonal.score);
+            let mut subject_pos = edge_idx
+                .map(|idx| self.diags.edges[idx].j)
+                .unwrap_or(diagonal.j);
+            if let Some(idx) = edge_idx {
+                let edge = &self.diags.edges[idx];
+                let predecessor = &self.diags.nodes[edge.node_out as usize];
+                let shift = diagonal.diag() - predecessor.diag();
+                if shift.abs() > max_shift {
+                    *next = edge.node_out;
+                    at_end = true;
+                } else if !traced {
                     if edge.prefix_score_begin > score_min {
-                        return false;
+                        continue;
                     }
                     at_end = true;
                 }
-            } else {
-                *next = edge.node_out;
-                at_end = true;
             }
-        }
 
-        if at_end {
-            if let Some(hsp) = out.as_deref_mut() {
-                hsp.query_range.begin = diagonal.i;
-                hsp.subject_range.begin = diagonal.j;
-                hsp.score = score_max - score_min;
-            }
-            traits.query_range.begin = diagonal.i;
-            traits.subject_range.begin = diagonal.j;
-            traits.score = score_max - score_min;
-            subject_pos = diagonal.j;
-        } else if let (Some(idx), Some(hsp)) = (edge_idx, out.as_deref_mut()) {
-            let edge = &self.diags.edges[idx];
-            let predecessor = &self.diags.nodes[edge.node_out as usize];
-            let shift = diagonal.diag() - predecessor.diag();
-            if shift > 0 {
-                hsp.transcript
-                    .push_with_count(EditOperation::Insertion, shift as u32);
-                hsp.length += shift;
-            } else if shift < 0 {
-                for j in edge.j + shift..edge.j {
-                    hsp.transcript.push_with_letter(
-                        EditOperation::Deletion,
-                        letter_mask(self.subject[j as usize]),
-                    );
-                    hsp.length += 1;
+            if at_end {
+                if let Some(hsp) = out.as_deref_mut() {
+                    hsp.query_range.begin = diagonal.i;
+                    hsp.subject_range.begin = diagonal.j;
+                    hsp.score = score_max - score_min;
                 }
-            }
-        }
-
-        let diag = diagonal.diag();
-        traits.d_max = traits.d_max.max(diag);
-        traits.d_min = traits.d_min.min(diag);
-        if diagonal.score > traits.max_diag.segment.score {
-            traits.max_diag = Anchor::from_diagonal_segment(diagonal.segment.clone());
-            traits.max_diag.prefix_score = prefix_score;
-            traits.max_diag.d_max_left = traits
-                .max_diag
-                .d_max_right
-                .max(traits.max_diag.d_max_left)
-                .max(diag);
-            traits.max_diag.d_min_left = traits
-                .max_diag
-                .d_min_right
-                .min(traits.max_diag.d_min_left)
-                .min(diag);
-            traits.max_diag.d_max_right = diag;
-            traits.max_diag.d_min_right = diag;
-        } else {
-            traits.max_diag.d_max_right = traits.max_diag.d_max_right.max(diag);
-            traits.max_diag.d_min_right = traits.max_diag.d_min_right.min(diag);
-        }
-
-        if let Some(hsp) = out.as_deref_mut() {
-            if self.log {
-                let _ = writeln!(
-                    std::io::stdout().lock(),
-                    "Backtrace node={} i={}-{} j={}-{}",
-                    node,
-                    diag + subject_pos,
-                    diag + subject_end,
-                    subject_pos,
-                    subject_end
-                );
-            }
-            while subject_pos < subject_end {
-                let subject_letter = letter_mask(self.subject[subject_pos as usize]);
-                let query_letter = letter_mask(self.query[(diag + subject_pos) as usize]);
-                if subject_letter == query_letter {
-                    hsp.transcript.push(EditOperation::Match);
-                    hsp.identities += 1;
-                } else {
+                traits.query_range.begin = diagonal.i;
+                traits.subject_range.begin = diagonal.j;
+                traits.score = score_max - score_min;
+                subject_pos = diagonal.j;
+            } else if let (Some(idx), Some(hsp)) = (edge_idx, out.as_deref_mut()) {
+                let edge = &self.diags.edges[idx];
+                let predecessor = &self.diags.nodes[edge.node_out as usize];
+                let shift = diagonal.diag() - predecessor.diag();
+                if shift > 0 {
                     hsp.transcript
-                        .push_with_letter(EditOperation::Substitution, subject_letter);
+                        .push_with_count(EditOperation::Insertion, shift as u32);
+                    hsp.length += shift;
+                } else if shift < 0 {
+                    for j in edge.j + shift..edge.j {
+                        hsp.transcript.push_with_letter(
+                            EditOperation::Deletion,
+                            letter_mask(self.subject[j as usize]),
+                        );
+                        hsp.length += 1;
+                    }
                 }
-                hsp.length += 1;
-                subject_pos += 1;
             }
+
+            let diag = diagonal.diag();
+            traits.d_max = traits.d_max.max(diag);
+            traits.d_min = traits.d_min.min(diag);
+            if diagonal.score > traits.max_diag.segment.score {
+                traits.max_diag = Anchor::from_diagonal_segment(diagonal.segment.clone());
+                traits.max_diag.prefix_score = prefix_score;
+                traits.max_diag.d_max_left = traits
+                    .max_diag
+                    .d_max_right
+                    .max(traits.max_diag.d_max_left)
+                    .max(diag);
+                traits.max_diag.d_min_left = traits
+                    .max_diag
+                    .d_min_right
+                    .min(traits.max_diag.d_min_left)
+                    .min(diag);
+                traits.max_diag.d_max_right = diag;
+                traits.max_diag.d_min_right = diag;
+            } else {
+                traits.max_diag.d_max_right = traits.max_diag.d_max_right.max(diag);
+                traits.max_diag.d_min_right = traits.max_diag.d_min_right.min(diag);
+            }
+
+            if let Some(hsp) = out.as_deref_mut() {
+                if self.log {
+                    let _ = writeln!(
+                        std::io::stdout().lock(),
+                        "Backtrace node={} i={}-{} j={}-{}",
+                        node,
+                        diag + subject_pos,
+                        diag + subject_end,
+                        subject_pos,
+                        subject_end
+                    );
+                }
+                while subject_pos < subject_end {
+                    let subject_letter = letter_mask(self.subject[subject_pos as usize]);
+                    let query_letter = letter_mask(self.query[(diag + subject_pos) as usize]);
+                    if subject_letter == query_letter {
+                        hsp.transcript.push(EditOperation::Match);
+                        hsp.identities += 1;
+                    } else {
+                        hsp.transcript
+                            .push_with_letter(EditOperation::Substitution, subject_letter);
+                    }
+                    hsp.length += 1;
+                    subject_pos += 1;
+                }
+            }
+            traced = true;
         }
-        true
+        traced
     }
 
     /// Approximate-only compatibility wrapper for the former Rust API.
@@ -716,6 +735,38 @@ mod tests {
             iterative_hsp.transcript.data(),
             recursive_hsp.transcript.data()
         );
+    }
+
+    #[test]
+    fn chain_of_a_very_long_alignment_does_not_exhaust_the_stack() {
+        // One call per diagonal needed more than the 2 MiB of a thread here.
+        const DIAGONALS: i32 = 20_000;
+        let matrix = ScoreMatrix::new("BLOSUM62", -1, -1, -1, 1, 0).unwrap();
+        let letters = vec![0; DIAGONALS as usize * 5];
+        let segments: Vec<_> = (0..DIAGONALS)
+            .map(|k| DiagonalSegment::new(5 * k, 5 * k, 4, matrix.score(0, 0) * 4))
+            .collect();
+        let mut aligner = Aligner::new(&letters, &letters, false, 0, &matrix);
+        aligner.diags.load(&segments);
+        aligner.forward_pass(
+            0..aligner.diags.nodes.len(),
+            true,
+            super::super::SPACE_PENALTY,
+        );
+        let mut hsp = Hsp::with_backtraced(true);
+        let mut traits = ApproxHsp::new(0, 0);
+        let mut next = u32::MAX;
+        aligner.backtrace_with_hsp(
+            aligner.diags.top_node(),
+            Some(&mut hsp),
+            &mut traits,
+            10,
+            &mut next,
+            letters.len() as i32,
+        );
+        assert_eq!(hsp.query_range, Interval::new(0, DIAGONALS * 5 - 1));
+        assert_eq!(hsp.length, DIAGONALS * 5 - 1);
+        assert_eq!(hsp.identities, hsp.length);
     }
 
     #[test]
