@@ -613,6 +613,5 @@ dependencies = [
 
 [[package]]
 name = "zstd-pure-rs"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71cafafebc1c81515698e9b97846d619f993db5cbcf50b72e4c6e58a8477b86f"
+version = "0.3.0"
+source = "git+https://github.com/henriksson-lab/zstd-pure-rs?rev=acea1c9e36a919d18f7dc7d9c672f45c5cee5c12#acea1c9e36a919d18f7dc7d9c672f45c5cee5c12"

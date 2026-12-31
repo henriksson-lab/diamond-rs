@@ -9,11 +9,9 @@ use flate2::{Compress, Compression, FlushCompress, Status};
 
 use super::{FilePrimitive, IoError, IoResult};
 #[cfg(feature = "zstd")]
-use zstd_pure_rs::compress::zstd_compress::ZSTD_CCtx_setPledgedSrcSize;
-#[cfg(feature = "zstd")]
 use zstd_pure_rs::prelude::{
-    ERR_getErrorName, ERR_isError, ZSTD_CStream, ZSTD_compressStream, ZSTD_createCStream,
-    ZSTD_endStream, ZSTD_initCStream,
+    ERR_getErrorName, ERR_isError, ZSTD_CCtx_setPledgedSrcSize, ZSTD_CStream, ZSTD_compressStream,
+    ZSTD_createCStream, ZSTD_endStream, ZSTD_initCStream,
 };
 
 /// An in-memory Source-profile compression stream that can be finalized and reused.

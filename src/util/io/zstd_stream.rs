@@ -4,12 +4,10 @@ use std::fs::File as StdFile;
 use std::io::Read;
 
 use zstd_pure_rs::common::error::{ERR_getErrorCode, ErrorCode};
-use zstd_pure_rs::compress::zstd_compress::ZSTD_CCtx_setPledgedSrcSize;
-use zstd_pure_rs::decompress::zstd_decompress::ZSTD_decompressContinue_into_history;
 use zstd_pure_rs::prelude::{
-    ERR_getErrorName, ERR_isError, ZSTD_CStream, ZSTD_DStream, ZSTD_compressStream,
-    ZSTD_createCStream, ZSTD_createDStream, ZSTD_decompress, ZSTD_endStream, ZSTD_initCStream,
-    ZSTD_initDStream, ZSTD_nextSrcSizeToDecompress, ZSTD_CLEVEL_DEFAULT,
+    ERR_getErrorName, ERR_isError, ZSTD_CCtx_setPledgedSrcSize, ZSTD_CStream, ZSTD_DStream,
+    ZSTD_compressStream, ZSTD_createCStream, ZSTD_createDStream, ZSTD_decompress,
+    ZSTD_decompressStream, ZSTD_endStream, ZSTD_initCStream, ZSTD_initDStream, ZSTD_CLEVEL_DEFAULT,
 };
 
 use super::{InputStreamBuffer, IoError, IoResult, OutputStreamBuffer, StreamEntity};
@@ -172,9 +170,6 @@ pub struct ZstdSource<S: StreamEntity> {
     prev: InputStreamBuffer<S>,
     stream: Option<Box<ZSTD_DStream>>,
     eos: bool,
-    compressed_chunk: Vec<u8>,
-    pending_begin: usize,
-    pending_end: usize,
     /// A frame has been started but not completed.
     in_frame: bool,
 }
@@ -185,7 +180,6 @@ impl<S: StreamEntity> std::fmt::Debug for ZstdSource<S> {
             .debug_struct("ZstdSource")
             .field("closed", &self.stream.is_none())
             .field("eos", &self.eos)
-            .field("pending", &(self.pending_end - self.pending_begin))
             .finish_non_exhaustive()
     }
 }
@@ -196,9 +190,6 @@ impl<S: StreamEntity> ZstdSource<S> {
             prev,
             stream: Some(Self::init()?),
             eos: false,
-            compressed_chunk: Vec::new(),
-            pending_begin: 0,
-            pending_end: 0,
             in_frame: false,
         })
     }
@@ -226,71 +217,36 @@ impl<S: StreamEntity> StreamEntity for ZstdSource<S> {
         let mut output_position = 0;
 
         while output_position < ptr.len() {
-            if self.pending_begin < self.pending_end {
-                let count =
-                    (ptr.len() - output_position).min(self.pending_end - self.pending_begin);
-                ptr[output_position..output_position + count].copy_from_slice(
-                    &stream.historyBuffer[self.pending_begin..self.pending_begin + count],
-                );
-                self.pending_begin += count;
-                output_position += count;
-                continue;
-            }
-
-            let expected = ZSTD_nextSrcSizeToDecompress(stream);
-            if expected == 0 {
-                self.in_frame = false;
-                if self.prev.begin == self.prev.end && !self.prev.fetch()? {
-                    self.eos = true;
-                    break;
+            if self.prev.begin == self.prev.end && !self.prev.fetch()? {
+                if self.in_frame {
+                    // The source accepted a truncated stream silently
+                    // (its check is commented out).
+                    return Err(IoError::Other(
+                        "ZSTD_decompressStream: truncated zstd stream (need more input)"
+                            .to_string(),
+                    ));
                 }
-                // Each independent frame starts with fresh repeat offsets and
-                // entropy state. The backend's resetDStream clears the session
-                // and history but retains those prior-frame values. This
-                // Source reader never installs an external dictionary, so
-                // initDStream provides the complete no-dictionary transition.
-                let result = ZSTD_initDStream(stream);
-                if ERR_isError(result) {
-                    return Err(IoError::Other(format!(
-                        "ZSTD_initDStream: {}",
-                        ERR_getErrorName(result)
-                    )));
-                }
-                continue;
+                self.eos = true;
+                break;
             }
-
-            self.compressed_chunk.clear();
-            while self.compressed_chunk.len() < expected {
-                if self.prev.begin == self.prev.end && !self.prev.fetch()? {
-                    if self.in_frame || !self.compressed_chunk.is_empty() {
-                        // The source accepted a truncated stream silently
-                        // (its check is commented out).
-                        return Err(IoError::Other(
-                            "ZSTD_decompressStream: truncated zstd stream (need more input)"
-                                .to_string(),
-                        ));
-                    }
-                    self.eos = true;
-                    return Ok(output_position);
-                }
-                let count =
-                    (expected - self.compressed_chunk.len()).min(self.prev.end - self.prev.begin);
-                self.compressed_chunk
-                    .extend_from_slice(&self.prev.buf[self.prev.begin..self.prev.begin + count]);
-                self.prev.begin += count;
+            let mut consumed = 0;
+            let result = ZSTD_decompressStream(
+                stream,
+                ptr,
+                &mut output_position,
+                &self.prev.buf[self.prev.begin..self.prev.end],
+                &mut consumed,
+            );
+            if ERR_isError(result) {
+                return Err(IoError::Other(format!(
+                    "ZSTD_decompressStream: {}",
+                    source_stream_error_name(result)
+                )));
             }
-
-            self.in_frame = true;
-            let produced_len = ZSTD_decompressContinue_into_history(stream, &self.compressed_chunk)
-                .map_err(|error| {
-                    IoError::Other(format!(
-                        "ZSTD_decompressStream: {}",
-                        source_stream_error_name(error)
-                    ))
-                })?
-                .len();
-            self.pending_end = stream.historyBuffer.len();
-            self.pending_begin = self.pending_end - produced_len;
+            self.prev.begin += consumed;
+            // 0 is the end of a frame. The last byte of a frame is not consumed
+            // before all of its output is written.
+            self.in_frame = result != 0;
         }
         Ok(output_position)
     }
@@ -306,9 +262,6 @@ impl<S: StreamEntity> StreamEntity for ZstdSource<S> {
         self.prev.rewind()?;
         self.stream = Some(Self::init()?);
         self.eos = false;
-        self.compressed_chunk.clear();
-        self.pending_begin = 0;
-        self.pending_end = 0;
         self.in_frame = false;
         Ok(())
     }
@@ -516,8 +469,7 @@ mod tests {
     #[test]
     fn malformed_members_preserve_source_stream_errors() {
         // Actual ZSTD_decompressStream errors from libzstd1.4.8, the API
-        // called by Source ZstdSource::read. The native decoder uses its
-        // bufferless dependency internally but exposes that Source protocol.
+        // called by Source ZstdSource::read.
         let cases: &[(&[u8], &str)] = &[
             (&[0; 16], "Unknown frame descriptor"),
             (
@@ -586,7 +538,7 @@ mod tests {
         // Highly compressible input makes the decoder retain substantial
         // output internally; uneven small reads exercise calls that can emit
         // bytes without consuming additional compressed input.
-        let plain = vec![b'q'; (2 << 20) + 123];
+        let plain = vec![b'q'; (16 << 20) + 123];
         let input = InputStreamBuffer::new(VecStream::from_vec(compressed(&plain)), 0);
         let mut source = ZstdSource::new(input).unwrap();
         let mut decoded = Vec::new();
@@ -599,10 +551,9 @@ mod tests {
             decoded.extend_from_slice(&chunk[..count]);
         }
         assert_eq!(decoded, plain);
+        // Large spill files must not end up in memory.
         let stream = source.stream.as_ref().unwrap();
-        assert!(stream.stream_in_buffer.is_empty());
-        assert!(stream.stream_out_buffer.is_empty());
-        assert!(source.compressed_chunk.capacity() < plain.len());
+        assert!(zstd_pure_rs::prelude::ZSTD_sizeof_DStream(stream) < plain.len() / 2);
     }
 
     #[test]
