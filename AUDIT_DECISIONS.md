@@ -6062,3 +6062,25 @@ independent traceback rules"), the tantan float contract (NEON, AVX2,
 generic) and the composition optimizer's scalar order (x86), round 7.
 Generic (`DIAMOND_SIMD=generic`, SSE2-only x86) runs no vector code since
 round 6b and is slower there on statistics-heavy runs (round 6b).
+
+### Stack use of threads (debug builds, long alignments)
+
+Rayon and `std` threads have 2 MiB of stack; upstream's have the system
+default (8 MiB on Linux). Two things did not fit:
+
+- Unoptimized builds give every inlined copy of a kernel separate stack
+  slots. The SWIPE endpoint kernels (`simd_endpoint_pair.rs`) had all
+  flag combinations inlined into one level trampoline (1.07 MB on AVX2 for
+  the word tier), and `dispatch` held the `Portable` copy as well (1.02 MB),
+  so a search needed up to 2.9 MB. Each flag combination is now its own
+  `SimdKernel`, and `Portable::vectorize` has a trampoline like the vector
+  levels. CI did not show this because it builds the tests with
+  `opt-level=1`.
+- `Aligner::backtrace_old` called itself once per diagonal of the chain, as
+  upstream does: 270 bytes each in a release build, so alignments with more
+  than about 7000 gaps aborted (a 400,000 letter pair with a gap every 30
+  letters; upstream aligns it). It is a loop over a vector now.
+
+Measured high-water marks afterwards: release 0.33 MB for the thread that
+drives the search and 0.06 MB for workers, at any sequence length tried; debug
+1.05 MB over all integration tests. The default stack size therefore stays.
