@@ -31,7 +31,7 @@ memmap2 = "0.9"
 nalgebra = "0.32.6"
 rayon = "1"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
-zstd-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/zstd-pure-rs", rev = "acea1c9e36a919d18f7dc7d9c672f45c5cee5c12" }
+zstd-pure-rs = { version = "0.4.0" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["resource"] }
