@@ -1,0 +1,185 @@
+# All checks, about an hour. Start it by hand, for example before a release:
+#     gh workflow run full.yml
+# Every push only gets the short build.yml.
+name: Full tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # Debug-profile tests keep debug assertions and overflow checks, but the
+  # unoptimized DP kernels made the suite exceed the job time on macOS ARM64.
+  # opt-level 1 changes neither check.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  native:
+    name: Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x86-64
+            # Pinned: tests/native_mcl_numeric.rs compares exact bits captured
+            # with an older glibc. Ubuntu 26.04 (glibc 2.43) rounds atan2f and
+            # log1pf differently.
+            os: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+          - platform: macOS ARM64
+            os: macos-latest
+            host: aarch64-apple-darwin
+          - platform: macOS Intel
+            os: macos-15-intel
+            host: x86_64-apple-darwin
+          - platform: Windows x86-64
+            os: windows-latest
+            host: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Select Rust
+        run: rustup default stable
+
+      - name: Verify native compiler host
+        env:
+          EXPECTED_RUST_HOST: ${{ matrix.host }}
+        run: |
+          rustc -vV
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$EXPECTED_RUST_HOST"
+
+      - name: Check spill calibration control flow
+        run: bash scripts/tests/spill_calibration.sh
+
+      # Test the packaged crate on each host instead of testing the same code
+      # again from the checkout. No adjacent C++ tree may be required.
+      - name: Package and verify the crate
+        run: |
+          cargo package --locked
+          package_dir="$(find target/package -mindepth 1 -maxdepth 1 -type d -name 'diamond-rs-*' -print -quit)"
+          test -n "$package_dir"
+          test ! -e "$package_dir/diamond"
+          echo "PACKAGE_DIR=$package_dir" >> "$GITHUB_ENV"
+
+      - name: Test default features
+        run: |
+          # Source-compatible CRT files are inheritable. A subprocess test must
+          # not inherit files held by a concurrent in-process library test.
+          # This controls the harness; application thread-count tests still run.
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export RUST_TEST_THREADS=1
+          fi
+          cargo test --locked --all-targets --no-fail-fast --manifest-path "$PACKAGE_DIR/Cargo.toml"
+
+      # Every SIMD level must give the same results. The default step above
+      # runs the best level of the runner (AVX2, or AVX-512 where present);
+      # DIAMOND_SIMD lowers it (it never raises it above the CPU's level).
+      - name: Test lower SIMD levels
+        if: matrix.platform == 'Linux x86-64'
+        run: |
+          grep -m1 -o -w -E 'avx2|avx512bw' /proc/cpuinfo | sort -u || true
+          levels="sse4.1 generic"
+          if grep -q -w avx512bw /proc/cpuinfo; then
+            levels="avx2 $levels"
+          fi
+          status=0
+          for level in $levels; do
+            echo "::group::DIAMOND_SIMD=$level"
+            DIAMOND_SIMD=$level cargo test --locked --all-targets --no-fail-fast --manifest-path "$PACKAGE_DIR/Cargo.toml" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+      # Release semantics (no overflow checks, full optimization). Thin LTO
+      # and one codegen unit only affect speed, so skip them for build time.
+      - name: Test release profile
+        if: matrix.platform == 'Linux x86-64'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_BENCH_LTO: "false"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
+        run: cargo test --locked --release --all-targets --no-fail-fast --manifest-path "$PACKAGE_DIR/Cargo.toml"
+
+      # Run the optional suite once; the following build checks every feature
+      # on all four native hosts, including both Apple architectures.
+      - name: Test optional native features
+        if: matrix.platform == 'Linux x86-64'
+        run: cargo test --locked --all-targets --features dna,mcl,zstd --manifest-path "$PACKAGE_DIR/Cargo.toml"
+
+      - name: Build all features without the C++ tree
+        run: cargo build --locked --all-targets --all-features --manifest-path "$PACKAGE_DIR/Cargo.toml"
+
+      - name: Build release executable
+        run: cargo build --locked --release --bin diamond --manifest-path "$PACKAGE_DIR/Cargo.toml"
+
+      - name: Calibrate and test delayed spilling
+        id: spill
+        run: scripts/run_native_spill_conformance.sh target/native-spill-conformance
+
+      - name: Upload spill decision evidence
+        if: always() && (steps.spill.outcome == 'success' || steps.spill.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-spill-conformance-${{ matrix.os }}
+          path: target/native-spill-conformance
+          if-no-files-found: error
+          retention-days: 90
+
+  linux-musl:
+    name: Test (Linux x86-64 musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
+      - name: Install Rust with musl target
+        run: rustup toolchain install stable --profile minimal --no-self-update --target x86_64-unknown-linux-musl
+
+      - name: Select Rust
+        run: rustup default stable
+
+      # Execute the resulting static musl test binaries on the Ubuntu runner.
+      # Keep the optional C++ oracle out of this portable production build.
+      - name: Test
+        run: cargo test --locked --no-fail-fast --target x86_64-unknown-linux-musl --all-targets
+
+      - name: Build release executable for spill conformance
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl --bin diamond
+
+      - name: Calibrate and test delayed spilling with musl
+        id: musl_spill
+        env:
+          DIAMOND_BIN: target/x86_64-unknown-linux-musl/release/diamond
+        run: scripts/run_native_spill_conformance.sh target/native-spill-conformance-linux-musl
+
+      - name: Upload musl spill decision evidence
+        if: always() && (steps.musl_spill.outcome == 'success' || steps.musl_spill.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-spill-conformance-linux-musl
+          path: target/native-spill-conformance-linux-musl
+          if-no-files-found: error
+          retention-days: 90
