@@ -335,7 +335,13 @@ impl<const N: usize> SimdLevel for Portable<N> {
 
     #[inline(always)]
     fn vectorize<K: SimdKernel>(self, kernel: K) -> K::Output {
-        kernel.run(self)
+        // A function of its own like the vector levels' trampolines, so that
+        // in unoptimized builds the frame of [`dispatch`] does not also hold
+        // the kernel's `Portable` copy while a vector level runs.
+        fn trampoline<const N: usize, K: SimdKernel>(level: Portable<N>, kernel: K) -> K::Output {
+            kernel.run(level)
+        }
+        trampoline(self, kernel)
     }
 
     #[inline(always)]

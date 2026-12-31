@@ -1002,39 +1002,74 @@ fn batch_registers<L: SimdLevel, T: Lane>() -> usize {
     registers
 }
 
-/// Calls `$f::<L, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY, ...>` for the
-/// runtime flags (and `$track` when given).
+/// Runs `$k::<T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY, ...>($args)` for the
+/// runtime flags (and `$track` when given). Every flag combination is its own
+/// [`SimdKernel`] and so its own function: unoptimized builds give each inlined
+/// copy of a kernel separate stack slots, and all combinations in one function
+/// needed a frame of 1 MiB.
 macro_rules! with_flags {
-    ($f:ident::<$l:ty, $t:ty, $r:literal>, $semi:expr, $cbs:expr, $std:expr, ($($arg:expr),*)) => {
+    ($level:ident, $k:ident::<$t:ty, $r:ident>, $semi:expr, $cbs:expr, $std:expr, $args:expr) => {
         match ($semi, $cbs, $std) {
-            (true, true, true) => $f::<$l, $t, $r, true, true, true>($($arg),*),
-            (true, true, false) => $f::<$l, $t, $r, true, true, false>($($arg),*),
-            (true, false, true) => $f::<$l, $t, $r, true, false, true>($($arg),*),
-            (true, false, false) => $f::<$l, $t, $r, true, false, false>($($arg),*),
-            (false, true, true) => $f::<$l, $t, $r, false, true, true>($($arg),*),
-            (false, true, false) => $f::<$l, $t, $r, false, true, false>($($arg),*),
-            (false, false, true) => $f::<$l, $t, $r, false, false, true>($($arg),*),
-            (false, false, false) => $f::<$l, $t, $r, false, false, false>($($arg),*),
+            (true, true, true) => $level.vectorize($k::<$t, $r, true, true, true>($args)),
+            (true, true, false) => $level.vectorize($k::<$t, $r, true, true, false>($args)),
+            (true, false, true) => $level.vectorize($k::<$t, $r, true, false, true>($args)),
+            (true, false, false) => $level.vectorize($k::<$t, $r, true, false, false>($args)),
+            (false, true, true) => $level.vectorize($k::<$t, $r, false, true, true>($args)),
+            (false, true, false) => $level.vectorize($k::<$t, $r, false, true, false>($args)),
+            (false, false, true) => $level.vectorize($k::<$t, $r, false, false, true>($args)),
+            (false, false, false) => $level.vectorize($k::<$t, $r, false, false, false>($args)),
         }
     };
-    ($f:ident::<$l:ty, $t:ty, $r:literal>, $semi:expr, $cbs:expr, $std:expr, $track:expr, ($($arg:expr),*)) => {
+    ($level:ident, $k:ident::<$t:ty, $r:ident>, $semi:expr, $cbs:expr, $std:expr, $track:expr, $args:expr) => {
         match ($semi, $cbs, $std, $track) {
-            (true, true, true, true) => $f::<$l, $t, $r, true, true, true, true>($($arg),*),
-            (true, true, false, true) => $f::<$l, $t, $r, true, true, false, true>($($arg),*),
-            (true, false, true, true) => $f::<$l, $t, $r, true, false, true, true>($($arg),*),
-            (true, false, false, true) => $f::<$l, $t, $r, true, false, false, true>($($arg),*),
-            (false, true, true, true) => $f::<$l, $t, $r, false, true, true, true>($($arg),*),
-            (false, true, false, true) => $f::<$l, $t, $r, false, true, false, true>($($arg),*),
-            (false, false, true, true) => $f::<$l, $t, $r, false, false, true, true>($($arg),*),
-            (false, false, false, true) => $f::<$l, $t, $r, false, false, false, true>($($arg),*),
-            (true, true, true, false) => $f::<$l, $t, $r, true, true, true, false>($($arg),*),
-            (true, true, false, false) => $f::<$l, $t, $r, true, true, false, false>($($arg),*),
-            (true, false, true, false) => $f::<$l, $t, $r, true, false, true, false>($($arg),*),
-            (true, false, false, false) => $f::<$l, $t, $r, true, false, false, false>($($arg),*),
-            (false, true, true, false) => $f::<$l, $t, $r, false, true, true, false>($($arg),*),
-            (false, true, false, false) => $f::<$l, $t, $r, false, true, false, false>($($arg),*),
-            (false, false, true, false) => $f::<$l, $t, $r, false, false, true, false>($($arg),*),
-            (false, false, false, false) => $f::<$l, $t, $r, false, false, false, false>($($arg),*),
+            (true, true, true, true) => {
+                $level.vectorize($k::<$t, $r, true, true, true, true>($args))
+            }
+            (true, true, false, true) => {
+                $level.vectorize($k::<$t, $r, true, true, false, true>($args))
+            }
+            (true, false, true, true) => {
+                $level.vectorize($k::<$t, $r, true, false, true, true>($args))
+            }
+            (true, false, false, true) => {
+                $level.vectorize($k::<$t, $r, true, false, false, true>($args))
+            }
+            (false, true, true, true) => {
+                $level.vectorize($k::<$t, $r, false, true, true, true>($args))
+            }
+            (false, true, false, true) => {
+                $level.vectorize($k::<$t, $r, false, true, false, true>($args))
+            }
+            (false, false, true, true) => {
+                $level.vectorize($k::<$t, $r, false, false, true, true>($args))
+            }
+            (false, false, false, true) => {
+                $level.vectorize($k::<$t, $r, false, false, false, true>($args))
+            }
+            (true, true, true, false) => {
+                $level.vectorize($k::<$t, $r, true, true, true, false>($args))
+            }
+            (true, true, false, false) => {
+                $level.vectorize($k::<$t, $r, true, true, false, false>($args))
+            }
+            (true, false, true, false) => {
+                $level.vectorize($k::<$t, $r, true, false, true, false>($args))
+            }
+            (true, false, false, false) => {
+                $level.vectorize($k::<$t, $r, true, false, false, false>($args))
+            }
+            (false, true, true, false) => {
+                $level.vectorize($k::<$t, $r, false, true, true, false>($args))
+            }
+            (false, true, false, false) => {
+                $level.vectorize($k::<$t, $r, false, true, false, false>($args))
+            }
+            (false, false, true, false) => {
+                $level.vectorize($k::<$t, $r, false, false, true, false>($args))
+            }
+            (false, false, false, false) => {
+                $level.vectorize($k::<$t, $r, false, false, false, false>($args))
+            }
         }
     };
 }
@@ -1056,57 +1091,107 @@ struct Batch<'a, 't, T> {
     lane: std::marker::PhantomData<T>,
 }
 
+/// [`full_impl`] on `R` registers with fixed flags.
+struct FullBatch<
+    'a,
+    't,
+    T,
+    const R: usize,
+    const SEMI_GLOBAL: bool,
+    const HAS_CBS: bool,
+    const STANDARD_ONLY: bool,
+>(Batch<'a, 't, T>);
+
+impl<
+        T: Lane,
+        const R: usize,
+        const SEMI_GLOBAL: bool,
+        const HAS_CBS: bool,
+        const STANDARD_ONLY: bool,
+    > SimdKernel for FullBatch<'_, '_, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY>
+{
+    type Output = EndpointBatch;
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) -> EndpointBatch {
+        let Batch {
+            query,
+            targets,
+            matrix,
+            cbs,
+            track,
+            scratch,
+            ..
+        } = self.0;
+        full_impl::<L, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY>(
+            level, query, targets, matrix, cbs, track, scratch,
+        )
+    }
+}
+
+/// [`banded_impl`] on `R` registers with fixed flags.
+struct BandedBatch<
+    'a,
+    't,
+    T,
+    const R: usize,
+    const SEMI_GLOBAL: bool,
+    const HAS_CBS: bool,
+    const STANDARD_ONLY: bool,
+    const TRACK: bool,
+>(Batch<'a, 't, T>);
+
+impl<
+        T: Lane,
+        const R: usize,
+        const SEMI_GLOBAL: bool,
+        const HAS_CBS: bool,
+        const STANDARD_ONLY: bool,
+        const TRACK: bool,
+    > SimdKernel for BandedBatch<'_, '_, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY, TRACK>
+{
+    type Output = EndpointBatch;
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) -> EndpointBatch {
+        let Batch {
+            query,
+            targets,
+            matrix,
+            cbs,
+            scratch,
+            ..
+        } = self.0;
+        banded_impl::<L, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY, TRACK>(
+            level, query, targets, matrix, cbs, scratch,
+        )
+    }
+}
+
 impl<T: Lane> Batch<'_, '_, T> {
     #[inline(always)]
     fn run_registers<L: SimdLevel, const R: usize>(self, level: L) -> EndpointBatch {
         let standard = self.targets.iter().all(|target| target.matrix.is_none());
         let has_cbs = !self.cbs.is_empty();
-        let Self {
-            query,
-            targets,
-            matrix,
-            cbs,
-            semi_global,
-            track,
-            scratch,
-            ..
-        } = self;
         if self.full {
-            match R {
-                1 => with_flags!(
-                    full_impl::<L, T, 1>,
-                    semi_global,
-                    has_cbs,
-                    standard,
-                    (level, query, targets, matrix, cbs, track, scratch)
-                ),
-                _ => with_flags!(
-                    full_impl::<L, T, 2>,
-                    semi_global,
-                    has_cbs,
-                    standard,
-                    (level, query, targets, matrix, cbs, track, scratch)
-                ),
-            }
+            with_flags!(
+                level,
+                FullBatch::<T, R>,
+                self.semi_global,
+                has_cbs,
+                standard,
+                self
+            )
         } else {
-            match R {
-                1 => with_flags!(
-                    banded_impl::<L, T, 1>,
-                    semi_global,
-                    has_cbs,
-                    standard,
-                    track,
-                    (level, query, targets, matrix, cbs, scratch)
-                ),
-                _ => with_flags!(
-                    banded_impl::<L, T, 2>,
-                    semi_global,
-                    has_cbs,
-                    standard,
-                    track,
-                    (level, query, targets, matrix, cbs, scratch)
-                ),
-            }
+            with_flags!(
+                level,
+                BandedBatch::<T, R>,
+                self.semi_global,
+                has_cbs,
+                standard,
+                self.track,
+                self
+            )
         }
     }
 }
@@ -1144,43 +1229,72 @@ struct Many<'a, 't, T> {
     lane: std::marker::PhantomData<T>,
 }
 
+/// [`full_many_impl`] on `R` registers with fixed flags.
+struct ManyKernel<
+    'a,
+    't,
+    T,
+    const R: usize,
+    const SEMI_GLOBAL: bool,
+    const HAS_CBS: bool,
+    const STANDARD_ONLY: bool,
+    const TRACK: bool,
+>(Many<'a, 't, T>);
+
+impl<
+        T: Lane,
+        const R: usize,
+        const SEMI_GLOBAL: bool,
+        const HAS_CBS: bool,
+        const STANDARD_ONLY: bool,
+        const TRACK: bool,
+    > SimdKernel for ManyKernel<'_, '_, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY, TRACK>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run<L: SimdLevel>(self, level: L) {
+        let Many {
+            query,
+            target,
+            matrix,
+            cbs,
+            scratch,
+            fetch,
+            emit,
+            ..
+        } = self.0;
+        full_many_impl::<L, T, R, SEMI_GLOBAL, HAS_CBS, STANDARD_ONLY, TRACK>(
+            level, query, target, matrix, cbs, scratch, fetch, emit,
+        )
+    }
+}
+
+impl<T: Lane> Many<'_, '_, T> {
+    #[inline(always)]
+    fn run_registers<L: SimdLevel, const R: usize>(self, level: L) {
+        let has_cbs = !self.cbs.is_empty();
+        with_flags!(
+            level,
+            ManyKernel::<T, R>,
+            self.semi_global,
+            has_cbs,
+            self.standard,
+            self.track_query,
+            self
+        )
+    }
+}
+
 impl<T: Lane> SimdKernel for Many<'_, '_, T> {
     type Output = ();
 
     #[inline(always)]
     fn run<L: SimdLevel>(self, level: L) {
-        let Self {
-            query,
-            target,
-            standard,
-            matrix,
-            cbs,
-            semi_global,
-            track_query,
-            scratch,
-            fetch,
-            emit,
-            ..
-        } = self;
-        let has_cbs = !cbs.is_empty();
         if batch_registers::<L, T>() == 2 {
-            with_flags!(
-                full_many_impl::<L, T, 2>,
-                semi_global,
-                has_cbs,
-                standard,
-                track_query,
-                (level, query, target, matrix, cbs, scratch, fetch, emit)
-            )
+            self.run_registers::<L, 2>(level)
         } else {
-            with_flags!(
-                full_many_impl::<L, T, 1>,
-                semi_global,
-                has_cbs,
-                standard,
-                track_query,
-                (level, query, target, matrix, cbs, scratch, fetch, emit)
-            )
+            self.run_registers::<L, 1>(level)
         }
     }
 }
