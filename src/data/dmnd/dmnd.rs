@@ -164,7 +164,7 @@ impl ReferenceHeader2 {
     /// The size prefix written before the record. Upstream writes
     /// `sizeof(ReferenceHeader2)`, which in EXTRA builds is 56 (C struct tail
     /// padding) although only 52 bytes follow. Its own reader then skips 4
-    /// bytes of the first sequence record (UPSTREAM_BUGS.md, round 24). The
+    /// bytes of the first sequence record (UPSTREAM_BUGS.md DIAMOND-B156, round 24). The
     /// port advertises the bytes it writes.
     pub const RECORD_SIZE: usize = Self::PAYLOAD_SIZE;
     /// Upstream EXTRA's padded `sizeof(ReferenceHeader2)`, followed by only

@@ -101,7 +101,7 @@ impl MultiprocessingQueues {
         // Source pushes the join token when the done list's line count equals
         // the chunk count, so stale or repeated entries (a rerun in a used
         // directory, a chunk redone after --mp-recover) start the join early
-        // or never (UPSTREAM_BUGS.md, round 13 SS-1). The join starts when
+        // or never (UPSTREAM_BUGS.md DIAMOND-B039, round 13 SS-1). The join starts when
         // this push completes the set of distinct chunk ids instead.
         let before = queues
             .done

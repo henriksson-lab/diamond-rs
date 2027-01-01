@@ -255,14 +255,14 @@ The remaining validation gaps are deliberately not approximated:
     `.tmp/native-post-translation-20261107/scale-data/taxonomy-spill-current/`.
     Failure cleanup follows Source's sequence-loop boundary; later taxonomy
     errors retain the incomplete database. Rust zeros Source's uninitialized
-    initial Header1 position field, with every defined byte compared strictly.
+    initial Header1 position field (DIAMOND-B169), with every defined byte compared strictly.
 - [ ] Verify the enabled native NCBI BLAST reference path while retaining its
     documented Source compatibility boundary. Historical diagnosis: the pinned
     upstream `load_parallel`
     path invokes `StringSetBase::append` on an empty destination; that removes
     its leading 256-byte perimeter while retaining offsets based at 256, then
     reads an uninitialised/out-of-bounds perimeter from the temporary decoded
-    package. On the real two-record fixture this produces blank subject IDs,
+    package (DIAMOND-B170; not in the tag v2.1.24). On the real two-record fixture this produces blank subject IDs,
     corrupted scores, and traceback failures despite `.psq` decoding exactly
     to the source FASTA. Rust's random-access reader produces the intended
     sequences and taxonomy, but that is not byte parity with the upstream UB,
@@ -414,8 +414,8 @@ format:
 
 - [x] DAA (`100`/`daa`) when viewing an upstream-produced archive.
 - [x] Tabular (`6`/`tab`).
-- [x] Flat JSON (`104`/`json-flat`), including byte-exact comparison of
-  multi-query blastp archives from both producers.
+- [x] Flat JSON (`104`/`json-flat`), compared on multi-query blastp
+  archives from both producers; see below for the separators.
 - [x] PAF (`103`/`paf`).
 - [x] SAM (`101`/`sam`).
 - [x] Pairwise (`0`).
@@ -452,9 +452,9 @@ format:
 
 Pinned upstream DIAMOND 2.1.24 has a viewer-specific bug: its `ViewWriter`
 does not insert `OutputFormat::query_separator`, so multi-query `json-flat`
-archives are malformed at query boundaries. The Rust viewer deliberately
-matches those bytes rather than silently repairing the upstream format. Rust
-also matches upstream's rejection of both `view --unal 0` and `view --unal 1`.
+archives are malformed at query boundaries (DIAMOND-B065 in
+`UPSTREAM_BUGS.md`). The Rust viewer writes the separators, so its output is
+valid JSON and differs from upstream there. Rust matches upstream's rejection of both `view --unal 0` and `view --unal 1`.
 
 - [x] Native blastp DAA production readable by both C++ and Rust viewers.
 - [x] Native blastx DAA production readable by both C++ and Rust viewers.
@@ -467,8 +467,8 @@ also matches upstream's rejection of both `view --unal 0` and `view --unal 1`.
   format-specific parity checks pass in `.tmp/ffi-final-view-byte-parity/`).
 
 The viewer now has both synthetic Rust tests and realistic byte-for-byte
-upstream comparisons. Multi-query flat JSON is intentionally tested as exact
-upstream bytes even though those bytes are not valid JSON.
+upstream comparisons. Multi-query flat JSON is the exception: it is tested as
+valid JSON, as the upstream bytes are not.
 
 Remaining DAA/view work found by the 2026-10-12 breadth audit:
 

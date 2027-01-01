@@ -8,7 +8,7 @@
 //! in cell order, and the last two cells are scalar. This is the order of
 //! upstream's four-float SSE4.1 build; upstream's AVX2 build (eight-float
 //! sums), its NEON build (fused `vfmaq_f32`) and its generic build
-//! (sequential sums) each round differently (UPSTREAM_BUGS.md).
+//! (sequential sums) each round differently (UPSTREAM_BUGS.md DIAMOND-B161).
 
 use crate::util::simd::level::SimdLevel;
 

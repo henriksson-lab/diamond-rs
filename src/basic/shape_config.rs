@@ -178,7 +178,7 @@ fn validate_shape_code(code: &[u8]) -> Result<(), String> {
 /// A trailing '0' makes the stage-2 left-most filter count every seed hit as
 /// its own earlier occurrence (`len_left = window_left + seed_len - 1`
 /// assumes the last position is a '1'), so the source silently reports
-/// nothing (UPSTREAM_BUGS.md section 2). Such masks work in the modes that
+/// nothing (UPSTREAM_BUGS.md DIAMOND-B121). Such masks work in the modes that
 /// skip that filter (minimizer/sketch, linearized stage 1), so this check is
 /// applied only where the filter runs (`left_most_filter_active`). Leading
 /// zeros only shift the seed and work everywhere.

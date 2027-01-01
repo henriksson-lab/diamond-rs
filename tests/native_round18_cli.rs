@@ -119,7 +119,7 @@ fn single_block_matches_blocked(dir: &WorkDir, base: &[&str]) -> String {
     unal
 }
 
-/// D18-1 (UPSTREAM_BUGS.md "Single-block runs drop the unaligned records of
+/// D18-1 (UPSTREAM_BUGS.md DIAMOND-B139, "Single-block runs drop the unaligned records of
 /// queries without seed hits"): queries with no seed hit at all (first,
 /// middle and last query) get their unaligned records in single-block runs,
 /// as in blocked runs.

@@ -1143,7 +1143,7 @@ impl Hsp {
             // while every HSP builder (banded 3-frame traceback, splice,
             // chaining) does not, so the same blastx -F alignment had a
             // larger `length` (lower pident) in blocked, iterated and DAA
-            // view output than in a single-block run (UPSTREAM_BUGS.md,
+            // view output than in a single-block run (UPSTREAM_BUGS.md DIAMOND-B125,
             // round 14). Count only real columns, as the builders do.
             let frameshift = matches!(
                 it.op(),
@@ -1158,7 +1158,7 @@ impl Hsp {
             // right before a final match in the longer frame (`.../1`).
             // Upstream checks every op (`hssp.cpp:78-80`) and rejects such
             // valid alignments in `view` and in the blocked join
-            // (UPSTREAM_BUGS.md, round 17). Only ops that read or advance the
+            // (UPSTREAM_BUGS.md DIAMOND-B133, round 17). Only ops that read or advance the
             // query are checked; the end check below still bounds the walk.
             if !frameshift
                 && (frame >= query.len()

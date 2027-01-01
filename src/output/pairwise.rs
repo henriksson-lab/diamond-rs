@@ -217,7 +217,7 @@ pub fn print_match_context_bytes<W: Write, T: AsRef<[u8]>>(
     // digits at exact powers of 10. Upstream's TextBuffer::print(x, width)
     // then advances only `width` bytes, so the next write overwrites the extra
     // digit ("10" printed for 100). `{:>width$}` never truncates, so the
-    // coordinate printed here is correct; documented in UPSTREAM_BUGS.md.
+    // coordinate printed here is correct; documented in UPSTREAM_BUGS.md DIAMOND-B083.
     let s_end = r.subject_range().end.max(1) as f64;
     let q_end = r.query_source_range().end.max(1) as f64;
     let digits = s_end.log10().ceil().max(q_end.log10().ceil()) as usize;

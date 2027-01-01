@@ -505,7 +505,7 @@ impl<SeedLoc: SeedLocation> OnePassBufferedWriter<SeedLoc> {
 
     // Upstream (seed_array.cpp:206-216) drops the block id here and stores
     // 0, so retained-id entries (`PackedLocId`: -g, --lin-combo with
-    // --target-indexed) all name query 0 (UPSTREAM_BUGS.md, IR-1). Store the
+    // --target-indexed) all name query 0 (UPSTREAM_BUGS.md DIAMOND-B122, IR-1). Store the
     // real id as the histogram builder does; `PackedLoc` ignores it.
     fn push(&mut self, key: PackedSeed, value: usize, block_id: usize) {
         let p = seed_partition(key, seedp_mask(self.seedp_bits));

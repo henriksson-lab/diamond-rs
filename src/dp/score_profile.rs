@@ -86,9 +86,9 @@ impl<Score: Copy + Default> LongScoreProfile<Score> {
 /// `operator+=` saturates and skips CBS for ambiguous-letter rows
 /// (`l >= TRUE_AA`). All other dispatched architectures use the scalar loop,
 /// whose `int8_t +=` narrows by wrapping on DIAMOND's supported compilers and
-/// applies CBS to every row. Here CBS saturates (UPSTREAM_BUGS.md) and
+/// applies CBS to every row. Here CBS saturates (UPSTREAM_BUGS.md DIAMOND-B044) and
 /// applies to every row on every CPU, the non-AVX2 rule (owner decision; the
-/// upstream profile depends on the CPU's SIMD tier, UPSTREAM_BUGS.md).
+/// upstream profile depends on the CPU's SIMD tier, UPSTREAM_BUGS.md DIAMOND-B045).
 fn make_profile<Score: ProfileScore>(
     seq: &[Letter],
     cbs: Option<&[i8]>,

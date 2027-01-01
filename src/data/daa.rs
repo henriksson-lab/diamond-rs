@@ -957,7 +957,7 @@ impl<'a, N: DaaName> Iterator for DaaMatchIterator<'a, N> {
         // except the 3-frame (`-F`) DP, which uses the strand's first frame
         // (the same length for both strands). Upstream view uses frame +1
         // for every HSP (`daa_record.cpp:94`), so blastx view e-values of
-        // frames 2/3 differed from the search (UPSTREAM_BUGS.md, round 17).
+        // frames 2/3 differed from the search (UPSTREAM_BUGS.md DIAMOND-B136, round 17).
         // A `-F` search is recognised by the header (port-written files) or
         // by a frameshift op in the transcript (upstream-written files).
         let query_len = if self.file.frame_shift() != 0 || hsp.has_frameshift() {

@@ -2898,7 +2898,7 @@ pub fn swipe_bin(
     {
         // Upstream `full_swipe.h:156` narrows `gap_open + gap_extend` into
         // the byte/word lane and wraps (garbage scores, spurious hits; see
-        // UPSTREAM_BUGS.md). A penalty that does not fit the tier cannot be
+        // UPSTREAM_BUGS.md DIAMOND-B103). A penalty that does not fit the tier cannot be
         // represented by its kernels at all, so skip the tier and promote
         // every target, as the banded kernel does per lane.
         let mut overflow = TargetVec::default();
@@ -3096,7 +3096,7 @@ fn reversed_composition_bias(bias: &[i8], query_len: usize) -> Vec<i8> {
 /// DP that recovers the start coordinates; without a zero floor that score
 /// differs from the forward one, so the same hit got a different score,
 /// e-value and alignment depending on the output fields and the sensitivity
-/// (round 9 decision, UPSTREAM_BUGS.md). The traceback tiers give the forward
+/// (round 9 decision, UPSTREAM_BUGS.md DIAMOND-B110). The traceback tiers give the forward
 /// score and the traceback coordinates every other request gets.
 ///
 /// A target goes to the traceback bin of its score width, or, if its DP

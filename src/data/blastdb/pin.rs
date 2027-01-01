@@ -76,7 +76,7 @@ impl BlastVolume {
         // The offsets size the .phr/.psq reads (one buffer per chunk), so a
         // tiny corrupt .pin could otherwise allocate and zero-fill up to 4 GB
         // before the short read fails. Upstream does the same; see
-        // UPSTREAM_BUGS.md.
+        // UPSTREAM_BUGS.md DIAMOND-B090.
         if load_index {
             let file_len = |suffix: &str| {
                 std::fs::metadata(super::pal::append_suffix(path, suffix))
@@ -248,7 +248,7 @@ impl BlastVolume {
 /// Upstream `acc_filter` (pin.cpp:134-147) returns on the first list entry
 /// that names the OID, so any other entry naming the same sequence (an
 /// unversioned and a versioned form, a gi and an accession, two seq-ids of one
-/// defline) stays "not found" and the run fails (UPSTREAM_BUGS.md). The port
+/// defline) stays "not found" and the run fails (UPSTREAM_BUGS.md DIAMOND-B118). The port
 /// marks every entry that names one of the OID's seq-ids.
 pub(super) fn acc_filter(deflines: &[BlastDefLine], accs: &mut HashMap<String, bool>) -> bool {
     let mut matched = false;

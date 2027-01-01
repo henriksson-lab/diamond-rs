@@ -125,7 +125,7 @@ fn realign_rows_with_int32_traceback_keep_upstream_order() {
 /// shape's own length (upstream `enum_seeds` -> `remove_soft_masking(l, ..)`
 /// per shape), not with the longest shape from the start. The results match
 /// upstream at every chunk count, including its chunked left-most
-/// dependence (UPSTREAM_BUGS round 21).
+/// dependence (AUDIT_DECISIONS.md, round 21, OF2-3).
 #[test]
 fn soft_tantan_seed_mask_extension_per_shape() {
     let dir = WorkDir::new("of23");
@@ -151,7 +151,7 @@ fn soft_tantan_seed_mask_extension_per_shape() {
 /// OF2-4: in self-search clustering the ungapped filter scores masked
 /// target letters by their residue (upstream SSE4.1/AVX2 `letter_mask`;
 /// the upstream NEON kernel scores SEED_MASK-flagged target letters 0 and
-/// keeps the two sequences apart, UPSTREAM_BUGS round 21).
+/// keeps the two sequences apart, UPSTREAM_BUGS.md DIAMOND-B092, round 21).
 #[test]
 fn self_cluster_ungapped_filter_masks_target_letters() {
     let dir = WorkDir::new("of24");

@@ -209,7 +209,7 @@ pub fn custom_scores_from_bytes(
                 min_score = min_score.min(score);
             }
             // A bad last cell of a row was never reported by the check at
-            // the next column (upstream bug, see UPSTREAM_BUGS.md).
+            // the next column (upstream bug, see UPSTREAM_BUGS.md DIAMOND-B129).
             if failed {
                 return Err(std::io::Error::other(
                     "Invalid custom scoring matrix file format.",
@@ -219,7 +219,7 @@ pub fn custom_scores_from_bytes(
         }
     }
     // Missing trailing rows (file without final newline) kept the fill
-    // value silently in upstream (see UPSTREAM_BUGS.md).
+    // value silently in upstream (see UPSTREAM_BUGS.md DIAMOND-B129).
     if positions.is_empty() || row < positions.len() {
         return Err(std::io::Error::other(
             "Invalid custom scoring matrix file format.",
@@ -1134,7 +1134,7 @@ impl ScoreMatrix {
 
     /// Sets the frameshift penalty (-F). The custom-matrix constructors
     /// leave it at 0; upstream's custom constructor never initializes it and
-    /// reads an indeterminate value (see UPSTREAM_BUGS.md).
+    /// reads an indeterminate value (see UPSTREAM_BUGS.md DIAMOND-B072).
     pub fn with_frame_shift(mut self, frame_shift: i32) -> Self {
         self.frame_shift = frame_shift;
         self

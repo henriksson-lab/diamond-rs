@@ -110,7 +110,7 @@ fn lin_stage1_sketch_tie_order_keeps_sequence_order() {
     }
 }
 
-/// CF-2 (deliberate divergence, UPSTREAM_BUGS round 22): in a clustering
+/// CF-2 (deliberate divergence, UPSTREAM_BUGS.md DIAMOND-B152, round 22): in a clustering
 /// self-search `--masking seg` keeps its hard mask; upstream restores the
 /// pre-SEG letters of tantan soft-masked spans and clusters the pair.
 #[test]

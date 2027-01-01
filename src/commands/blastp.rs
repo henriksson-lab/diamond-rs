@@ -6320,7 +6320,7 @@ fn run_impl(
     // Such queries are not extended here either; their unaligned records
     // are written by the single-block writers (`seeded == false`, and
     // `stream_unseeded_queries` for the direct stream) or the blocked join
-    // (D18-1, UPSTREAM_BUGS.md).
+    // (D18-1, UPSTREAM_BUGS.md DIAMOND-B139).
     // Process each query in input order. Native blastp keeps lazy target
     // masking disabled, so the C++-style extension path can read the shared
     // target block without serializing all queries.
@@ -6360,7 +6360,7 @@ fn run_impl(
         if !config.swipe_all && query_hits.is_empty() {
             return Ok(QueryOutput::Skip);
         }
-        // Deliberate divergence (UPSTREAM_BUGS.md, "--swipe --iterate"): C++
+        // Deliberate divergence (UPSTREAM_BUGS.md DIAMOND-B099, "--swipe --iterate"): C++
         // applies the iteration's already-aligned mask only to seed
         // enumeration, so full-matrix rounds re-align and re-report every
         // query. Apply the same mask to the SWIPE path.

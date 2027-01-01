@@ -368,7 +368,7 @@ fn check_ext_global_field_sets(
 /// is local and starts the alignment at 14/14, off the region boundary. They
 /// agree here because the local optimum ends at the semi-global end point.
 /// The port keeps the semi-global alignment (starting at subject position 1)
-/// for every field set (UPSTREAM_BUGS.md).
+/// for every field set (UPSTREAM_BUGS.md DIAMOND-B112).
 #[test]
 fn ext_global_large_target_keeps_the_semi_global_alignment() {
     check_ext_global_field_sets(

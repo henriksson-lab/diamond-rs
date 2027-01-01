@@ -32,7 +32,7 @@ impl EscapeSequences {
     /// they are replaced with U+FFFD REPLACEMENT CHARACTER: the output stays
     /// well-formed, keeps one visible character per byte (no words run
     /// together) and cannot be confused with a real title letter. Upstream
-    /// wrote the raw byte (UPSTREAM_BUGS.md).
+    /// wrote the raw byte (UPSTREAM_BUGS.md DIAMOND-B132).
     pub fn xml() -> Self {
         let mut out = Self::xml_markup();
         for c in (0u8..0x20).filter(|c| !matches!(c, b'\t' | b'\n' | b'\r')) {

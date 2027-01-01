@@ -675,7 +675,7 @@ fn banded_impl<
         //
         // Semi-global mode has no floor, so upstream's pre-start columns and
         // the masked rows below a lane's band leak into its cells and its
-        // score depends on the other targets of the batch (UPSTREAM_BUGS.md).
+        // score depends on the other targets of the batch (UPSTREAM_BUGS.md DIAMOND-B108).
         // Here every cell of a lane outside its subject or its own band is
         // held at zero (score, horizontal and vertical gap), which is exactly
         // the boundary a target alone in the batch sees (round 9 decision).

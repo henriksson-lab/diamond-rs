@@ -304,7 +304,7 @@ impl<N: AsRef<[u8]>> BlastTabFormat<N> {
     ) -> io::Result<()> {
         // Upstream writes this tabular line inside JSON (-f 104) output when a
         // blocked join reports unaligned queries; the port omits it in JSON,
-        // as the unblocked search and `view` already do (UPSTREAM_BUGS.md).
+        // as the unblocked search and `view` already do (UPSTREAM_BUGS.md DIAMOND-B068).
         let enabled =
             unaligned && self.config.report_unaligned == 1 && !self.format.is_json;
         super::format::write_tabular_query_intro_with_quality_for_type_bytes(

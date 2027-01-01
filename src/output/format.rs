@@ -1816,7 +1816,7 @@ pub fn print_tabular_header_bytes(
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     // JSON (-f 104) has no comment syntax: upstream writes the header lines
-    // before '[', which makes the document invalid (UPSTREAM_BUGS.md). The
+    // before '[', which makes the document invalid (UPSTREAM_BUGS.md DIAMOND-B117). The
     // header is a tabular feature, so JSON output skips it.
     let header = if is_json { Header::None } else { header };
     match header {
@@ -1850,7 +1850,7 @@ pub fn print_tabular_header_bytes(
 
 /// Ordered JSON (-f 104) record stream state. Upstream writes the record
 /// separator only when `hit_num != 0` (plus a ',' between some join tasks),
-/// so its output is not valid JSON (see UPSTREAM_BUGS.md). Every JSON record
+/// so its output is not valid JSON (see UPSTREAM_BUGS.md DIAMOND-B065). Every JSON record
 /// is rendered with a leading ',' instead, and the single ordered writer that
 /// follows the '[' header drops the comma of the first record it emits.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1973,7 +1973,7 @@ pub fn print_title_escaped_bytes(
 
 /// `print_title` for the JSON (-f 104) branch: every title (or seqid) is
 /// escaped as a JSON string body (`json_escape_bytes_into`). Upstream writes
-/// the bytes raw (see UPSTREAM_BUGS.md, "JSON output ... string values are not
+/// the bytes raw (see UPSTREAM_BUGS.md DIAMOND-B066, "JSON output ... string values are not
 /// escaped"); titles without `"`, `\`, control characters or invalid UTF-8
 /// give upstream's bytes.
 pub fn print_title_json_bytes(
@@ -2085,7 +2085,7 @@ pub fn print_title_xml(
 /// `out.print(taxids, json ? ',' : ';')` (blast_tab_format.cpp:139) intends
 /// that, but `TextBuffer::print(vector, separator)` (util/text_buffer.h:274)
 /// ignores its separator and always writes `;`, which is invalid JSON
-/// (UPSTREAM_BUGS.md).
+/// (UPSTREAM_BUGS.md DIAMOND-B067).
 pub fn print_staxids(taxids: &[TaxId], json: bool) -> String {
     taxids
         .iter()
@@ -2153,7 +2153,7 @@ pub fn json_escape_bytes(bytes: &[u8]) -> Vec<u8> {
 /// Body of a JSON array of taxon names: `"A","B"`, names escaped, nothing for
 /// an empty list (so the field reads `[]`, as upstream's own `slineages`
 /// writes for an unmapped target). Upstream's `print_taxon_names` writes
-/// `"A"",B"` and a bare `N/A` (invalid JSON, UPSTREAM_BUGS.md).
+/// `"A"",B"` and a bare `N/A` (invalid JSON, UPSTREAM_BUGS.md DIAMOND-B067).
 pub fn print_taxon_names_json_bytes<I>(taxids: I, tree: &TaxonomyTree) -> Vec<u8>
 where
     I: IntoIterator<Item = TaxId>,
@@ -2485,7 +2485,7 @@ pub fn write_tabular_context_row_bytes<W: Write, T: AsRef<[u8]>>(
                 while it.good() {
                     // Frameshift ops consume no subject letter. Upstream also
                     // printed one there (the query letter at that position, or
-                    // the byte past the frame), see UPSTREAM_BUGS.md.
+                    // the byte past the frame), see UPSTREAM_BUGS.md DIAMOND-B081.
                     if !matches!(
                         it.op(),
                         EditOperation::Insertion
@@ -2647,7 +2647,7 @@ pub fn write_tabular_context_row_bytes<W: Write, T: AsRef<[u8]>>(
                 // printed the single-frame range (wrong letters, read past
                 // the frame). Walk the transcript whenever it holds a
                 // frameshift op; without one, the walk equals the range.
-                // See UPSTREAM_BUGS.md.
+                // See UPSTREAM_BUGS.md DIAMOND-B128.
                 let has_frameshift = frame_shift || {
                     let mut it = r.begin();
                     let mut found = false;
@@ -3143,7 +3143,7 @@ pub fn write_tabular_query_intro_for_type_bytes<W: Write>(
             field if field.taxonomy_rank().is_some() => write!(writer, "*")?,
             // Upstream gives these four fields no `query_intro` callback, so
             // its unaligned record throws "Invalid output field" (an
-            // upstream bug, UPSTREAM_BUGS.md R19-RV-1); print the `-1` of the
+            // upstream bug, UPSTREAM_BUGS.md DIAMOND-B140, R19-RV-1); print the `-1` of the
             // other numeric fields instead.
             FieldId::HspNum
             | FieldId::NormalizedBitscore

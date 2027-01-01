@@ -65,7 +65,7 @@ impl GlobalCulling {
     /// that have no species ancestor, so unmapped targets are capped at k as
     /// one group. Upstream's `taxons_exceeded == size()` is vacuously true
     /// for an empty set, so it dropped every unmapped target but a query's
-    /// first (UPSTREAM_BUGS.md; round 16 R16-RV-2 supersedes TX-3).
+    /// first (UPSTREAM_BUGS.md DIAMOND-B127; round 16 R16-RV-2 supersedes TX-3).
     fn species_or_zero(taxons: impl Iterator<Item = u32>) -> impl Iterator<Item = u32> {
         let mut taxons = taxons.peekable();
         let empty = taxons.peek().is_none();

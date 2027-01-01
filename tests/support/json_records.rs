@@ -211,7 +211,7 @@ fn upstream_json_values_to_port(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Upstream blastx `normalized_bitscore` reads the self score of another
-/// query/frame (OUT-4, see UPSTREAM_BUGS.md); the port uses the HSP's own
+/// query/frame (OUT-4, see UPSTREAM_BUGS.md DIAMOND-B069); the port uses the HSP's own
 /// frame. Fixtures recorded from upstream therefore pin wrong values for
 /// blastx. These helpers blank that one field on both sides so every other
 /// byte is still compared.

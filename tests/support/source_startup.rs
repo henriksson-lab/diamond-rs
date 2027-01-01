@@ -48,7 +48,7 @@ pub fn age_warning_stderr() -> Vec<u8> {
         .extend_from_slice(source_console_text(std::str::from_utf8(WARNING).unwrap()).as_bytes());
     // Upstream resets the colour on stdout (reset_color() defaults to cout),
     // which puts an escape sequence into data written to stdout; the port
-    // resets it on stderr, where the colour was set (UPSTREAM_BUGS.md).
+    // resets it on stderr, where the colour was set (UPSTREAM_BUGS.md DIAMOND-B115).
     if !cfg!(windows) {
         expected.extend_from_slice(b"\x1b[0;39m");
     }

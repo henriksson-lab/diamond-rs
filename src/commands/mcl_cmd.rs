@@ -232,7 +232,7 @@ pub fn run(search: &BlastpConfig, options: &MclOptions) -> io::Result<()> {
     };
     // Upstream gives worker t the strided IDs t, t+T, t+2T, ... in the order
     // it happens to claim components, so the numbering depends on thread
-    // scheduling and on -p (UPSTREAM_BUGS.md, round 24). Number clusters
+    // scheduling and on -p (UPSTREAM_BUGS.md DIAMOND-B154, round 24). Number clusters
     // here instead, in component order (largest first) and then in each
     // component's local cluster order: upstream's -p 1 numbering, for any
     // thread count and schedule.

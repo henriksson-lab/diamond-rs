@@ -101,7 +101,7 @@ pub(super) fn run(
     })
 }
 
-/// Round 18 (D18-1, UPSTREAM_BUGS.md "Single-block runs drop the unaligned
+/// Round 18 (D18-1, UPSTREAM_BUGS.md DIAMOND-B139, "Single-block runs drop the unaligned
 /// records of queries without seed hits"): upstream's `align_worker` pushes
 /// a null output for a query with no seed hit (align/align.cpp:186-189), so a
 /// single-block run never prints its unaligned record, while the blocked join

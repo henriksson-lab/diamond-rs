@@ -103,7 +103,7 @@ pub fn print_header_raw<W: Write>(
     // Cut the raw title at the first \x01, then escape. Upstream
     // (`xml_format.cpp:125-128`) applies the raw cut position to the escaped
     // text, so an earlier `&`/`<` or control byte moves the cut into an
-    // entity or a UTF-8 sequence (UPSTREAM_BUGS.md, round 17).
+    // entity or a UTF-8 sequence (UPSTREAM_BUGS.md DIAMOND-B134, round 17).
     let first_query_cut = first_query_name
         .iter()
         .position(|&byte| byte == 1)

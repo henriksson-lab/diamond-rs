@@ -116,7 +116,7 @@ const TAXONOMY_VIEW_ERROR: &str = "Taxonomy features are not supported for the D
 /// aligned queries, without their input index), the DAA dictionary index
 /// for `snum` (not the database OID) and an empty `full_sseq` (no subject
 /// sequences are stored). Refuse them instead of printing wrong values
-/// (UPSTREAM_BUGS.md, round 17 DV-2).
+/// (UPSTREAM_BUGS.md DIAMOND-B135, round 17 DV-2).
 fn check_view_fields(fields: &[crate::output::format::FieldId]) -> io::Result<()> {
     use crate::output::format::FieldId;
     for field in fields {

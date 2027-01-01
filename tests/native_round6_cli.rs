@@ -29,7 +29,7 @@ fn search(directory: &Path, query: &Path, target: &Path, extra: &[&str]) -> Vec<
     std::fs::read(directory.join("out.tsv")).unwrap()
 }
 
-/// OD-2 (deliberate divergence, UPSTREAM_BUGS.md): `--swipe --iterate` used to
+/// OD-2 (deliberate divergence, UPSTREAM_BUGS.md DIAMOND-B099): `--swipe --iterate` used to
 /// align and report every query again in each iteration round, so each hit
 /// appeared once per round. Queries aligned in an earlier round are now
 /// skipped in the full-matrix path as in the seed path, and the output equals

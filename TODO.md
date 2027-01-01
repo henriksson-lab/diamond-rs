@@ -60,10 +60,10 @@ or that every DIAMOND mode has been translated. The active work is:
   It remains disabled by default and absent from routine benchmarks. Packaged
   all-features builds detect the intentionally absent upstream source tree and
   leave the adapter explicitly unavailable instead of failing to compile.
-- [ ] Decide whether to preserve or repair upstream DIAMOND 2.1.24's malformed
-  multi-query `json-flat` output. Rust currently reproduces those bytes for
-  exact parity, so this is a known inherited behavior rather than a Rust/C++
-  difference.
+- [x] Decide whether to preserve or repair upstream DIAMOND 2.1.24's malformed
+  multi-query `json-flat` output. Repaired: searches and `view` write valid
+  JSON, so the bytes differ from upstream (DIAMOND-B065 to DIAMOND-B068,
+  DIAMOND-B116 and DIAMOND-B117 in `UPSTREAM_BUGS.md`).
 - [ ] Complete native macOS and Windows runtime validation, including RSS units
   and memory-limit spill decisions. Cross-compilation is not runtime evidence.
 - [ ] Verify the connected external `linclust --parallel-tmpdir --aln-out`

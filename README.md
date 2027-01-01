@@ -6,7 +6,7 @@ DIAMOND is a high-performance sequence aligner for protein and translated DNA se
 
 **This crate is under translation. Do not use it. Do not trust any text below**
 
-* 2026-12-27: Iterated audits for bugs, UB and panics: upstream bugs no longer replicated (documented in UPSTREAM_BUGS.md, decisions in AUDIT_DECISIONS.md), stricter input validation, lower memory use, NEON/SSE4.1 kernels and better multithreading
+* 2026-12-27: Iterated audits for bugs, UB and panics: upstream bugs no longer replicated (documented in UPSTREAM_BUGS.md, other deviations in DEVIATIONS.md, decisions in AUDIT_DECISIONS.md), stricter input validation, lower memory use, NEON/SSE4.1 kernels and better multithreading
 * 2026-11-08: Missing translated parts being hooked up
 * 2026-10-13: More fixes
 * 2026-10-05: More fixes
@@ -48,7 +48,7 @@ This project is an ongoing port of the DIAMOND C++ codebase to Rust. Currently:
 - **Portability target**: Native Linux, macOS, and Windows support; platform-specific low-level code must use each target's ABI and remain covered by CI
 - **Library API**: Core types, scoring matrices, DP kernels, FASTA parsing, seed search, and native `diamond::run` for connected commands. Command statuses return to the caller; untranslated commands/options remain explicit errors.
 - **Tests**: More than 1,600 self-contained Rust library tests plus CLI and integration suites; source-text audits and tests requiring an adjacent upstream checkout have been removed
-- **Deterministic statistics**: ALP and TANTAN use a specified Rust implementation of the established GNU 31-word additive RNG sequence, with the same output and `RAND_MAX` on every platform
+- **Deterministic statistics**: Random numbers are the same on every platform. Where upstream calls C `rand()` (e.g. the lambda of TANTAN), the port uses MT19937-64 with a fixed default seed (`src/util/process_rng.rs`; DIAMOND-D023 in `DEVIATIONS.md`). The ALP simulation keeps its own generator, as upstream (`src/stats/alp_random.rs`)
 - **Taxonomy infrastructure**: Native `makedb` writes upstream-exact accession mappings, nodes/ranks, and scientific names for `--taxonmap`/`--taxonnodes`/`--taxonnames`, using bounded external sorting. Native DMND `blastp` and `blastx` load that metadata and emit byte-exact `staxids`, `sscinames`, `slineages`, `sskingdoms`, `skingdoms`, and `sphylums` fields. NCBI BLAST-database search remains deliberately separate because pinned upstream crosses a documented undefined-behavior boundary there.
 
 ### Known limits
@@ -59,7 +59,7 @@ This project is an ongoing port of the DIAMOND C++ codebase to Rust. Currently:
   options/output fields, multi-file input, and compressed-input combinations
   in `GAPS.md` now pass. Native DMND taxonomy construction/search also passes;
   the explicitly listed advanced modes remain open.
-- Multi-query `json-flat` output intentionally reproduces upstream DIAMOND 2.1.24's missing separators. The resulting byte stream is not valid JSON. This inherited behavior is retained for exact parity and covered by regression evidence.
+- `json-flat` output differs from upstream DIAMOND 2.1.24, whose output is often not valid JSON (missing separators, unescaped strings; DIAMOND-B065 to DIAMOND-B068, DIAMOND-B116 and DIAMOND-B117 in `UPSTREAM_BUGS.md`). The port writes valid JSON in searches and `view`. The chunk files of `--multiprocessing` runs are not complete documents.
 - Native macOS and Windows CI/runtime evidence remains a release gate, particularly for RSS units and memory-limit spill decisions.
 - The C++ `ffi` adapter is disabled by default and requires a non-Windows source checkout containing the adjacent upstream `diamond/` tree. The CLI invokes this comparison oracle only with an explicit `--legacy` request. Unconnected production commands/options return a native error; they never switch to C++. Remaining native integration and parity work are still required for translation completion. Packaged `--all-features` builds remain buildable with the adapter unavailable.
 

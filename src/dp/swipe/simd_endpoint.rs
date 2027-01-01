@@ -159,7 +159,7 @@ fn endpoint_batch(
         // (`banded_swipe.h:208`): `bin()` picks this tier for bands below
         // the unsigned limit, but a semi-global lane (no score shift) only
         // counts up to the signed maximum. Promote the batch to the next
-        // score width instead (SP-1; UPSTREAM_BUGS.md).
+        // score width instead (SP-1; UPSTREAM_BUGS.md DIAMOND-B111).
         return Some(EndpointBatch::all_overflow(targets.len()));
     }
     Some(pair::banded(query, targets, matrix, cbs, semi_global, wide, true, scratch))

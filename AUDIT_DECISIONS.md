@@ -3,7 +3,8 @@
 Judgment calls made while removing replicated source bugs, UB and panics.
 Policy: behave like DIAMOND 2.1.24 except where the source crashes, invokes UB,
 hangs or silently produces garbage. Verified source bugs are listed in
-`UPSTREAM_BUGS.md`. Checks that cost hot-path time or reject input the source
+`UPSTREAM_BUGS.md`, and deviations that are not due to them in `DEVIATIONS.md`
+(both keep the IDs used here as `Old ID`). Checks that cost hot-path time or reject input the source
 accepts go behind the opt-in `validateinput` cargo feature.
 
 ## Round 1 (2026-12-26)
@@ -113,30 +114,32 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - **.pal aliases:** nesting depth limited to 32 (self-reference overflowed the
   stack); an alias resolving to 0 sequences is an error instead of an assert;
   empty volumes are skipped instead of ending the load (source stopped at the
-  first empty volume, silently giving 0 hits).
+  first empty volume, silently giving 0 hits; DIAMOND-B163).
 - **Taxonomy files:** tables only grow (descending taxids shrank them); taxids
   outside 32 bits are rejected (source wrapped 4294967306 to 10); lineage walks
-  stop at upstream's MAX_LINEAGE=256 with "Path in taxonomy too long" (a cycle
-  looped forever; the port had also used 64 in the LCA, which is now 256).
+  stop at upstream's MAX_LINEAGE=256 with "Path in taxonomy too long" (in the
+  port a cycle looped forever, upstream's walks are bounded; the port had also used 64 in the LCA, which is now 256).
   A mapped taxid absent from nodes.dmp is left out of the output tree instead
   of failing `-f 102` (as upstream). *Kept:* `--taxonlist`/`--taxon-exclude`
   still treat such a taxid as "not in list" where upstream errors.
   *Deferred:* one huge taxid in nodes/names still allocates a table indexed by
-  taxid (up to ~2^31 entries). Revisit with a sparse map or a sanity bound.
+  taxid (up to ~2^31 entries; as upstream, DIAMOND-B168). Revisit with a sparse map or a sanity bound.
 - **blastx -F:** min ORF length is 1 when frameshift is enabled and --min-orf
   is unset (upstream `Config::min_orf_len`); the port used the 20/40 defaults,
   truncating alignments at frameshifts.
 - **blastx --un/--al** keep the full query title.
 - **FileStack** window is max_line_length+1 (round-1 fix rejected a line that
   exactly filled the window).
-- **--tile-size** is parsed as unsigned and 0 is rejected (source hung).
+- **--tile-size** is parsed as unsigned and 0 is rejected (source hung;
+  DIAMOND-B162).
 - **Cascaded clustering `current_ref_block`** (uninitialized upstream) is now 1
   in every round; this reproduces observed upstream output byte-for-byte for
   cluster/deepclust/linclust at -p 1/2 on the audit inputs. The previous
   `round == 1 => 0` diverged when a `_lin` step was round 2. *Revisit* if
   upstream fixes the uninitialized field to a different value.
 - **NaN for --member-cover/--mutual-cover/--approx-id/--id/--query-cover/
-  --subject-cover** is rejected (source: float→int UB; port: silently 0).
+  --subject-cover** is rejected (source: float→int UB; port: silently 0;
+  DIAMOND-B167).
 - `.dmnd` taxonomy name/node counts no longer reserve memory up front.
 
 ### Decisions (kept Rust behavior, documented)
@@ -145,7 +148,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
   swap. Results differ only for edge lists with duplicate pairs.
 - **blastx -F normalized_bitscore/approx_pident:** upstream prints inf/0.0
   in non-blocked frameshift mode (never computed); Rust prints real values
-  (upstream's blocked mode computes them too).
+  (upstream's blocked mode computes them too). DIAMOND-B165 and DIAMOND-B137.
 - **comp-based-stats 5 with --ext full:** upstream errors "Traceback with
   adjusted matrix not supported"; Rust produces the same output as banded.
   *Revisit:* restore the error for strict parity?
@@ -155,7 +158,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
   root finder, FZ-5); only ULP-level FMA differences remain.
 - **Asymmetric custom matrices:** Rust uses M[query][subject] everywhere;
   upstream SWIPE uses M[subject][query] but its ungapped stage M[query][subject]
-  (self-inconsistent). Kept Rust's consistent orientation.
+  (self-inconsistent; DIAMOND-B164). Kept Rust's consistent orientation.
 
 ### Round 2 deep fixes
 - **JSON (-f 104) is valid JSON.** Every record is written with a leading
@@ -251,7 +254,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - **`--max-hsps != 1` alternative-HSP cost:** each round realigns every
   target that found an HSP in the last round (full matrix), often hundreds
   of times for long targets. Upstream does less only because of its alt_hsp
-  copy bug (UPSTREAM_BUGS); upstream with that bug patched (`out.reserve`)
+  copy bug (UPSTREAM_BUGS.md DIAMOND-B077); upstream with that bug patched (`out.reserve`)
   gives the same output as the port. The port's per-row work in the narrow
   traceback kernels was scalar per lane, and late rounds run one lane at a
   time. Fixed by: vectorized flags, substitution profiles and best-cell
@@ -303,7 +306,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - **blastx -F `sseq` printed a query letter for every frameshift (P2-2).**
   Frameshift ops consume no subject letter; `sseq` now skips them and equals
   `full_sseq[sstart-1..send]` (65 of 196 rows on parity2/v1 at -F 15 had an
-  extra letter). This diverges from upstream on purpose (UPSTREAM_BUGS).
+  extra letter). This diverges from upstream on purpose (UPSTREAM_BUGS.md DIAMOND-B081).
 - **Default-build `view` skipped upstream's output-format checks (P2-4).**
   `qqual`/`full_qqual` print `*` (a DAA holds no quality), and taxonomy fields
   and `-f 102` fail with "Taxonomy features are not supported for the DAA
@@ -931,13 +934,13 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - **Queries over 65535 letters** (round6 `long_q.faa` vs `ldb`,
   `--swipe`/`--ext full`): Rust x86 takes 62-73 s, Rust arm64 29-33 s,
   identical output. They run through the scalar path on both
-  architectures. Upstream x86 segfaults on these inputs. Not investigated
-  further here.
+  architectures. Upstream x86 segfaults on these inputs (DIAMOND-B166).
+  Not investigated further here.
 - ~~**Upstream prints nothing for the x10 custom matrix**~~ (`--gapopen 110
   --gapextend 10`) with `--ext full` or `--global-ranking`. *Closed in
   round 8:* the port is right. This is the documented upstream bug
   "Stage-2 ungapped filter: saturated byte scores can never pass a cutoff
-  >= 255" (UPSTREAM_BUGS.md, audit round 2 list). It is not specific to
+  >= 255" (UPSTREAM_BUGS.md DIAMOND-B071, found in round 2). It is not specific to
   `--ext full`/`--global-ranking`: upstream prints 0 rows in default mode
   too. With `--ungapped-evalue 1e8 --short-query-ungapped-bitscore 8`
   (cutoffs < 255) upstream and the port are byte-identical (299 rows).
@@ -1047,7 +1050,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
   byte-identical, and with `--comp-based-stats 0`/`4` there is no
   difference. Rust x86 equals Rust arm64. *Revisit:* making semi-global
   scores batch-independent would change about 10% of `--ext global` rows vs
-  upstream. Recorded in UPSTREAM_BUGS.md.
+  upstream. Recorded in UPSTREAM_BUGS.md, DIAMOND-B108.
 - **Low, not changed:** `Target hits (stage 2)` in `--log` counts seed hits
   (`align/target.rs`), where upstream counts targets (29489 vs 5000 on the
   self search). Log text only; pre-existing.
@@ -1182,7 +1185,7 @@ unchanged.
 - **Semi-global scores are batch-independent (supersedes the round 8
   decision).** Owner policy: a score must not depend on unrelated targets
   in the SIMD batch, on the lane count or on the output fields; upstream's
-  dependence is an upstream bug (UPSTREAM_BUGS.md). Each target scores as
+  dependence is an upstream bug (UPSTREAM_BUGS.md DIAMOND-B108). Each target scores as
   if it were alone in its batch.
   - Where upstream's result does not depend on these things, the port
     matches upstream run on each target alone: `--very-sensitive` 852/852
@@ -1955,7 +1958,7 @@ unit test group.
     upstream abort): the port equals it in 154 and is higher in 18. All 18
     are boundary-gap walks whose reported score is the printed alignment's
     (round 10). It is never lower.
-  - No kernel change. UPSTREAM_BUGS.md (32-bit tier entry) records the
+  - No kernel change. UPSTREAM_BUGS.md (DIAMOND-B112, 32-bit tier) records the
     reproduction. Test: `native_round12_cli`
     `ext_global_large_target_keeps_the_semi_global_alignment` (5942 at
     9-3715 / 1-3786 for four field sets, rescored).
@@ -2806,8 +2809,8 @@ handled separately). Scripts in `work/fix26`.
     `SEQ_MASK` defined, `Sequence::operator[]` already applies
     `letter_mask`). The cause is the arm64 NEON ungapped kernel, which
     scores `SEED_MASK`-flagged target letters 0 in self-searches; upstream
-    x86 gives the port's 240 clusters byte for byte (UPSTREAM_BUGS round
-    21, OF2-4).
+    x86 gives the port's 240 clusters byte for byte (UPSTREAM_BUGS.md
+    DIAMOND-B092, OF2-4).
 
 ### Verification
 - See the per-item checks above.
@@ -3269,19 +3272,38 @@ Findings in `findings21/option-fuzz2.md` (OF2-1..OF2-4) and
   repro (`tests/data/round21/tanq.faa`/`tant.faa`) and the `ql`/`tl` case
   now match upstream for `-c 1/2/4`, `--shapes 2` and `--sensitive`.
   - The remaining chunk dependence is upstream's: the left-most filter does
-    not know about target soft masking (UPSTREAM_BUGS round 21). Decision:
+    not know about target soft masking (see "Design limitation" below). Decision:
     match upstream, not make the port chunk-independent. `-c 4` is the
     default, so a mask-aware filter would change ordinary blastp (motif
     soft masking) and cluster (tantan) results on valid input; the port's
     earlier chunk independence on this repro was a side effect of the wrong
     extension length, not a filter fix.
+  - Design limitation of upstream, shared by the port (moved here from
+    UPSTREAM_BUGS.md, "The left-most seed filter ignores target soft
+    masking"; not listed there as a bug): `search/left_most.h`
+    (`left_most_filter`, `verify_hits`). A hit is dropped when another seed
+    of the current or an earlier shape matches in the ungapped window further
+    left (or, with more than one index chunk, further right in a seed
+    partition of an earlier chunk). The query side is checked against the
+    `SEED_MASK` bits (`~seed_mask(q)`), but the target side is not: when
+    target soft masking (motif, tantan) hid that seed from enumeration, the
+    seed pair the filter relies on was never searched, and the hit is lost.
+    Whether the competing seed lies left (any chunking) or right (chunked
+    only) of the current one depends on `-c`/`--index-chunks`, so the results
+    depend on the chunk count. Reproduction (verified on upstream arm64,
+    `tests/data/round21/tanq.faa`, `tant.faa`; `work/fix31/t3b.sh`): `blastp
+    -q tanq.faa -d tant.faa --masking none --soft-masking tantan
+    --tantan-minMaskProb 0.01 -k 0 -p 1` finds `f5_m2 f5_m0 180` with `-c 1`
+    and nothing with `-c 2`/`-c 4` (also with `--sensitive`); with `-c 4` the
+    competing seed starts at target position 18, inside the target's
+    tantan-masked span.
   - blastx `--tantan-minMaskProb 0.01` on `reads2.fna`: one residue of
     read16 masked differently from upstream arm64; the port equals upstream
     x86 byte for byte at `-c 1` and `-c 4` (arm64 floating-point
     contraction in tantan). Not changed.
 - **OF2-4: cluster/deepclust representative differs from upstream arm64.**
   Cause: upstream's NEON ungapped kernel scores `SEED_MASK`-flagged target
-  letters 0 in self-searches (UPSTREAM_BUGS round 21). The port equals
+  letters 0 in self-searches (UPSTREAM_BUGS.md DIAMOND-B092). The port equals
   upstream x86 on the repro (`f2.faa`), on the round-17 B/J/Z set (240
   clusters, byte-identical for three step settings) and on `db2a.faa` with
   `--tantan-minMaskProb 0.01`. Decision: keep the port (x86 upstream
@@ -3293,7 +3315,7 @@ Findings in `findings21/option-fuzz2.md` (OF2-1..OF2-4) and
   aligns (`--more-sensitive` alone, upstream and port: `ACC037.1`). This is
   the documented `--iterate` wrong-subject bug; no change.
 - **`blastp -f 104 --iterate`:** upstream "Sequence set index out of
-  bounds" verified and added to UPSTREAM_BUGS.md; the port writes the JSON.
+  bounds" verified and added to UPSTREAM_BUGS.md (DIAMOND-B151); the port writes the JSON.
 - **e2 `--ultra-sensitive --max-hsps 0` at `-p 2`:** not a parallelism
   gap. Upstream's user time is twice its real time, but its wall clock per
   query equals the port's on arm64 (q12_0 36.2 vs 37.5 s, qmid 5.4 vs 6.2

@@ -152,7 +152,7 @@ pub(crate) fn self_alignment_scores_with_window(
 /// Query self-alignment score of the HSP's own context. `scores` holds one
 /// value per query context (1 for blastp, 6 frames for blastx), built like
 /// upstream `Block::compute_self_aln`. Upstream output reads the context table
-/// at the query's block id instead (see UPSTREAM_BUGS.md, normalized_bitscore);
+/// at the query's block id instead (see UPSTREAM_BUGS.md DIAMOND-B069, normalized_bitscore);
 /// for blastp both are the same value.
 pub(crate) fn context_self_aln_score(scores: Option<&[f64]>, frame: i32) -> Option<f64> {
     let scores = scores?;

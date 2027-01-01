@@ -1698,7 +1698,7 @@ impl IoErrorOwner {
 /// output must be seekable, start at offset 0 and not be in append mode.
 /// Upstream fails on a pipe only at the end, after writing most of the file
 /// ("Illegal seek" / "Error calling ftell."), and silently writes a corrupt
-/// file with `>>` or when stdout already holds bytes (UPSTREAM_BUGS.md); the
+/// file with `>>` or when stdout already holds bytes (UPSTREAM_BUGS.md DIAMOND-B114); the
 /// port checks before anything is written. Seekability is probed (`lseek`),
 /// so `> /dev/null` works as upstream; terminals are refused.
 pub fn require_seekable_stdout_for_daa() -> std::io::Result<()> {
