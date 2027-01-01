@@ -7,9 +7,10 @@ use super::dmnd::{ReferenceHeader, ReferenceHeader2, CURRENT_DB_VERSION_PROT};
 use super::fasta::{self, FastaRecord};
 use crate::basic::value::OId;
 use crate::basic::value::SequenceType;
+use crate::data::taxid_table::TaxidTable;
 use crate::data::taxon_list::TaxonList;
 use crate::data::taxonomy::ByteTaxonomy;
-use crate::data::taxonomy_nodes::TaxonomyNodes;
+use crate::data::taxonomy_nodes::{write_zeros, TaxonomyNodes};
 use crate::masking::tantan::mask_tantan;
 use crate::util::algo::{ExternalSortIoOptions, ExternalSorter};
 use crate::util::hash::murmurhash3_x64_128;
@@ -686,7 +687,7 @@ impl DmndBuildWriter {
 
         if self.options.taxonnames.is_some() {
             header2.taxon_names_offset = self.writer.stream_position()?;
-            write_string_vector(&mut self.writer, &taxonomy.name)?;
+            write_taxon_names(&mut self.writer, &taxonomy.name)?;
         }
 
         self.writer.flush()?;
@@ -717,13 +718,23 @@ impl DmndBuildWriter {
     }
 }
 
-fn write_string_vector<W: Write, T: AsRef<[u8]>>(writer: &mut W, values: &[T]) -> io::Result<()> {
-    writer.write_all(&(values.len() as u32).to_le_bytes())?;
-    for value in values {
-        writer.write_all(value.as_ref())?;
-        writer.write_all(&[0])?;
-    }
-    Ok(())
+/// Taxids without a name have an empty one.
+fn write_taxon_names<W: Write>(writer: &mut W, names: &TaxidTable<Vec<u8>>) -> io::Result<()> {
+    writer.write_all(&(names.len() as u32).to_le_bytes())?;
+    // Both callbacks of `try_for_each` write.
+    let writer = std::cell::RefCell::new(writer);
+    names.try_for_each(
+        |name| {
+            let mut writer = writer.borrow_mut();
+            writer.write_all(name)?;
+            writer.write_all(&[0])
+        },
+        |gap| {
+            write_zeros(gap as u64, &mut |bytes| {
+                writer.borrow_mut().write_all(bytes)
+            })
+        },
+    )
 }
 
 pub fn build_db(

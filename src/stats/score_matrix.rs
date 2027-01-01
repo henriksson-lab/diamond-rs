@@ -116,6 +116,12 @@ pub fn custom_scores_from_str(
     custom_scores_from_bytes(contents.as_bytes(), mask_score).map_err(|error| error.to_string())
 }
 
+/// Largest gap penalties accepted with a custom matrix. The time and memory
+/// that ALP needs for the statistical parameters grow with them. It fails with
+/// larger ones, after half a minute at best, and with very large ones it does
+/// not finish (upstream bug DIAMOND-B015).
+const MAX_CUSTOM_GAP_PENALTY: i32 = 1_000_000;
+
 /// `stats/score_matrix.cpp::custom_scores`: getline preserves every byte,
 /// comment recognition occurs before alphabet conversion, and the row
 /// stringstream retains its read/write cursors between appended lines.
@@ -753,6 +759,11 @@ impl ScoreMatrix {
         stop_match_score: i32,
         db_letters: u64,
     ) -> Result<Self, String> {
+        if gap_open > MAX_CUSTOM_GAP_PENALTY || gap_extend > MAX_CUSTOM_GAP_PENALTY {
+            return Err(format!(
+                "Gap penalty settings are outside the supported range for a custom scoring matrix (the maximum is {MAX_CUSTOM_GAP_PENALTY})."
+            ));
+        }
         let mut matrix32 = [-128i32; 32 * 32];
         let mut matrix8 = [i8::MIN; 32 * 32];
         for i in 0..AMINO_ACID_COUNT {

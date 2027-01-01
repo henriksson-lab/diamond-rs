@@ -309,7 +309,7 @@ The port requires at least one `1` (round 1).
 - Evidence: reproduced
 - Location: src/search/setup.cpp:304-306
 - Upstream: found in 23d27d1bd210; latest checked: 23d27d1bd210 (2026-12-27); reported: unknown
-- Port: partial
+- Port: fixed
 
 - Affects: `--shape-mask` with weight >= ~18. Impact: resource exhaustion
 - Cause: `src/search/setup.cpp:304-306`. `seedp_bits = bit_length(size^weight - 1) - 32` grows without bound (31 bits for weight 20), and partition arrays of `2^seedp_bits` entries are then allocated.
@@ -324,7 +324,7 @@ A 31-position mask was listed separately before. It is probably the same bug, as
 
 - `--shape-mask 1111111111111111111111111111111` is accepted although the build's `MAX_SHAPE_LEN` is 19, and the search then uses about 35 GB (fuzz2 `b2.sh`, case shape-1111...; where the memory goes was not traced). The port rejects masks other than 0/1 strings of length <= 19 (earlier decision).
 
-The port rejects masks longer than 19 positions, so the two examples here are refused. What remains: masks of up to 19 positions may have any weight, and `seedp_bits` (`src/search/sensitivity.rs`) has no upper limit. Masks of weight 18 and 19 are therefore still accepted and need as much memory as in upstream (round 1, "High-weight masks").
+The port rejects masks longer than 19 positions, so the two examples here are refused. Masks of up to 19 positions are refused if they need more than 24 `seedp_bits`, the value suggested above (`check_shape_weight` in `src/search/sensitivity.rs`). With the reduced alphabet of 10 letters, the largest weight is 16. Weights 17 to 19 get an error that names this maximum. Weight 17 (25 bits) worked before, but took 2 GB with one thread (weight 16: 0.4 GB), and more with each further thread. All built-in shapes have a weight of 5 to 12. `--swipe` does not use the index, so it accepts any weight.
 
 ### DIAMOND-B013: `--band` near `INT_MAX` overflows the band arithmetic
 - Type: integer (CWE-190)
@@ -378,7 +378,7 @@ The port returns the error of the failed open (`src/stats/score_matrix.rs`).
 - Evidence: reproduced
 - Location: src/stats/score_matrix.cpp:186
 - Upstream: found in 23d27d1bd210; latest checked: 23d27d1bd210 (2026-12-26); reported: unknown
-- Port: reproduced
+- Port: fixed
 
 - Affects: `--custom-matrix M --gapopen 11 --gapextend 2147483647`. Impact: hang
 - Cause: `src/stats/score_matrix.cpp:186`. `evaluer.initGapped(...)` is called with unvalidated gap penalties. Its 120 s time-limit argument did not stop it.
@@ -389,7 +389,7 @@ The port returns the error of the failed open (`src/stats/score_matrix.rs`).
 - Expected: a prompt "Gap penalty settings are outside the supported range" or the existing ALP failure message.
 - Suggested fix: range-check gap penalties for custom matrices (e.g. `gap_open + gap_extend` must fit comfortably in `int` and in the DP score width) before calling ALP.
 
-The port has the same problem, judging from its code; this case was not run. `ScoreMatrix::from_custom_scores` (`src/stats/score_matrix.rs`) passes any gap penalties to a translation of the same ALP code, with the same limits of 120 s and 1024 MB, and the time is checked at the same places (`src/stats/sls_alp.rs`, `check_time_function`). `src/commands/dispatch_os.rs` does not check the penalties either. What remains is such a check.
+The port refuses gap penalties above 1,000,000 for custom matrices, before calling ALP (`MAX_CUSTOM_GAP_PENALTY` in `src/stats/score_matrix.rs`). The limit was chosen by running the port: a gap open penalty of 1,000,000 still works, and a gap extension penalty of 65,535, while ALP failed for all tested values above 1,000,000, and for gap extension penalties from 131,072. Those between the largest that works and the limit still give the error message of ALP, after about 30 s.
 
 ### DIAMOND-B016: `--stop-match-score` outside [-128, 127] is truncated to `int8_t`
 - Type: integer (CWE-197)
@@ -608,7 +608,7 @@ The port reports an error (round 1).
 - Evidence: reproduced
 - Location: src/data/fasta/fasta_file.cpp:162-172
 - Upstream: found in 23d27d1bd210; latest checked: 23d27d1bd210 (2026-12-26); reported: unknown
-- Port: partial
+- Port: fixed
 
 - Affects: FASTQ input to any command. Impact: wrong output (malformed input accepted silently; low impact, because quality values are not used)
 - Cause: `src/data/fasta/fasta_file.cpp:162-172`. `FastaFile::read_seq` takes the sequence (field 1) and quality string (field 2) of a FASTQ record without comparing their lengths.
@@ -617,7 +617,7 @@ The port reports an error (round 1).
 - Expected: "Invalid FASTQ format" (or at least a warning).
 - Suggested fix: compare `qual.size()` with `seq.size()` in the FASTQ parser.
 
-The port also accepts such records by default. With the `validateinput` cargo feature, which is off by default, the lengths must be equal (round 1; `src/data/fasta/source_reader.rs`). What remains: a normal build gives no error or warning. This was a choice, as the qualities are not used for alignment.
+In the port this is an error, as for other malformed records: "Malformed FASTQ record on line N", with the line of the header (`src/data/fasta/source_reader.rs`, `src/data/fasta.rs`). Round 1 had put the check behind the `validateinput` cargo feature. Qualities of several lines are still accepted, if their total length is right.
 
 ### DIAMOND-B026: Corrupt or truncated `.seed_idx` crashes `--target-indexed` searches
 - Type: memory (CWE-125)
@@ -1041,13 +1041,13 @@ The port uses `bit_length(max(max_target, 1))` (`src/search/hamming.rs`). It doe
 - Evidence: read
 - Location: src/util/string/string.cpp:127
 - Upstream: found in 23d27d1bd210; latest checked: 23d27d1bd210 (2026-12-26); reported: unknown
-- Port: partial
+- Port: fixed
 
 - Affects: `-M/--memory-limit` and other size options. Impact: undefined behaviour
 - Cause: `src/util/string/string.cpp:127`. `int64_t(n * mult)` is UB when the product exceeds `INT64_MAX` (e.g. `-M 1e300T`). Negative values are also accepted: `cluster -d db.faa -M -1G` runs normally.
 - Suggested fix: reject non-finite, negative or out-of-range products.
 
-In the port the conversion saturates and non-finite numbers are rejected, so there is no undefined behavior (`src/util/string.rs`). A negative `--memory-limit` is rejected in searches and clustering (`src/commands/dispatch_os.rs`). What remains: `realign` and `reassign` still accept a negative `--memory-limit`, `--linclust-chunk-size` may be negative, and too large values are silently reduced to the maximum.
+The port rejects negative and non-finite sizes, and those of 2^63 bytes or more, in `interpret_number_bytes` (`src/util/string.rs`), which reads all options of this kind: `--memory-limit` in searches, clustering, `realign` and `reassign`, and `--linclust-chunk-size`. `reassign` and `recluster` do not use the latter, but check it too.
 
 ### DIAMOND-B043: Custom matrices containing -128 or asymmetric minima corrupt the biased 8-bit tables (x86 AVX2)
 - Type: integer (CWE-190)
@@ -3256,13 +3256,13 @@ Found in audit round 2.
 - Evidence: read
 - Location: src/data/taxonomy_nodes.cpp:51,53, src/data/taxonomy.cpp:72
 - Upstream: found in 23d27d1bd210; latest checked: 23d27d1bd210 (2027-01-01); reported: unknown
-- Port: reproduced
+- Port: partial
 
 - Affects: `makedb` with `--taxonnodes` or `--taxonnames`. Impact: resource exhaustion
 - Cause: the tables are indexed by taxid and resized to `taxid + 1`. One row with a taxid near 2^31 makes them that long. Each element is a parent, a rank or a name, the last one a `std::string`.
 - Suggested fix: use a map, or an upper bound for taxids.
 
-The port also indexes its tables by taxid, without a bound (`src/data/taxonomy_nodes.rs`, `src/data/taxonomy.rs`). It was deferred in round 2. Related bugs are DIAMOND-B060 and DIAMOND-B061.
+The port uses a vector only for taxids below 2^23 (8,388,608), and a map for the others (`src/data/taxid_table.rs`). NCBI taxids are below 4 million, so ordinary taxonomies only use the vector. Taxids up to 2^31 - 1 are still accepted, as some taxonomies have hashes for taxids. The same table is used for databases when they are read, for the taxonomy output fields, and for the parents from BLAST databases, which had the same problem. What remains: the `.dmnd` format has an entry for each taxid up to the largest one (5 bytes for a node, 1 for an empty name). A taxid near 2^31 thus still gives a database of up to 13 GB, as upstream's, which also takes time to read. Related bugs are DIAMOND-B060 and DIAMOND-B061.
 
 Found in audit round 2.
 

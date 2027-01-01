@@ -28,8 +28,9 @@ accepts go behind the opt-in `validateinput` cargo feature.
 - **`--top nan` rejected** everywhere (source accepted NaN in blastp, giving
   empty output). NaN for `--id`/cover options is still accepted (no crash).
 - **Shape masks** must contain only `0`/`1`, at least one `1`, length ≤ 19,
-  at most 64 masks. High-weight masks (≥ ~18) are *not* rejected even though
-  they exhaust memory in both implementations. *Revisit:* cap weight?
+  at most 64 masks. High-weight masks (≥ ~18) were *not* rejected even though
+  they exhaust memory in both implementations. *Later:* weights above 16 are
+  rejected (DIAMOND-B012).
 - **`--stop-match-score` must be -128..127; custom matrix scores -127..127.**
 - **Gap penalties:** only `-1` selects the matrix default (source semantics);
   other negatives are rejected by the parameter lookup like the source.
@@ -82,6 +83,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
 
 ### validateinput feature (opt-in)
 - FASTQ quality length must equal sequence length (source never checks).
+  *Later:* checked in all builds (DIAMOND-B025).
 - `Shape::set_seed*` window-length preconditions asserted in release builds.
 
 - **`--min-query-len` is query-only.** Upstream also filtered reference
@@ -102,6 +104,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
 
 ### Kept as-is (documented, not changed)
 - FASTQ quality length unchecked by default (parity; checked with `validateinput`).
+  *Later:* checked in all builds (DIAMOND-B025).
 - Seed-array fill performs one bounds compare per emitted seed unconditionally
   (soundness of a safe API); not behind `validateinput`.
 - `-b 0` is accepted (as upstream).
@@ -123,7 +126,7 @@ accepts go behind the opt-in `validateinput` cargo feature.
   of failing `-f 102` (as upstream). *Kept:* `--taxonlist`/`--taxon-exclude`
   still treat such a taxid as "not in list" where upstream errors.
   *Deferred:* one huge taxid in nodes/names still allocates a table indexed by
-  taxid (up to ~2^31 entries; as upstream, DIAMOND-B168). Revisit with a sparse map or a sanity bound.
+  taxid (up to ~2^31 entries; as upstream, DIAMOND-B168). *Later:* large taxids are in a map.
 - **blastx -F:** min ORF length is 1 when frameshift is enabled and --min-orf
   is unset (upstream `Config::min_orf_len`); the port used the 20/40 defaults,
   truncating alignments at frameshifts.

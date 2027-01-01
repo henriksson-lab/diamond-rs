@@ -138,19 +138,17 @@ fn quality_and_field_validation_match_source_without_ffi() {
             .arg(&output)
             .output()
             .unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(if name == "multiline-sequence" { 1 } else { 0 })
-        );
-        assert_eq!(
-            std::fs::read(output).unwrap(),
-            std::fs::read(fixtures.join(format!("{name}.tsv"))).unwrap()
-        );
-        if name == "multiline-sequence" {
-            assert!(String::from_utf8_lossy(&result.stderr).ends_with(
-                &source_startup::source_console_text("Error: Malformed FASTQ record\n")
-            ));
-        }
+        assert_eq!(result.status.code(), Some(1));
+        // As upstream's for the multiline sequence; it accepts a short quality
+        // (`short-quality.tsv`, DIAMOND-B025).
+        assert!(std::fs::read(output).unwrap().is_empty());
+        let message = if name == "multiline-sequence" {
+            "Error: Malformed FASTQ record\n"
+        } else {
+            "Error: Malformed FASTQ record on line 1\n"
+        };
+        assert!(String::from_utf8_lossy(&result.stderr)
+            .ends_with(&source_startup::source_console_text(message)));
         assert!(!String::from_utf8_lossy(&result.stderr).contains("C++ FFI"));
     }
     for (fields, extra, expected) in [

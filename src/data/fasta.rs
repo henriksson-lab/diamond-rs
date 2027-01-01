@@ -635,10 +635,14 @@ fn for_each_source_fastq<R: BufRead, F: FnMut(ByteFastaRecord) -> io::Result<()>
             }
         };
         let (id, sequence, quality) = fasta_file::source_fastq_fields(&raw)?;
-        let quality = quality
+        let quality: Vec<u8> = quality
             .into_iter()
             .filter(|byte| !matches!(byte, b'\r' | b'\n'))
             .collect();
+        // The source never checks this (upstream bug DIAMOND-B025).
+        if quality.len() != sequence.len() {
+            return Err(malformed());
+        }
         let sequence = sequence
             .into_iter()
             .map(|byte| {
@@ -1055,12 +1059,26 @@ mod tests {
             parse(b"@q\nARND\n+").unwrap_err().to_string(),
             "Malformed FASTQ record on line 1"
         );
-        parse(b"@q\n@ARND\n+\n!!!!!\n").unwrap();
-        parse(b"@q\n@ARND\nQ\n+\n!!!!!!\n").unwrap();
+        // The source accepts these, although the quality is not as long as
+        // the sequence (DIAMOND-B025).
+        for input in [
+            &b"@q\n@ARND\n+\n!!!!!\n"[..],
+            b"@q\n@ARND\nQ\n+\n!!!!!!\n",
+            b"@q\nARND\n+\n!!!\n",
+            b"@q\nARND\n+\n!!!!!\n",
+            b"@q\nARND\n+\n!!!",
+        ] {
+            assert_eq!(
+                parse(input).unwrap_err().to_string(),
+                "Malformed FASTQ record on line 1"
+            );
+        }
+        parse(b"").unwrap();
+        parse(b"@q\r\nARND\r\n+\r\n!!\r\n!!\r\n@r\nAR\n+\n@+").unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].sequence, [0, 1, 2, 3]);
-        assert_eq!(records[0].quality.as_deref(), Some("!!!!!"));
-        assert_eq!(records[1].quality.as_deref(), Some("Q"));
+        assert_eq!(records[0].quality.as_deref(), Some("!!!!"));
+        assert_eq!(records[1].quality.as_deref(), Some("@+"));
     }
 
     #[test]

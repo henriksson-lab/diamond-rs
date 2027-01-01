@@ -69,7 +69,7 @@ mcl = ["extra"]
 # Production builds keep trimming enabled.
 disable-malloc-trim = []
 # Extra validation that costs time on hot paths or rejects malformed input the
-# source accepted (e.g. FASTQ quality length, residue codes in databases).
+# source accepted (e.g. residue codes in databases).
 # Off by default so default builds keep source performance and behavior.
 validateinput = []
 

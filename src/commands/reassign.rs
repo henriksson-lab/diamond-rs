@@ -595,6 +595,10 @@ pub(crate) fn parse_options_with_startup_os(
                 &memory.borrow(),
             ))? as u64)
         };
+        // Not used here, but checked as in the other clustering commands.
+        errors.capture(crate::util::string::interpret_number_bytes(
+            &linclust_chunk_size.borrow(),
+        ))?;
         let extension_name = extension.borrow().clone();
         let extension = if extension.borrow().is_empty() {
             None
@@ -621,7 +625,7 @@ pub(crate) fn parse_options_with_startup_os(
         search.max_target_seqs = 1;
         search.tuning.setup.aln_out = alignment_output.borrow().clone();
         // These options affect other workflows, not reassignment's edge stream.
-        let _ = (no_auto_append, no_parse_seqids, linclust_chunk_size);
+        let _ = (no_auto_append, no_parse_seqids);
         let cascaded = crate::cluster::cascaded::CascadedConfig {
             matrix: search.matrix.clone(),
             gap_open: search.gap_open,

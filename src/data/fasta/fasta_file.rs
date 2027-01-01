@@ -941,6 +941,29 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// DIAMOND-B025
+    #[test]
+    fn fastq_quality_must_be_as_long_as_the_sequence() {
+        let path = temp("quality-length.fq");
+        for (bytes, line) in [
+            (&b"@a\nARND\n+\n!!!\n"[..], 1),
+            (b"@a\nARND\n+\n!!!!!\n", 1),
+            (b"@a\r\nARND\r\n+\r\n!!!!\r\n@b\r\nRR\r\n+\r\n!\r\n", 5),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut file = FastaFile::open(std::slice::from_ref(&path), Default::default()).unwrap();
+            if line > 1 {
+                assert_eq!(file.read_seq().unwrap().unwrap().id, "a");
+            }
+            assert_eq!(
+                file.read_seq().unwrap_err(),
+                format!("Malformed FASTQ record on line {line}")
+            );
+            file.close().unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn source_fastq_schema_and_multiline_quality_use_three_fields() {
         let path = temp("source-fastq-quality.fq");

@@ -224,9 +224,8 @@ impl RecordReader {
                     .into_iter()
                     .filter(|byte| !matches!(byte, b'\n' | b'\r'))
                     .collect();
-                // The source never checks the quality string length (quality
-                // is not used for alignment), so only reject it on request.
-                if cfg!(feature = "validateinput") && quality.len() != sequence.len() {
+                // The source never checks this (upstream bug DIAMOND-B025).
+                if quality.len() != sequence.len() {
                     return Err(malformed());
                 }
                 Ok(Some(RawRecord {

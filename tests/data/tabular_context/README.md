@@ -37,8 +37,9 @@ Compatibility decisions:
   between multiple HSPs of the first target, leaves string content unescaped,
   and has inconsistent taxonomy quoting/separators. These behaviors are
   deliberately preserved; these fixtures are not generally valid JSON.
-- The short-quality source fixture requests only `full_qqual`, for which the
-  source output is defined. Slicing `qqual` beyond the quality allocation in
+- Source accepts the short-quality fixture, and `short-quality.tsv` is its
+  output for `full_qqual`. Rust rejects it as malformed (DIAMOND-B025 in
+  `UPSTREAM_BUGS.md`). Slicing `qqual` beyond the quality allocation in
   C++ is undefined; Rust explicitly clamps both slice bounds. Unit tests
   check this safe behavior without claiming byte parity for undefined reads.
 - Four unaligned callback errors preserve the source's empty small output

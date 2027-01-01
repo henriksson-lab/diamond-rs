@@ -11,6 +11,7 @@ use crate::data::blastdb::volume::{
     build_title_bytes, BlastDefLine, BlastVolume, ByteBlastDefLine, DbFilter, Pal, RawChunk,
     SequenceFileFlags,
 };
+use crate::data::taxid_table::TaxidTable;
 use crate::data::taxonomy::Rank;
 use crate::util::io::source_c_path;
 #[cfg(test)]
@@ -198,7 +199,7 @@ pub struct BlastDB {
     oid: u64,
     long_seqids: bool,
     flags: SequenceFileFlags,
-    parent_cache: Vec<TaxId>,
+    parent_cache: TaxidTable<TaxId>,
     extra_names: HashMap<TaxId, Vec<u8>>,
     volumes: BTreeMap<u64, PathBuf>,
     io_errors: crate::util::io::IoErrorOwner,
@@ -249,7 +250,7 @@ impl BlastDB {
             oid: 0,
             long_seqids: false,
             flags,
-            parent_cache: Vec::new(),
+            parent_cache: TaxidTable::new(TaxId::MIN),
             extra_names: HashMap::new(),
             volumes: BTreeMap::new(),
             io_errors: errors.clone(),
@@ -340,7 +341,7 @@ impl BlastDB {
                     )
                 }))?;
             let max_id = connection.max_taxid()?;
-            db.parent_cache = vec![TaxId::MIN; max_id as usize + 1];
+            db.parent_cache.grow(max_id as usize + 1);
             db.taxon_db = Some(connection);
         }
 
@@ -1109,7 +1110,7 @@ impl BlastDB {
             .expect("taxonomy cache exists without an SQLite database")
             .parent(taxid)
             .expect("failed to query parent taxid");
-        self.parent_cache[taxid as usize] = result;
+        self.parent_cache.set(taxid, result);
         result
     }
 

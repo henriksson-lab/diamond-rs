@@ -495,7 +495,17 @@ pub fn interpret_number_bytes(s: &[u8]) -> std::io::Result<i64> {
     if at != s.len() {
         return Err(diagnostic(b"Invalid number format: ", s, b""));
     }
-    Ok((n.unwrap_or(0.0) * mult) as i64)
+    let size = n.unwrap_or(0.0) * mult;
+    // The source converts such values to int64 (undefined behavior) and accepts
+    // negative sizes (upstream bug DIAMOND-B042). `i64::MAX as f64` is 2^63.
+    if size < 0.0 || size >= i64::MAX as f64 {
+        return Err(diagnostic(
+            b"Size is out of range: ",
+            s,
+            b". It must not be negative, and must be less than 2^63 bytes",
+        ));
+    }
+    Ok(size as i64)
 }
 
 /// Canonical byte overload of Source Util::String::tokenize(const char*,...).
@@ -1329,6 +1339,17 @@ mod tests {
         assert_eq!(
             crate::util::io::RawDiagnosticError::find(&error).unwrap(),
             b"Invalid number format: 2K\xff"
+        );
+        // DIAMOND-B042
+        for size in [&b"-1G"[..], b"-1e-9K", b"9223372036854776K", b"1e300T"] {
+            let error = interpret_number_bytes(size).unwrap_err().to_string();
+            assert!(error.starts_with("Size is out of range: "), "{error}");
+        }
+        assert_eq!(interpret_number_bytes(b"0G").unwrap(), 0);
+        assert_eq!(interpret_number_bytes(b"-0G").unwrap(), 0);
+        assert_eq!(
+            interpret_number_bytes(b"9.2e6T").unwrap(),
+            9_200_000_000_000_000_000
         );
         // Numeric extraction failed before EOF: c remains its initialized NUL,
         // and the Source main's what() C string stops at that byte.

@@ -440,16 +440,7 @@ fn soft_masking(options: &Options) -> io::Result<crate::masking::MaskingAlgo> {
 fn memory_limit(options: &Options) -> io::Result<u64> {
     match options.raw("memory-limit")? {
         None => Ok(DEFAULT_NATIVE_MEMORY_LIMIT),
-        Some(value) => {
-            let size = crate::util::string::interpret_number_bytes(&value)?;
-            u64::try_from(size).map_err(|_| {
-                raw_error(
-                    b"invalid --memory-limit '",
-                    &value,
-                    b"': value is out of range",
-                )
-            })
-        }
+        Some(value) => Ok(crate::util::string::interpret_number_bytes(&value)? as u64),
     }
 }
 pub(crate) fn parse_native_blastp_config_os(

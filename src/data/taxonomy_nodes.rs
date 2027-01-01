@@ -3,6 +3,7 @@
 
 use crate::basic::value::TaxId;
 use crate::data::blastdb::taxdmp::read_nodes_dmp_bytes_io_path;
+use crate::data::taxid_table::TaxidTable;
 use crate::util::io::{Deserializer, IoResult, Serializer, StreamEntity};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -223,11 +224,11 @@ impl std::fmt::Display for Rank {
     }
 }
 
-/// Parent and rank arrays indexed directly by NCBI taxonomy id.
+/// Parent and rank tables indexed by NCBI taxonomy id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaxonomyNodes {
-    pub(crate) parent: Vec<TaxId>,
-    pub(crate) rank: Vec<Rank>,
+    pub(crate) parent: TaxidTable<TaxId>,
+    pub(crate) rank: TaxidTable<Rank>,
 }
 
 impl TaxonomyNodes {
@@ -272,17 +273,10 @@ impl TaxonomyNodes {
                 ));
             }
             let rank = Rank::parse_bytes(rank_name)?;
-            let index = taxid as usize;
-            // Grow only: the source's resize(taxid + 1) shrank the tables
-            // when a later row had a smaller taxid.
-            if index >= nodes.parent.len() {
-                nodes.parent.resize(index + 1, 0);
-            }
-            nodes.parent[index] = parent;
-            if index >= nodes.rank.len() {
-                nodes.rank.resize(index + 1, Rank::None);
-            }
-            nodes.rank[index] = rank;
+            // The source's resize(taxid + 1) shrank its tables when a later
+            // row had a smaller taxid.
+            nodes.parent.set(taxid, parent);
+            nodes.rank.set(taxid, rank);
             Ok(())
         };
         if let Some(buffer) = source_buffer {
@@ -301,64 +295,87 @@ impl TaxonomyNodes {
         input: &mut Deserializer<S>,
         db_build: u32,
     ) -> IoResult<Self> {
-        let count = input.read_value::<u32>()? as usize;
-        // File-provided count: cap the reservation (reads fail on truncation).
-        let mut parent = Vec::with_capacity(count.min(1 << 20));
-        for _ in 0..count {
-            parent.push(input.read_i32()?);
-        }
+        Self::read(db_build, |bytes| input.read_exact(bytes))
+    }
 
-        let mut rank = Vec::new();
+    /// `from_deserializer` with a function that fills its whole argument.
+    pub(crate) fn read(
+        db_build: u32,
+        mut read_exact: impl FnMut(&mut [u8]) -> IoResult<()>,
+    ) -> IoResult<Self> {
+        let mut count = [0; 4];
+        read_exact(&mut count)?;
+        let count = u32::from_le_bytes(count) as usize;
+        let mut buffer = [0u8; 1 << 14];
+        let mut nodes = Self::default();
+        let mut left = count;
+        while left > 0 {
+            let n = left.min(buffer.len() / 4);
+            let bytes = &mut buffer[..n * 4];
+            read_exact(bytes)?;
+            for &parent in bytes.as_chunks().0 {
+                nodes.parent.push(i32::from_le_bytes(parent));
+            }
+            left -= n;
+        }
         if db_build >= 131 {
-            let mut raw = vec![0u8; parent.len()];
-            input.read_exact(&mut raw)?;
-            rank.reserve(raw.len());
-            for value in raw {
-                rank.push(Rank::from_index(value as usize).unwrap_or(Rank::None));
+            left = count;
+            while left > 0 {
+                let n = left.min(buffer.len());
+                let bytes = &mut buffer[..n];
+                read_exact(bytes)?;
+                for &rank in bytes.iter() {
+                    nodes
+                        .rank
+                        .push(Rank::from_index(rank as usize).unwrap_or(Rank::None));
+                }
+                left -= n;
             }
         }
-        Ok(Self { parent, rank })
+        Ok(nodes)
     }
 
     /// Matches `TaxonomyNodes::save`'s binary representation.
     pub fn save<S: StreamEntity>(&self, out: &mut Serializer<S>) -> IoResult<()> {
-        out.write_value(self.parent.len() as u32)?;
-        for &parent in &self.parent {
-            out.write_i32(parent)?;
-        }
-        for &rank in &self.rank {
-            out.write_raw(&[rank as u8])?;
-        }
-        Ok(())
+        self.write(|bytes| out.write_raw(bytes))
     }
 
     /// Write the exact `TaxonomyNodes::save` database representation to a
     /// standard Rust writer. New databases always contain the rank byte for
     /// every parent entry (database build >= 131).
     pub fn write_to<W: Write>(&self, out: &mut W) -> io::Result<()> {
-        out.write_all(&(self.parent.len() as u32).to_le_bytes())?;
-        for &parent in &self.parent {
-            out.write_all(&parent.to_le_bytes())?;
-        }
-        for &rank in &self.rank {
-            out.write_all(&[rank as u8])?;
-        }
-        Ok(())
+        self.write(|bytes| out.write_all(bytes))
+    }
+
+    /// The format has one entry for each taxid up to the largest one. Those
+    /// of unset taxids are zero.
+    fn write<E>(&self, mut write_all: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        write_all(&(self.parent.len() as u32).to_le_bytes())?;
+        // Both callbacks of `try_for_each` write.
+        let write_all = std::cell::RefCell::new(&mut write_all);
+        self.parent.try_for_each(
+            |parent| (*write_all.borrow_mut())(&parent.to_le_bytes()),
+            |gap| write_zeros(gap as u64 * 4, &mut **write_all.borrow_mut()),
+        )?;
+        self.rank.try_for_each(
+            |&rank| (*write_all.borrow_mut())(&[rank as u8]),
+            |gap| write_zeros(gap as u64, &mut **write_all.borrow_mut()),
+        )
     }
 
     pub fn get_parent(&self, taxid: TaxId) -> Result<TaxId, String> {
-        if taxid < 0 || taxid as usize >= self.parent.len() {
-            return Err(format!("No taxonomy node found for taxon id {taxid}"));
-        }
-        Ok(self.parent[taxid as usize])
+        usize::try_from(taxid)
+            .ok()
+            .and_then(|index| self.parent.get(index))
+            .copied()
+            .ok_or_else(|| format!("No taxonomy node found for taxon id {taxid}"))
     }
 
     pub fn rank(&self, taxid: TaxId) -> i32 {
-        if taxid < 0 || taxid as usize >= self.rank.len() {
-            -1
-        } else {
-            self.rank[taxid as usize] as i32
-        }
+        usize::try_from(taxid)
+            .ok()
+            .and_then(|index| self.rank.get(index))
+            .map_or(-1, |&rank| rank as i32)
     }
 
     /// Test whether `query` or one of its ancestors is in `filter`.
@@ -407,11 +424,11 @@ impl TaxonomyNodes {
         self.parent.is_empty()
     }
 
-    pub fn parents(&self) -> &[TaxId] {
+    pub fn parents(&self) -> &TaxidTable<TaxId> {
         &self.parent
     }
 
-    pub fn ranks(&self) -> &[Rank] {
+    pub fn ranks(&self) -> &TaxidTable<Rank> {
         &self.rank
     }
 
@@ -419,11 +436,34 @@ impl TaxonomyNodes {
     /// report, exposed without coupling storage to global logging streams.
     pub fn rank_counts(&self) -> [usize; Rank::COUNT] {
         let mut counts = [0; Rank::COUNT];
-        for &rank in &self.rank {
-            counts[rank as usize] += 1;
-        }
+        let mut unset = 0;
+        let Ok(()) = self.rank.try_for_each(
+            |&rank| {
+                counts[rank as usize] += 1;
+                Ok::<_, std::convert::Infallible>(())
+            },
+            |gap| {
+                unset += gap;
+                Ok(())
+            },
+        );
+        counts[Rank::None as usize] += unset;
         counts
     }
+}
+
+/// Write `count` zero bytes: the database entries of taxids without a value.
+pub(crate) fn write_zeros<E>(
+    mut count: u64,
+    write_all: &mut dyn FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    const ZEROS: [u8; 1 << 14] = [0; 1 << 14];
+    while count > 0 {
+        let n = count.min(ZEROS.len() as u64);
+        write_all(&ZEROS[..n as usize])?;
+        count -= n;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -505,8 +545,8 @@ mod tests {
     #[test]
     fn save_load_layout_and_legacy_rank_gate_match_cpp() {
         let nodes = TaxonomyNodes {
-            parent: vec![0, 1, 1, 2],
-            rank: vec![Rank::None, Rank::None, Rank::Superkingdom, Rank::Species],
+            parent: vec![0, 1, 1, 2].into(),
+            rank: vec![Rank::None, Rank::None, Rank::Superkingdom, Rank::Species].into(),
         };
         let mut output = Serializer::new(VecStream::new());
         nodes.save(&mut output).unwrap();
@@ -528,7 +568,7 @@ mod tests {
     #[test]
     fn parent_rank_containment_and_counts_cover_header_api() {
         let nodes = TaxonomyNodes {
-            parent: vec![0, 1, 1, 2, 3, 0],
+            parent: vec![0, 1, 1, 2, 3, 0].into(),
             rank: vec![
                 Rank::None,
                 Rank::None,
@@ -536,7 +576,8 @@ mod tests {
                 Rank::Phylum,
                 Rank::Species,
                 Rank::None,
-            ],
+            ]
+            .into(),
         };
         assert_eq!(nodes.get_parent(4), Ok(3));
         assert_eq!(

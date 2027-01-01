@@ -5,7 +5,7 @@ use crate::config::Sensitivity;
 use crate::masking::MaskingAlgo;
 use crate::stats::score_matrix::{CutoffTable, ScoreMatrix};
 use crate::util::enum_utils::FlagBits;
-use crate::util::math::{bit_length, power};
+use crate::util::math::bit_length;
 
 pub const SINGLE_INDEXED_SEED_SPACE_MAX_COVERAGE: f64 = 0.15;
 
@@ -720,10 +720,20 @@ fn left_most_filter_active(minimizer_window: i32, sketch_size: i32, input: &Setu
 /// Refuse a `--shape-mask` ending in '0' for a search round that runs the
 /// left-most filter (see `check_shape_codes_for_left_most`). Cheap: resolves
 /// only the minimizer window and sketch size, so callers can validate every
-/// iterate round before any work starts.
+/// iterate round before any work starts. Also refuses shapes of a too high
+/// weight (see `check_shape_weight`).
 pub fn check_shape_mask_for_round(sens: Sensitivity, input: &SetupSearchInput) -> Result<(), String> {
     if input.contiguous_seed_mode || input.shape_mask.is_empty() {
         return Ok(());
+    }
+    if !input.swipe_all {
+        let reduction = Reduction::default_reduction();
+        // Other errors in the masks are reported by `setup_search`.
+        if let Ok(shapes) =
+            ShapeConfig::from_codes_bytes(&input.shape_mask, input.shapes, &reduction)
+        {
+            check_shape_weight(shapes[0].weight, &reduction)?;
+        }
     }
     let traits = get_traits(sens);
     let minimizer_window = input
@@ -833,6 +843,9 @@ pub fn setup_search_with_io_owner(
         crate::basic::shape_config::check_shape_codes_for_left_most(&shape_codes, input.shapes)?;
     }
     let reduction = Reduction::default_reduction();
+    if !input.swipe_all {
+        check_shape_weight(shapes[0].weight, &reduction)?;
+    }
     if (input.lin_stage1_target || input.lin_stage1_query || input.lin_stage1_combo)
         && shapes[0].weight < 10
     {
@@ -931,6 +944,34 @@ pub fn setup_search_with_io_owner(
 /// count, but memory and time scale with it (seed partitions = 2^seedp_bits).
 pub const MAX_INDEX_CHUNKS: u32 = 1024;
 
+/// Largest number of seed partition bits that a shape may need. Each thread
+/// has tables of 2^bits entries; more than this takes tens of GB (upstream bug
+/// DIAMOND-B012, which suggests this value). It allows weights of up to 16,
+/// while those of the built-in shapes are at most 12.
+const MAX_SEED_SPACE_BITS: i32 = 24;
+
+/// Partition bits needed for the part of the seed that `SeedOffset` cannot hold.
+fn seed_space_bits(shape_weight: i32, reduction: &Reduction) -> i32 {
+    let seed_space = (reduction.size() as u64)
+        .checked_pow(shape_weight as u32)
+        .map_or(u64::MAX, |seeds| seeds - 1);
+    bit_length(seed_space) - std::mem::size_of::<SeedOffset>() as i32 * 8
+}
+
+/// Refuse shapes whose seed space exceeds what the index supports.
+fn check_shape_weight(weight: i32, reduction: &Reduction) -> Result<(), String> {
+    if seed_space_bits(weight, reduction) <= MAX_SEED_SPACE_BITS {
+        return Ok(());
+    }
+    let max = (1..weight)
+        .rev()
+        .find(|&w| seed_space_bits(w, reduction) <= MAX_SEED_SPACE_BITS)
+        .unwrap_or(0);
+    Err(format!(
+        "Seed shapes with {weight} positions set to 1 are not supported, because the seed index would be too large (the maximum is {max})."
+    ))
+}
+
 /// Matches C++ `Search::seedp_bits(int, int, int, const Reduction&)`.
 pub fn seedp_bits(
     shape_weight: i32,
@@ -938,9 +979,7 @@ pub fn seedp_bits(
     index_chunks: i32,
     reduction: &Reduction,
 ) -> i32 {
-    let seed_space = power(reduction.size() as i64, shape_weight as i64).saturating_sub(1) as u64;
-    let seed_offset_bits = std::mem::size_of::<SeedOffset>() as i32 * 8;
-    let by_seed_space = bit_length(seed_space) - seed_offset_bits;
+    let by_seed_space = seed_space_bits(shape_weight, reduction);
     let by_threads = bit_length((threads as i64 * 4 * index_chunks as i64 - 1) as u64);
     by_seed_space.max(by_threads).max(10)
 }
@@ -1012,6 +1051,49 @@ mod tests {
         assert_eq!(seedp_bits(4, 1, 1, &reduction), 10);
         assert_eq!(seedp_bits(4, 64, 4, &reduction), 10);
         assert_eq!(seedp_bits(4, 1024, 4, &reduction), 14);
+    }
+
+    /// DIAMOND-B012. Every built-in shape must stay far below the limit.
+    #[test]
+    fn only_shapes_of_a_too_high_weight_are_refused() {
+        let reduction = Reduction::default_reduction();
+        for sens in [
+            Sensitivity::Faster,
+            Sensitivity::Fast,
+            Sensitivity::Default,
+            Sensitivity::Linclust40,
+            Sensitivity::Linclust20,
+            Sensitivity::Shapes6x10,
+            Sensitivity::Shapes30x10,
+            Sensitivity::MidSensitive,
+            Sensitivity::Sensitive,
+            Sensitivity::MoreSensitive,
+            Sensitivity::VerySensitive,
+            Sensitivity::UltraSensitive,
+        ] {
+            for code in get_shape_codes(sens) {
+                let weight = code.bytes().filter(|&c| c == b'1').count() as i32;
+                assert!(weight <= 12, "{sens:?} {code}");
+                assert_eq!(check_shape_weight(weight, &reduction), Ok(()));
+            }
+        }
+        for weight in 1..=16 {
+            assert_eq!(check_shape_weight(weight, &reduction), Ok(()));
+        }
+        for weight in 17..=crate::util::algo::MAX_SHAPE_LEN {
+            let input = SetupSearchInput {
+                shape_mask: vec![vec![b'1'; weight]],
+                ..Default::default()
+            };
+            let error = check_shape_mask_for_round(Sensitivity::Default, &input).unwrap_err();
+            assert!(error.contains("(the maximum is 16)"), "{error}");
+            // Without an index the shape does not matter.
+            let input = SetupSearchInput {
+                swipe_all: true,
+                ..input
+            };
+            assert_eq!(check_shape_mask_for_round(Sensitivity::Default, &input), Ok(()));
+        }
     }
 
     #[test]

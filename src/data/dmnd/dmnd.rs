@@ -2,11 +2,12 @@
 //! `diamond/src/data/dmnd/dmnd.{h,cpp}`.
 
 use crate::basic::value::{Letter, Loc, OId, SequenceType, TaxId, DELIMITER_LETTER};
+use crate::data::taxid_table::TaxidTable;
 use crate::data::taxon_list::TaxonList;
 use crate::data::taxonomy_nodes::TaxonomyNodes;
-use crate::util::io::{Deserializer, VecStream};
+use crate::util::io::IoError;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Magic number identifying a DIAMOND database file.
@@ -643,7 +644,7 @@ pub struct DatabaseFile {
         Option<std::sync::Arc<crate::data::accession_spool::AccessionSpool>>,
     taxon_list: Option<TaxonList>,
     taxon_nodes: Option<TaxonomyNodes>,
-    taxon_scientific_names: Vec<Vec<u8>>,
+    taxon_scientific_names: TaxidTable<Vec<u8>>,
 }
 
 impl DatabaseFile {
@@ -791,7 +792,7 @@ impl DatabaseFile {
             accession_spool: None,
             taxon_list: None,
             taxon_nodes: None,
-            taxon_scientific_names: Vec::new(),
+            taxon_scientific_names: TaxidTable::default(),
         };
         db.validate_requested_metadata(options, require_ranks)
             .map_err(io::Error::other)?;
@@ -856,7 +857,7 @@ impl DatabaseFile {
             self.file
                 .seek(SeekFrom::Start(self.header2.taxon_names_offset))
                 .map_err(|e| e.to_string())?;
-            self.taxon_scientific_names = read_string_vector(&mut self.file)?;
+            self.taxon_scientific_names = read_taxon_names(&mut self.file)?;
         }
         if options.load_taxon_nodes {
             self.file
@@ -868,19 +869,24 @@ impl DatabaseFile {
                 .checked_sub(self.header2.taxon_nodes_offset)
                 .filter(|_| self.header2.taxon_nodes_offset < file_len)
                 .ok_or_else(|| "Unexpected end of input.".to_string())?;
-            let mut data = vec![0; size as usize];
-            self.file.read_exact(&mut data).map_err(|e| e.to_string())?;
-            let mut input = Deserializer::new(VecStream::from_vec(data));
+            let mut left = size;
             self.taxon_nodes = Some(
-                TaxonomyNodes::from_deserializer(&mut input, self.ref_header.build)
-                    .map_err(|e| e.to_string())?,
+                TaxonomyNodes::read(self.ref_header.build, |bytes| {
+                    left = left
+                        .checked_sub(bytes.len() as u64)
+                        .ok_or(IoError::EndOfStream)?;
+                    self.file
+                        .read_exact(bytes)
+                        .map_err(|error| IoError::Other(error.to_string()))
+                })
+                .map_err(|e| e.to_string())?,
             );
         }
         if !self.file.get_ref().source_profile() && options.load_taxon_scientific_names {
             self.file
                 .seek(SeekFrom::Start(self.header2.taxon_names_offset))
                 .map_err(|e| e.to_string())?;
-            self.taxon_scientific_names = read_string_vector(&mut self.file)?;
+            self.taxon_scientific_names = read_taxon_names(&mut self.file)?;
         }
         if options.load_lengths {
             self.seq_length = (0..self.ref_header.sequences)
@@ -1522,26 +1528,38 @@ fn metadata_end(offset: u64, header2: &ReferenceHeader2, file_len: u64) -> u64 {
     .unwrap_or(file_len)
 }
 
-fn read_string_vector<R: Read>(reader: &mut R) -> Result<Vec<Vec<u8>>, String> {
+/// Names that end with a NUL byte, one for each taxid. Most are empty.
+fn read_taxon_names<R: BufRead>(reader: &mut R) -> Result<TaxidTable<Vec<u8>>, String> {
     let mut count = [0; 4];
     reader.read_exact(&mut count).map_err(|e| e.to_string())?;
     let count = u32::from_le_bytes(count) as usize;
-    // The count comes from the file: cap the up-front reservation and let
-    // the reads fail on a truncated file instead of reserving ~100 GB.
-    let mut strings = Vec::with_capacity(count.min(1 << 20));
-    for _ in 0..count {
-        let mut bytes = Vec::new();
-        loop {
-            let mut byte = [0];
-            reader.read_exact(&mut byte).map_err(|e| e.to_string())?;
-            if byte[0] == 0 {
+    let mut names = TaxidTable::default();
+    let mut name = Vec::new();
+    while names.len() < count {
+        let bytes = reader.fill_buf().map_err(|e| e.to_string())?;
+        if bytes.is_empty() {
+            // The message of `read_exact`.
+            return Err("failed to fill whole buffer".to_string());
+        }
+        let mut used = 0;
+        for &byte in bytes {
+            used += 1;
+            if byte != 0 {
+                name.push(byte);
+                continue;
+            }
+            if name.is_empty() {
+                names.grow(names.len() + 1);
+            } else {
+                names.push(std::mem::take(&mut name));
+            }
+            if names.len() == count {
                 break;
             }
-            bytes.push(byte[0]);
         }
-        strings.push(bytes);
+        reader.consume(used);
     }
-    Ok(strings)
+    Ok(names)
 }
 
 pub struct SeqLengthIterator {

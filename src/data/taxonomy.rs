@@ -1,5 +1,6 @@
 use crate::basic::value::TaxId;
 use crate::data::blastdb::taxdmp::read_names_dmp_path;
+use crate::data::taxid_table::TaxidTable;
 
 /// Upstream `MAX_LINEAGE`: longest walk to the root before a nodes.dmp
 /// cycle is assumed.
@@ -11,7 +12,7 @@ pub use crate::data::taxonomy_nodes::{Rank, TaxonomyNodes};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Taxonomy<N = String> {
-    pub name: Vec<N>,
+    pub name: TaxidTable<N>,
 }
 
 impl Taxonomy {
@@ -63,11 +64,7 @@ impl Taxonomy {
             buffer_size,
             |id, name| {
                 if id >= 0 {
-                    let index = id as usize;
-                    if index >= self.name.len() {
-                    self.name.resize(index + 1, String::new());
-                }
-                    self.name[index] = name.to_owned();
+                    self.name.set(id, name.to_owned());
                     count += 1;
                 }
             },
@@ -79,11 +76,7 @@ impl Taxonomy {
         let mut n = 0usize;
         read_names_dmp_path(file_name, |id, name| {
             if id >= 0 {
-                let i = id as usize;
-                if i >= self.name.len() {
-                    self.name.resize(i + 1, String::new());
-                }
-                self.name[i] = name.to_string();
+                self.name.set(id, name.to_string());
                 n += 1;
             }
         })
@@ -116,11 +109,7 @@ impl ByteTaxonomy {
             buffer_size,
             |id, name| {
                 if id >= 0 {
-                    let index = id as usize;
-                    if index >= self.name.len() {
-                    self.name.resize(index + 1, Vec::new());
-                }
-                    self.name[index] = name.to_vec();
+                    self.name.set(id, name.to_vec());
                     count += 1;
                 }
             },
@@ -139,19 +128,25 @@ pub struct TaxonomyNode<N = String> {
 }
 
 /// Taxonomy tree for taxonomic classification.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TaxonomyTree {
     nodes: Vec<TaxonomyNode<Vec<u8>>>,
-    parent_map: Vec<TaxId>, // index by taxid, value is parent taxid
+    parent_map: TaxidTable<TaxId>, // index by taxid, value is parent taxid
     // Index by taxid: position in `nodes` of the first node with that taxid
     // (`NO_NODE` if none), and of the first such node with a non-empty name.
     // Upstream keeps rank/name vectors indexed by taxid; a linear scan of
     // `nodes` per lookup made the taxonomy output fields O(rows x taxa).
-    node_index: Vec<u32>,
-    named_index: Vec<u32>,
+    node_index: TaxidTable<u32>,
+    named_index: TaxidTable<u32>,
 }
 
 const NO_NODE: u32 = u32::MAX;
+
+impl Default for TaxonomyTree {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
 
 impl TaxonomyTree {
     pub fn new() -> Self {
@@ -163,9 +158,9 @@ impl TaxonomyTree {
     pub const fn empty() -> Self {
         Self {
             nodes: Vec::new(),
-            parent_map: Vec::new(),
-            node_index: Vec::new(),
-            named_index: Vec::new(),
+            parent_map: TaxidTable::new(0),
+            node_index: TaxidTable::new(NO_NODE),
+            named_index: TaxidTable::new(NO_NODE),
         }
     }
 
@@ -179,33 +174,21 @@ impl TaxonomyTree {
         });
     }
     pub fn add_node_bytes(&mut self, node: TaxonomyNode<Vec<u8>>) {
-        let taxid = node.taxid as usize;
-        if taxid >= self.parent_map.len() {
-            self.parent_map.resize(taxid + 1, 0);
-        }
-        self.parent_map[taxid] = node.parent;
-        if taxid >= self.node_index.len() {
-            self.node_index.resize(taxid + 1, NO_NODE);
-            self.named_index.resize(taxid + 1, NO_NODE);
-        }
+        let taxid = node.taxid;
+        self.parent_map.set(taxid, node.parent);
         let pos = u32::try_from(self.nodes.len()).expect("too many taxonomy nodes");
-        if self.node_index[taxid] == NO_NODE {
-            self.node_index[taxid] = pos;
+        if Self::lookup(&self.node_index, taxid).is_none() {
+            self.node_index.set(taxid, pos);
         }
-        if self.named_index[taxid] == NO_NODE && !node.name.is_empty() {
-            self.named_index[taxid] = pos;
+        if Self::lookup(&self.named_index, taxid).is_none() && !node.name.is_empty() {
+            self.named_index.set(taxid, pos);
         }
         self.nodes.push(node);
     }
 
     /// Get the parent taxid.
     pub fn parent(&self, taxid: TaxId) -> TaxId {
-        let idx = taxid as usize;
-        if idx < self.parent_map.len() {
-            self.parent_map[idx]
-        } else {
-            0
-        }
+        self.parent_map.get(taxid as usize).copied().unwrap_or(0)
     }
 
     /// Get the lineage (path to root) for a taxid.
@@ -291,7 +274,7 @@ impl TaxonomyTree {
         Self::lookup(&self.node_index, taxid).map(|pos| self.nodes[pos].rank.as_str())
     }
 
-    fn lookup(index: &[u32], taxid: TaxId) -> Option<usize> {
+    fn lookup(index: &TaxidTable<u32>, taxid: TaxId) -> Option<usize> {
         let slot = *index.get(usize::try_from(taxid).ok()?)?;
         (slot != NO_NODE).then_some(slot as usize)
     }
@@ -465,8 +448,8 @@ mod tests {
     #[test]
     fn test_taxonomy_nodes_contained() {
         let nodes = TaxonomyNodes {
-            parent: vec![0, 1, 1, 2, 2, 1],
-            rank: vec![Rank::None; 6],
+            parent: vec![0, 1, 1, 2, 2, 1].into(),
+            rank: vec![Rank::None; 6].into(),
         };
         let mut filter = BTreeSet::new();
         filter.insert(2);
@@ -483,14 +466,15 @@ mod tests {
     #[test]
     fn test_taxonomy_nodes_save_and_load() {
         let nodes = TaxonomyNodes {
-            parent: vec![0, 1, 1, 2, 1224],
+            parent: vec![0, 1, 1, 2, 1224].into(),
             rank: vec![
                 Rank::None,
                 Rank::None,
                 Rank::Superkingdom,
                 Rank::Phylum,
                 Rank::Species,
-            ],
+            ]
+            .into(),
         };
         let mut out = Serializer::new(VecStream::new());
         nodes.save(&mut out).unwrap();
@@ -532,6 +516,39 @@ mod tests {
 
         let lineage = tree.lineage(10);
         assert_eq!(lineage, vec![10, 2, 1]);
+    }
+
+    /// DIAMOND-B168: would take tens of GB with tables indexed by taxid.
+    #[test]
+    fn largest_taxid_needs_no_large_tables() {
+        let mut tree = TaxonomyTree::new();
+        for (taxid, parent, rank) in [(TaxId::MAX, 2, "species"), (2, 1, "phylum")] {
+            tree.add_node(TaxonomyNode {
+                taxid,
+                parent,
+                rank: rank.to_string(),
+                name: format!("taxon {taxid}"),
+            });
+        }
+        assert_eq!(tree.lineage_root_to_taxid(TaxId::MAX), [2, TaxId::MAX]);
+        assert_eq!(tree.rank_taxid(TaxId::MAX, "phylum"), 2);
+        assert_eq!(tree.taxon_scientific_name(TaxId::MAX), "taxon 2147483647");
+        assert_eq!(tree.parent(TaxId::MAX - 1), 0);
+        assert_eq!(tree.rank(TaxId::MAX - 1), None);
+        let path = std::env::temp_dir().join(format!("diamond-b168-{}.dmp", std::process::id()));
+        std::fs::write(
+            &path,
+            "2147483647\t|\t2\t|\tspecies\t|\t\n2\t|\t1\t|\tphylum\t|\t\n",
+        )
+        .unwrap();
+        let nodes = TaxonomyNodes::from_nodes_dmp(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(nodes.get_parent(TaxId::MAX), Ok(2));
+        assert_eq!(nodes.get_parent(1000), Ok(0));
+        assert_eq!(nodes.rank(TaxId::MAX), Rank::Species as i32);
+        assert_eq!(nodes.rank(1000), Rank::None as i32);
+        assert_eq!(nodes.max(), TaxId::MAX);
+        assert_eq!(nodes.rank_counts()[0], (1usize << 31) - 2);
     }
 
     #[test]

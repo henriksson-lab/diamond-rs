@@ -17,6 +17,7 @@ pub mod seed_histogram;
 pub mod seed_set;
 pub mod sequence_file;
 pub mod sequence_set;
+pub mod taxid_table;
 pub mod taxon_list;
 pub mod taxonomy;
 pub mod taxonomy_nodes;

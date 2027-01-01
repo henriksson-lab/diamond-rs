@@ -1136,7 +1136,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
             owner.name,
-            vec![b"".to_vec(), b"root".to_vec(), b"Bacteria".to_vec()]
+            vec![b"".to_vec(), b"root".to_vec(), b"Bacteria".to_vec()].into()
         );
         let error = load_view_taxonomy(&ViewConfig::default(), &runtime).unwrap_err();
         assert!(
