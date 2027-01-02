@@ -5,9 +5,9 @@ realistic upstream-C++ comparison of output parity, speed, and peak RSS.
 Passing Rust-only unit tests does not close an item unless the item explicitly
 asks only for internal coverage.
 
-The final 2026-10-06 matrix passed all 164 cases in its defined search,
-scoring, clustering, and DAA/view scope. No failure from that matrix is known
-to remain. Unchecked items below are untested or untranslated surface area,
+In the matrix of 2027-01-02, 150 of 164 cases in its defined search, scoring,
+clustering, and DAA/view scope are identical; the other 14 are explained in
+`VALIDATION_RESULTS.md`. No unexplained difference from that matrix is known. Unchecked items below are untested or untranslated surface area,
 not known failures unless the text explicitly says otherwise.
 
 ## Active translation batch (2026-11-08)

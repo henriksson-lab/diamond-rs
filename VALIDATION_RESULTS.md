@@ -2,11 +2,11 @@
 
 ## Current status
 
-The latest complete rerun is the **Final combined exact-parity rerun —
-2026-10-06** near the end of this file. It passed 164/164 cases with zero
-failures or blocked cases: search sensitivity 40/40, scoring 50/50, clustering
-18/18, and DAA production/view 56/56. Earlier failure tables are retained as
-diagnostic history and must not be read as the current state.
+The latest complete rerun is **Rerun after the audits — 2027-01-02** at the
+end of this file: 150 of 164 cases have identical output, and the other 14 are
+explained. The rerun of 2026-10-06 passed 164/164 cases, because the port then
+still reproduced the upstream faults concerned. Earlier failure tables are
+retained as diagnostic history and must not be read as the current state.
 
 This result applies only to the explicitly tested matrix. Open command,
 option, input, portability, and packaging coverage is tracked in `GAPS.md` and
@@ -1789,3 +1789,31 @@ while forced spilling remains within 2% of upstream runtime on a shared host.
 Commands, full hashes, inputs, load notes, and raw measurements are in
 `.tmp/blastx-paired-single-owner-20261013-1154/`.
 
+## Rerun after the audits — 2027-01-02
+
+Rust commit `dab0bac`; the same inputs, script (`scripts/run_validation_plan.sh`)
+and reference binary (2.1.24, `1d162b4f`, built with `-march=native` on an AVX2
+host) as on 2026-10-06.
+
+| Area | Identical | Different |
+|---|---:|---:|
+| Search sensitivity | 40 | 0 |
+| Clustering | 13 | 5 |
+| Scoring | 43 | 7 |
+| DAA and view | 54 | 2 |
+
+The 14 differences, each tested with a changed or rebuilt copy of the original
+or with other options:
+
+- **Clustering, 5 cases** (DIAMOND-B052, uninitialized `current_ref_block`). The
+  clusters have the same members; one cluster of 42 has another representative.
+  With the field set to 1 in the original, as in the port, all 18 clustering
+  cases are identical. With 0, 13 of 18 differ.
+- **PAM250, 5 cases** (DIAMOND-B020). The original masks nearly everything and
+  reports 8 instead of 709 alignments on the small set. With `--masking 0` both
+  programs give identical output.
+- **BLOSUM50, 2 cases** (compiler options). One of the alignments has another score
+  (969 and 975). The original built without `-march=native` gives the output of
+  the port, with both the AVX2 and the SSE4.1 kernels.
+- **JSON from `view`, 2 cases** (DIAMOND-B065). The original leaves out the commas
+  between queries, so the file is not valid JSON. The rest is identical.

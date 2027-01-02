@@ -1230,6 +1230,8 @@ Found again in round 3, where the effect was seen:
 
 - `run/double_indexed.cpp:707` evaluates `keep_target_id` (which reads `current_ref_block`) before the reference loop assigns it, so whether queries are length-sorted (and therefore cluster assignments) depends on uninitialized memory; outputs differ between thread counts and super-blocks.
 
+Checked on 2027-01-02 with two builds of upstream 2.1.24 that differ only in the initial value: with 1, all 18 clustering cases of `VALIDATION_RESULTS.md` equal the port; with 0, 13 of them differ, default `cluster` included. The unchanged build differs from both in 5 cases.
+
 The port defines the value as 1 in every round, which reproduced the upstream output on the inputs of round 2. Small differences remain on other inputs, for which upstream disagrees with itself (rounds 2, 3 and 5).
 
 ### DIAMOND-B053: `FileStack::pop` returns a fragment for an unterminated or over-long last line

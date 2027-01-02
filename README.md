@@ -4,7 +4,9 @@ Rust port of the [DIAMOND](https://github.com/bbuchfink/diamond) protein sequenc
 
 DIAMOND is a high-performance sequence aligner for protein and translated DNA searches, designed for big sequence data analysis. This crate provides both a CLI binary and a library API.
 
-**This crate is under translation. Do not use it. Do not trust any text below**
+**Under validation.** All standard commands of DIAMOND 2.1.24 are translated and run without C++. Not every combination of options has been compared with the original; open checks are in [TRANSLATION_COMPLETION.md](TRANSLATION_COMPLETION.md) and [GAPS.md](GAPS.md). Compare results with the original before relying on them.
+
+* 2027-01-02: Compared again with DIAMOND 2.1.24: 150 of 164 cases have identical output, and the other 14 differ because of faults in the original that are fixed here or of how the original was compiled (see [VALIDATION_RESULTS.md](VALIDATION_RESULTS.md)). License corrected to GPL-3.0, as for DIAMOND
 
 * 2026-12-27: Iterated audits for bugs, UB and panics: upstream bugs no longer replicated (documented in UPSTREAM_BUGS.md, other deviations in DEVIATIONS.md, decisions in AUDIT_DECISIONS.md), stricter input validation, lower memory use, NEON/SSE4.1 kernels and better multithreading
 * 2026-11-08: Missing translated parts being hooked up
@@ -33,7 +35,7 @@ DIAMOND is a high-performance sequence aligner for protein and translated DNA se
 This project is an ongoing port of the DIAMOND C++ codebase to Rust. Currently:
 
 - **CLI**: Native Rust routes cover `blastp`, `blastx`, `makedb`, `dbinfo`, `getseq`, `makeidx`, `cluster`, `linclust`, `deepclust`, `greedy-vertex-cover`, `realign`, `reassign`, `recluster`, `merge-daa`, `view`, `version`, and help. `prepdb` and `roc` have native no-op/deprecation handling. Standard `benchmark` executes native kernels and reproduces the pinned source's missing-adjusted-matrix failure after the diagonal phase. The built-in `test` command runs all 20 upstream hash cases natively. Command coverage does not imply every option is native; see `TRANSLATION_COMPLETION.md`.
-- **Validated parity**: The final 2026-10-06 matrix passed 164/164 tested search-sensitivity, scoring, clustering, and DAA producer/viewer cases against upstream DIAMOND 2.1.24. This is bounded evidence, not a claim that every DIAMOND option is translated or bug-free.
+- **Validated parity**: On 2027-01-02, 150 of 164 tested search-sensitivity, scoring, clustering, and DAA producer/viewer cases had the same output as upstream DIAMOND 2.1.24. The other 14 are explained by upstream faults fixed here (DIAMOND-B020, B052 and B065) or by the compiler options of the reference build. This is bounded evidence, not a claim that every DIAMOND option is translated or bug-free.
 - **Native search algorithms**: Explicit `--algo 0` (double-indexed), `--algo 1` (query-indexed), `-c/--index-chunks`, and all registered search sensitivity switches run in Rust. `makeidx` also honors those sensitivity switches. The source default budgets and explicit `-b/--block-size` use native query/reference blocks and intermediate merging for protein/translated FASTA and DMND searches; supplied translated-query blocks and blocked taxonomy fields are connected too. `--min-score` now applies native bit-score reporting thresholds and overrides the E-value cutoff. The in-process regression backend passes all 20 upstream hashes; remaining integration and scale requirements are tracked in `TRANSLATION_COMPLETION.md`.
 - **Native search output**: Tabular and flat JSON output connect all 52 standard fields and 48 dynamic taxonomy rank fields to actual search contexts, including translated sequence, FASTQ quality, original reference sequence, and phase-specific self-alignment scores. The self-contained context suite covers 216 byte comparisons against frozen source outputs; see `tests/data/tabular_context/`.
 - **Native SAM search**: `blastp`/`blastx -f 101` or `-f sam`, `--unal`, `--sam-query-len`, and SAM `--salltitles` use native HSP/transcript callbacks, including blocked search and the supplied translated-query API. Frozen source fixtures cover 168 CLI comparisons plus library and diagnostic checks.
@@ -762,4 +764,4 @@ In addition, we appreciate if you cite the paper below describing the translatio
 
 ## License
 
-Apache-2.0
+GPL-3.0, as for DIAMOND; see [LICENSE](LICENSE).

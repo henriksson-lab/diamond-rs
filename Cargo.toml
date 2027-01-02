@@ -3,7 +3,7 @@ name = "diamond-rs"
 version = "0.1.0"
 edition = "2021"
 description = "Rust port of the DIAMOND protein sequence aligner"
-license = "Apache-2.0"
+license = "GPL-3.0-or-later"
 include = [
     "/src/**/*.rs",
     "/tests/**/*.rs",
@@ -13,6 +13,7 @@ include = [
     "/Cargo.lock",
     "/build.rs",
     "/README.md",
+    "/LICENSE",
 ]
 
 [lib]
