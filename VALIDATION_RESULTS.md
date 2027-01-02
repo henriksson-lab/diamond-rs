@@ -1808,7 +1808,8 @@ or with other options:
 - **Clustering, 5 cases** (DIAMOND-B052, uninitialized `current_ref_block`). The
   clusters have the same members; one cluster of 42 has another representative.
   With the field set to 1 in the original, as in the port, all 18 clustering
-  cases are identical. With 0, 13 of 18 differ.
+  cases are identical. With 0, 13 of 18 differ,
+  in the clusters themselves.
 - **PAM250, 5 cases** (DIAMOND-B020). The original masks nearly everything and
   reports 8 instead of 709 alignments on the small set. With `--masking 0` both
   programs give identical output.
